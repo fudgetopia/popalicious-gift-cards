@@ -74601,6 +74601,36 @@ def erp_acct_list_journal():
     return jsonify(entries=out)
 
 
+@app.get("/api/erp/accounting/journal.csv")
+def erp_acct_list_journal_csv():
+    actor, err = _erp_check_perm("accounting.read")
+    if err:
+        return err
+    try:
+        limit = int(request.args.get("limit") or 100)
+    except (TypeError, ValueError):
+        limit = 100
+    conn = db()
+    rows = conn.execute(
+        "SELECT * FROM erp_acct_journal ORDER BY date DESC, id DESC LIMIT ?",
+        (max(min(limit, 500), 1),)).fetchall()
+    entries = [_acct_entry_dict(conn, r) for r in rows]
+    conn.close()
+    csv_rows = []
+    for e in entries:
+        for l in e["lines"]:
+            csv_rows.append([e["id"], e["date"], e["memo"], e["source"],
+                             l["account_code"], l["account_name"],
+                             _acct_money_csv(l["debit_cents"]),
+                             _acct_money_csv(l["credit_cents"]),
+                             l["memo"] or "",
+                             "Reversed" if e["reversed_by"] else "Posted"])
+    return _acct_csv_response(
+        "journal.csv",
+        ["Entry", "Date", "Memo", "Source", "Account code", "Account",
+         "Debit", "Credit", "Line memo", "Status"], csv_rows)
+
+
 @app.post("/api/erp/accounting/journal")
 def erp_acct_post_journal():
     actor, err = _erp_check_perm("accounting.write")
@@ -74753,12 +74783,10 @@ def _acct_balances(conn, start=None, end=None):
     return [dict(r) for r in rows]
 
 
-@app.get("/api/erp/accounting/trial-balance")
-def erp_acct_trial_balance():
-    actor, err = _erp_check_perm("accounting.read")
-    if err:
-        return err
-    conn = db()
+def _acct_trial_balance_data(conn):
+    """Trial-balance computation, shared by the JSON tab and the CSV
+    export so the two can never drift: per-account debits/credits
+    and balance, totals, and the balanced flag."""
     rows = _acct_balances(conn)
     accounts = []
     total_debits = 0
@@ -74769,9 +74797,45 @@ def erp_acct_trial_balance():
         accounts.append(d)
         total_debits += d["debits"]
         total_credits += d["credits"]
+    return {"accounts": accounts, "total_debits": total_debits,
+            "total_credits": total_credits,
+            "balanced": total_debits == total_credits}
+
+
+@app.get("/api/erp/accounting/trial-balance")
+def erp_acct_trial_balance():
+    actor, err = _erp_check_perm("accounting.read")
+    if err:
+        return err
+    conn = db()
+    out = _acct_trial_balance_data(conn)
     conn.close()
-    return jsonify(accounts=accounts, total_debits=total_debits,
-                   total_credits=total_credits, balanced=total_debits == total_credits)
+    return jsonify(out)
+
+
+@app.get("/api/erp/accounting/trial-balance.csv")
+def erp_acct_trial_balance_csv():
+    actor, err = _erp_check_perm("accounting.read")
+    if err:
+        return err
+    conn = db()
+    tb = _acct_trial_balance_data(conn)
+    conn.close()
+    rows = [[a["code"], a["name"], a["type"],
+             _acct_money_csv(a["debits"]), _acct_money_csv(a["credits"]),
+             _acct_money_csv(a["balance_cents"])]
+            for a in tb["accounts"]]
+    rows.append(["", "Totals", "",
+                 _acct_money_csv(tb["total_debits"]),
+                 _acct_money_csv(tb["total_credits"]),
+                 _acct_money_csv(tb["total_debits"] - tb["total_credits"])])
+    rows.append(["", "Balanced" if tb["balanced"] else "OUT OF BALANCE",
+                 "", "", "",
+                 _acct_money_csv(tb["total_debits"] - tb["total_credits"])])
+    today = datetime.now(timezone.utc).date().isoformat()
+    return _acct_csv_response(
+        "trial-balance-%s.csv" % today,
+        ["Code", "Account", "Type", "Debits", "Credits", "Balance"], rows)
 
 
 # ---- Accounting financial statements (Phase 1, step 4) ----
@@ -75204,17 +75268,10 @@ def erp_acct_report_balance_sheet():
     return jsonify(out)
 
 
-@app.get("/api/erp/accounting/reports/balance-sheet.csv")
-def erp_acct_report_balance_sheet_csv():
-    actor, err = _erp_check_perm("accounting.read")
-    if err:
-        return err
-    as_of, err, status = _acct_as_of_param()
-    if err:
-        return err, status
-    conn = db()
-    rep = _acct_balance_sheet(conn, as_of)
-    conn.close()
+def _acct_balance_sheet_csv_rows(rep):
+    """Balance-sheet CSV rows, shared by the tab export and the
+    scheduled-email sender so the emailed file is the same export
+    the tab produces for the period — never a second computation."""
     rows = []
     for a in rep["assets"]:
         rows.append(["Asset", a["code"], a["name"],
@@ -75239,9 +75296,51 @@ def erp_acct_report_balance_sheet_csv():
                  _acct_money_csv(rep["total_liabilities_equity_cents"])])
     rows.append(["Check", "", "Balanced" if rep["balanced"] else "OUT OF BALANCE",
                  _acct_money_csv(rep["difference_cents"])])
+    return rows
+
+
+def _acct_cash_flow_csv_rows(rep):
+    """Cash-flow CSV rows, shared by the tab export and the
+    scheduled-email sender (same export the tab produces)."""
+    rows = []
+    for section, label in (("operating", "Operating"),
+                           ("investing", "Investing"),
+                           ("financing", "Financing"),
+                           ("unclassified", "Unclassified (review)")):
+        if section == "unclassified" and not rep["unclassified"]["lines"]:
+            continue
+        for r in rep[section]["lines"]:
+            rows.append([label, r["code"], r["name"],
+                         _acct_money_csv(r["amount_cents"])])
+        rows.append([label, "", "Total " + section,
+                     _acct_money_csv(rep[section]["total_cents"])])
+    rows.append(["", "", "Net change in cash",
+                 _acct_money_csv(rep["net_cash_change_cents"])])
+    rows.append(["", "", "Cash at start of period",
+                 _acct_money_csv(rep["beginning_cash_cents"])])
+    rows.append(["", "", "Cash at end of period",
+                 _acct_money_csv(rep["ending_cash_cents"])])
+    rows.append(["Check", "", "Net change equals cash change"
+                 if rep["check_ok"] else "CHECK FAILED",
+                 _acct_money_csv(rep["difference_cents"])])
+    return rows
+
+
+@app.get("/api/erp/accounting/reports/balance-sheet.csv")
+def erp_acct_report_balance_sheet_csv():
+    actor, err = _erp_check_perm("accounting.read")
+    if err:
+        return err
+    as_of, err, status = _acct_as_of_param()
+    if err:
+        return err, status
+    conn = db()
+    rep = _acct_balance_sheet(conn, as_of)
+    conn.close()
     return _acct_csv_response(
         "balance-sheet-%s.csv" % as_of,
-        ["Section", "Code", "Account", "Balance"], rows)
+        ["Section", "Code", "Account", "Balance"],
+        _acct_balance_sheet_csv_rows(rep))
 
 
 @app.get("/api/erp/accounting/reports/cash-flow")
@@ -75271,30 +75370,10 @@ def erp_acct_report_cash_flow_csv():
     conn = db()
     rep = _acct_cash_flow(conn, start, end)
     conn.close()
-    rows = []
-    for section, label in (("operating", "Operating"),
-                           ("investing", "Investing"),
-                           ("financing", "Financing"),
-                           ("unclassified", "Unclassified (review)")):
-        if section == "unclassified" and not rep["unclassified"]["lines"]:
-            continue
-        for r in rep[section]["lines"]:
-            rows.append([label, r["code"], r["name"],
-                         _acct_money_csv(r["amount_cents"])])
-        rows.append([label, "", "Total " + section,
-                     _acct_money_csv(rep[section]["total_cents"])])
-    rows.append(["", "", "Net change in cash",
-                 _acct_money_csv(rep["net_cash_change_cents"])])
-    rows.append(["", "", "Cash at start of period",
-                 _acct_money_csv(rep["beginning_cash_cents"])])
-    rows.append(["", "", "Cash at end of period",
-                 _acct_money_csv(rep["ending_cash_cents"])])
-    rows.append(["Check", "", "Net change equals cash change"
-                 if rep["check_ok"] else "CHECK FAILED",
-                 _acct_money_csv(rep["difference_cents"])])
     return _acct_csv_response(
         "cash-flow-%s-to-%s.csv" % (start, end),
-        ["Section", "Code", "Account", "Amount"], rows)
+        ["Section", "Code", "Account", "Amount"],
+        _acct_cash_flow_csv_rows(rep))
 
 
 
@@ -75691,6 +75770,16 @@ _ACCT_BACKUP_TABLES = (
 )
 _ACCT_BACKUP_RATE_LIMIT_SECONDS = 300
 _ACCT_BACKUP_LAST_EXPORT_TS = 0.0
+# Cache of the most recently built export, for resumable downloads:
+# {"manifest_id": str, "filename": str, "zip_bytes": bytes}. Only the
+# latest build is kept, so a resume can never return bytes from the
+# wrong build. A server restart clears it (in-memory only); a resume
+# naming a manifest the cache no longer holds gets 416 and the client
+# falls back to a fresh export. A resume never rebuilds, never counts
+# against the rate limit, and never writes an audit row -- the export
+# already happened when the zip was built.
+_ACCT_BACKUP_EXPORT_CACHE = {}
+_ACCT_BACKUP_RANGE_RE = re.compile(r"^bytes=(\d+)-(\d*)$")
 
 
 def _acct_backup_table_hash(conn, table):
@@ -75945,12 +76034,54 @@ def erp_acct_backup_export():
     per 5 minutes per secret (second call inside the window -> 429).
     Streams acct-backup-<timestamp>.zip (acct-backup.db + manifest.json).
     The endpoint never writes to the live DB except the backup.export
-    audit row, committed on its own."""
+    audit row, committed on its own.
+    Resumable downloads: the most recently built zip is kept in memory,
+    keyed by manifest id. A request with `Range: bytes=<n>-` naming
+    that manifest (`X-Backup-Manifest` header, or `?manifest=`) serves
+    HTTP 206 with the remaining bytes from the cached zip -- no rebuild,
+    no rate-limit count, no new audit row. A Range naming a manifest
+    the cache no longer holds (server restart, or a newer export
+    replaced it) gets 416, and the client falls back to a fresh full
+    export. A fresh GET with no Range keeps the exact contract above.
+    Every response carries `Accept-Ranges: bytes` and
+    `X-Backup-Manifest` so a client that is cut off mid-download can
+    resume against the same build."""
+    global _ACCT_BACKUP_LAST_EXPORT_TS
     if not CRON_SECRET:
         return jsonify(error="cron is not configured"), 503
     if request.headers.get("X-Cron-Secret", "") != CRON_SECRET:
         return jsonify(error="forbidden"), 403
-    global _ACCT_BACKUP_LAST_EXPORT_TS
+    range_header = request.headers.get("Range", "")
+    range_match = _ACCT_BACKUP_RANGE_RE.match(range_header.strip()) \
+        if range_header else None
+    if range_match:
+        manifest_id = (request.headers.get("X-Backup-Manifest", "")
+                       or request.args.get("manifest", ""))
+        cached = _ACCT_BACKUP_EXPORT_CACHE.get(manifest_id) \
+            if manifest_id else None
+        if cached is None:
+            return jsonify(
+                error="backup export resume unavailable: manifest not"
+                      " cached; request a fresh export"), 416
+        zip_bytes = cached["zip_bytes"]
+        total = len(zip_bytes)
+        start = int(range_match.group(1))
+        end = int(range_match.group(2)) \
+            if range_match.group(2) else total - 1
+        if start >= total or end < start:
+            return jsonify(
+                error="backup export range not satisfiable"), 416
+        end = min(end, total - 1)
+        body = zip_bytes[start:end + 1]
+        resp = Response(body, status=206, mimetype="application/zip")
+        resp.headers["Content-Range"] = (
+            "bytes %d-%d/%d" % (start, end, total))
+        resp.headers["Content-Length"] = str(len(body))
+        resp.headers["Accept-Ranges"] = "bytes"
+        resp.headers["Content-Disposition"] = (
+            'attachment; filename="%s"' % cached["filename"])
+        resp.headers["X-Backup-Manifest"] = cached["manifest_id"]
+        return resp
     now = time.time()
     if now - _ACCT_BACKUP_LAST_EXPORT_TS < _ACCT_BACKUP_RATE_LIMIT_SECONDS:
         return jsonify(
@@ -75962,10 +76093,18 @@ def erp_acct_backup_export():
         app.logger.error("backup export failed: %s", exc.message)
         return jsonify(error=exc.message), exc.status
     _ACCT_BACKUP_LAST_EXPORT_TS = now
+    _ACCT_BACKUP_EXPORT_CACHE.clear()
+    _ACCT_BACKUP_EXPORT_CACHE[manifest["manifest_id"]] = {
+        "manifest_id": manifest["manifest_id"],
+        "filename": filename,
+        "zip_bytes": zip_bytes,
+    }
     _acct_audit_backup_export(manifest, "cron")
     resp = Response(zip_bytes, mimetype="application/zip")
     resp.headers["Content-Disposition"] = (
         'attachment; filename="%s"' % filename)
+    resp.headers["Accept-Ranges"] = "bytes"
+    resp.headers["X-Backup-Manifest"] = manifest["manifest_id"]
     return resp
 
 
@@ -78127,26 +78266,28 @@ def erp_acct_void_bill(bill_id):
     return jsonify(bill=_acct_bill_dict(row))
 
 
-@app.get("/api/erp/accounting/aging")
-def erp_acct_aging():
-    actor, err = _erp_check_perm("accounting.read")
-    if err:
-        return err
+def _acct_aging_as_of():
+    """(as_of_date, None) or (None, (error_body, 400)): the ?as_of=
+    param the Aging tab uses, defaulting to today. Shared by the JSON
+    tab and the CSV export so both read the same day."""
     as_of_raw = (request.args.get("as_of") or "").strip()
     if as_of_raw:
         if not _acct_valid_date(as_of_raw):
-            return jsonify(error="as_of must be YYYY-MM-DD"), 400
-        as_of = datetime.strptime(as_of_raw, "%Y-%m-%d").date()
-    else:
-        as_of = datetime.now(timezone.utc).date()
-    conn = db()
+            return None, (jsonify(error="as_of must be YYYY-MM-DD"), 400)
+        return datetime.strptime(as_of_raw, "%Y-%m-%d").date(), None
+    return datetime.now(timezone.utc).date(), None
+
+
+def _acct_aging_data(conn, as_of):
+    """Aging computation, shared by the JSON tab and the CSV export:
+    open invoices (AR) and open bills (AP) grouped by counterparty
+    into current / 1-30 / 31-60 / 61-90 / 91+ buckets, with totals."""
     ar_rows = conn.execute(
         "SELECT * FROM erp_acct_invoices WHERE status = 'open'"
         " AND balance_cents > 0 ORDER BY due_date").fetchall()
     ap_rows = conn.execute(
         "SELECT * FROM erp_acct_bills WHERE status = 'open'"
         " AND balance_cents > 0 ORDER BY due_date").fetchall()
-    conn.close()
 
     def bucketize(rows, key):
         groups = {}
@@ -78168,9 +78309,58 @@ def erp_acct_aging():
             totals["total_cents"] += g["total_cents"]
         return {"rows": out, "totals": totals}
 
-    return jsonify(as_of=as_of.isoformat(),
-                   ar=bucketize(ar_rows, "customer_name"),
-                   ap=bucketize(ap_rows, "vendor_name"))
+    return {"as_of": as_of.isoformat(),
+            "ar": bucketize(ar_rows, "customer_name"),
+            "ap": bucketize(ap_rows, "vendor_name")}
+
+
+@app.get("/api/erp/accounting/aging")
+def erp_acct_aging():
+    actor, err = _erp_check_perm("accounting.read")
+    if err:
+        return err
+    as_of, err_resp = _acct_aging_as_of()
+    if err_resp:
+        return err_resp
+    conn = db()
+    out = _acct_aging_data(conn, as_of)
+    conn.close()
+    return jsonify(out)
+
+
+@app.get("/api/erp/accounting/aging.csv")
+def erp_acct_aging_csv():
+    actor, err = _erp_check_perm("accounting.read")
+    if err:
+        return err
+    as_of, err_resp = _acct_aging_as_of()
+    if err_resp:
+        return err_resp
+    conn = db()
+    data = _acct_aging_data(conn, as_of)
+    conn.close()
+    rows = []
+    for section, key in (("Receivable", "ar"), ("Payable", "ap")):
+        for g in data[key]["rows"]:
+            rows.append([section, g["name"],
+                         _acct_money_csv(g["total_cents"]),
+                         _acct_money_csv(g["current"]),
+                         _acct_money_csv(g["d1_30"]),
+                         _acct_money_csv(g["d31_60"]),
+                         _acct_money_csv(g["d61_90"]),
+                         _acct_money_csv(g["d91_plus"])])
+        t = data[key]["totals"]
+        rows.append([section, "Total",
+                     _acct_money_csv(t["total_cents"]),
+                     _acct_money_csv(t["current"]),
+                     _acct_money_csv(t["d1_30"]),
+                     _acct_money_csv(t["d31_60"]),
+                     _acct_money_csv(t["d61_90"]),
+                     _acct_money_csv(t["d91_plus"])])
+    return _acct_csv_response(
+        "aging-%s.csv" % data["as_of"],
+        ["Section", "Name", "Total", "Current", "1-30 days",
+         "31-60 days", "61-90 days", "91+ days"], rows)
 
 
 # ---- PO -> bill 3-way matching + credit notes (Dept 9, items 4+5) ----
@@ -81742,51 +81932,107 @@ def erp_acct_delete_expense_claim(claim_id):
     return jsonify(ok=True)
 
 
-@app.get("/api/erp/accounting/budgets/variance")
-def erp_acct_budget_variance():
-    actor, err = _require_erp_admin()
-    if err:
-        return err
+def _acct_budget_variance_params():
+    """(params, None) or (None, (error_body, 400)): the period /
+    quarter / start+end params the variance tab uses, defaulting to
+    the current month. Shared by the JSON tab and the CSV export so
+    both read the same window."""
     period = (request.args.get("period") or "").strip()
     quarter = (request.args.get("quarter") or "").strip()
     start = (request.args.get("start") or "").strip()
     end = (request.args.get("end") or "").strip()
-    conn = db()
     if quarter:
         start, end, periods = _acct_budget_quarter_range(quarter)
         if start is None:
-            conn.close()
-            return jsonify(error="quarter must be YYYY-Q1 to YYYY-Q4"), 400
-        kind, label = "quarter", quarter
-    elif period:
+            return None, (jsonify(
+                error="quarter must be YYYY-Q1 to YYYY-Q4"), 400)
+        return {"start": start, "end": end, "periods": periods,
+                "kind": "quarter", "label": quarter,
+                "period": period or None, "quarter": quarter}, None
+    if period:
         start, end = _acct_budget_month_range(period)
         if start is None:
-            conn.close()
-            return jsonify(error="period must be YYYY-MM"), 400
-        periods, kind, label = [period], "month", period
-    elif start or end:
+            return None, (jsonify(error="period must be YYYY-MM"), 400)
+        return {"start": start, "end": end, "periods": [period],
+                "kind": "month", "label": period,
+                "period": period, "quarter": quarter or None}, None
+    if start or end:
         if not _acct_valid_date(start) or not _acct_valid_date(end) \
                 or start > end:
-            conn.close()
-            return jsonify(
-                error="start and end must be YYYY-MM-DD with start not after end"), 400
+            return None, (jsonify(
+                error="start and end must be YYYY-MM-DD with start not after end"), 400)
         periods = []
         cur = start[:7]
         while cur <= end[:7]:
             periods.append(cur)
             y, m = int(cur[:4]), int(cur[5:7])
             cur = "%04d-%02d" % (y + (m == 12), m % 12 + 1)
-        kind, label = "range", "%s to %s" % (start, end)
-    else:
-        period = datetime.now(timezone.utc).strftime("%Y-%m")
-        start, end = _acct_budget_month_range(period)
-        periods, kind, label = [period], "month", period
-    out = _acct_budget_variance(conn, start, end, periods)
-    out.update({"kind": kind, "label": label,
-                "period": period or None, "quarter": quarter or None,
-                "start": start, "end": end})
+        return {"start": start, "end": end, "periods": periods,
+                "kind": "range", "label": "%s to %s" % (start, end),
+                "period": period or None, "quarter": quarter or None}, None
+    period = datetime.now(timezone.utc).strftime("%Y-%m")
+    start, end = _acct_budget_month_range(period)
+    return {"start": start, "end": end, "periods": [period],
+            "kind": "month", "label": period,
+            "period": period, "quarter": None}, None
+
+
+@app.get("/api/erp/accounting/budgets/variance")
+def erp_acct_budget_variance():
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    params, err_resp = _acct_budget_variance_params()
+    if err_resp:
+        return err_resp
+    conn = db()
+    out = _acct_budget_variance(conn, params["start"], params["end"],
+                                params["periods"])
+    out.update({"kind": params["kind"], "label": params["label"],
+                "period": params["period"], "quarter": params["quarter"],
+                "start": params["start"], "end": params["end"]})
     conn.close()
     return jsonify(out)
+
+
+@app.get("/api/erp/accounting/budgets/variance.csv")
+def erp_acct_budget_variance_csv():
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    params, err_resp = _acct_budget_variance_params()
+    if err_resp:
+        return err_resp
+    conn = db()
+    out = _acct_budget_variance(conn, params["start"], params["end"],
+                                params["periods"])
+    conn.close()
+
+    def _pct(v):
+        return "" if v is None else "%.1f" % v
+
+    rows = []
+    for r in out["rows"]:
+        rows.append([r["code"], r["name"], r["type"],
+                     _acct_money_csv(r["budget_cents"]),
+                     _acct_money_csv(r["actual_cents"]),
+                     _acct_money_csv(r["variance_cents"]),
+                     _pct(r["variance_pct"]), "Yes"])
+    for r in out["unbudgeted"]:
+        rows.append([r["code"], r["name"], r["type"], "",
+                     _acct_money_csv(r["actual_cents"]), "", "", "No"])
+    t = out["totals"]
+    rows.append(["", "Totals", "",
+                 _acct_money_csv(t["budget_cents"]),
+                 _acct_money_csv(t["actual_cents"]),
+                 _acct_money_csv(t["variance_cents"]),
+                 _pct(t["variance_pct"]), ""])
+    safe_label = "".join(ch if ch.isalnum() else "-"
+                         for ch in params["label"]).strip("-") or "period"
+    return _acct_csv_response(
+        "budget-variance-%s.csv" % safe_label,
+        ["Code", "Account", "Type", "Budget", "Actual", "Variance",
+         "Variance %", "Budgeted"], rows)
 
 
 def _acct_treasury(conn, as_of):
@@ -82114,6 +82360,55 @@ def erp_acct_cash_forecast():
     out = _acct_cash_forecast(conn, as_of)
     conn.close()
     return jsonify(out)
+
+
+@app.get("/api/erp/accounting/cash-forecast.csv")
+def erp_acct_cash_forecast_csv():
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    as_of = (request.args.get("as_of") or "").strip() \
+        or datetime.now(timezone.utc).date().isoformat()
+    if not _acct_valid_date(as_of):
+        return jsonify(error="as_of must be YYYY-MM-DD"), 400
+    conn = db()
+    f = _acct_cash_forecast(conn, as_of)
+    conn.close()
+    rows = []
+    for w in f["weeks"]:
+        rows.append(["Week", w["week"], w["start"], w["end"], "", "", "",
+                     "", "",
+                     _acct_money_csv(w["inflows_cents"]),
+                     _acct_money_csv(w["outflows_cents"]), "",
+                     _acct_money_csv(w["opening_cents"]),
+                     _acct_money_csv(w["closing_cents"]),
+                     _acct_money_csv(w["shortfall_cents"])
+                     if w["shortfall"] else ""])
+    for w in f["weeks"]:
+        for it in w["items"]:
+            rows.append(["Item", w["week"], "", "", it["date"], it["kind"],
+                         it["source"], it["ref"], it["name"], "", "",
+                         _acct_money_csv(it["amount_cents"]), "", "",
+                         "overdue" if it["overdue"] else ""])
+    t = f["totals"]
+    for name, amount in (
+            ("Opening cash", t["opening_cash_cents"]),
+            ("Expected in (13 weeks)", t["expected_in_cents"]),
+            ("Expected out (13 weeks)", t["expected_out_cents"]),
+            ("Closing (week 13)", t["closing_cents"]),
+            ("Lowest closing (week %d)"
+             % (t["lowest_closing_week"] or 1),
+             t["lowest_closing_cents"]),
+            ("Beyond horizon in", t["beyond_horizon_in_cents"]),
+            ("Beyond horizon out", t["beyond_horizon_out_cents"])):
+        rows.append(["Total", "", "", "", "", "", "", "", name, "", "",
+                     _acct_money_csv(amount if amount is not None else 0),
+                     "", "", ""])
+    return _acct_csv_response(
+        "cash-forecast-%s.csv" % as_of,
+        ["Section", "Week", "Start", "End", "Date", "Kind", "Source",
+         "Ref", "Name", "In", "Out", "Amount", "Opening", "Closing",
+         "Note"], rows)
 
 
 # ---- Accounting banking + reconciliation (Phase 1 step 3) ----
@@ -84806,6 +85101,43 @@ def erp_acct_tax_liability_view():
     return jsonify(out)
 
 
+@app.get("/api/erp/accounting/tax/liability.csv")
+def erp_acct_tax_liability_csv():
+    actor, err = _erp_check_perm("tax.read")
+    if err:
+        return err
+    start = (request.args.get("start") or "").strip()
+    end = (request.args.get("end") or "").strip()
+    jurisdiction = (request.args.get("jurisdiction") or "").strip() or None
+    if (start and not end) or (end and not start):
+        return jsonify(error="start and end must be given together"), 400
+    if start and end:
+        if not _acct_valid_date(start) or not _acct_valid_date(end) or start > end:
+            return jsonify(error="start and end must be YYYY-MM-DD with start on or before end"), 400
+    else:
+        today = datetime.now(timezone.utc).date()
+        start = today.replace(day=1).isoformat()
+        end = today.isoformat()
+    conn = db()
+    out = _acct_tax_liability(conn, start, end, jurisdiction)
+    conn.close()
+    rows = [[j["jurisdiction"],
+             _acct_money_csv(j["taxable_sales_cents"]),
+             _acct_money_csv(j["collected_cents"]),
+             _acct_money_csv(j["remitted_cents"]),
+             _acct_money_csv(j["outstanding_cents"])]
+            for j in out["by_jurisdiction"]]
+    rows.append(["Total",
+                 _acct_money_csv(out["taxable_sales_cents"]),
+                 _acct_money_csv(out["collected_cents"]),
+                 _acct_money_csv(out["remitted_cents"]),
+                 _acct_money_csv(out["outstanding_cents"])])
+    return _acct_csv_response(
+        "tax-liability-%s-to-%s.csv" % (start, end),
+        ["Jurisdiction", "Taxable sales", "Collected", "Remitted",
+         "Outstanding"], rows)
+
+
 @app.get("/api/erp/accounting/tax/filings")
 def erp_acct_list_tax_filings():
     actor, err = _erp_check_perm("tax.read")
@@ -84819,6 +85151,35 @@ def erp_acct_list_tax_filings():
     company = _erp_company_profile(conn)
     conn.close()
     return jsonify(filings=out, company=company)
+
+
+@app.get("/api/erp/accounting/tax/filings.csv")
+def erp_acct_list_tax_filings_csv():
+    actor, err = _erp_check_perm("tax.read")
+    if err:
+        return err
+    conn = db()
+    rows = conn.execute(
+        "SELECT * FROM erp_acct_tax_filings ORDER BY period_start DESC, id DESC").fetchall()
+    out = [_acct_tax_filing_dict(r) for r in rows]
+    conn.close()
+    csv_rows = [[f["period_start"], f["period_end"], f["jurisdiction"],
+                 _acct_money_csv(f["taxable_sales_cents"]),
+                 _acct_money_csv(f["exempt_sales_cents"]),
+                 _acct_money_csv(f["tax_collected_cents"]),
+                 _acct_money_csv(f["tax_remitted_cents"]),
+                 _acct_money_csv(f["outstanding_cents"]),
+                 _acct_money_csv(f["tax_due_cents"]),
+                 f["status_label"], f["filed_at"] or "",
+                 f["filed_by"] or "",
+                 f.get("confirmation_number") or ""]
+                for f in out]
+    return _acct_csv_response(
+        "tax-filings.csv",
+        ["Period start", "Period end", "Jurisdiction", "Taxable sales",
+         "Exempt sales", "Collected", "Remitted", "Outstanding",
+         "Tax due", "Status", "Filed date", "Filed by",
+         "Confirmation"], csv_rows)
 
 
 @app.post("/api/erp/accounting/tax/filings")
@@ -86875,12 +87236,10 @@ def erp_acct_payroll_line_unfeed(run_id, line_id):
     return jsonify(run=out, unlinked=len(tc_ids))
 
 
-@app.get("/api/erp/accounting/payroll/tax-filings")
-def erp_acct_payroll_tax_filings():
-    actor, err = _erp_check_perm("payroll.read")
-    if err:
-        return err
-    conn = db()
+def _acct_payroll_tax_filings(conn):
+    """Per-quarter payroll-tax rows, shared by the JSON tab and the
+    CSV export: only paid pay runs count, grouped by the run's pay
+    date; a quarter is filed when a filing row exists for it."""
     rows = conn.execute(
         "SELECT * FROM erp_acct_payruns WHERE status = 'paid'"
         " ORDER BY pay_date").fetchall()
@@ -86902,7 +87261,6 @@ def erp_acct_payroll_tax_filings():
         q["run_count"] += 1
     filed = {r["quarter"]: dict(r) for r in conn.execute(
         "SELECT * FROM erp_acct_payroll_filings").fetchall()}
-    conn.close()
     out = []
     for quarter in sorted(by_quarter, reverse=True):
         q = by_quarter[quarter]
@@ -86911,7 +87269,45 @@ def erp_acct_payroll_tax_filings():
         q["filed_at"] = f["filed_at"] if f else None
         q["filed_by"] = f["filed_by"] if f else ""
         out.append(q)
+    return out
+
+
+@app.get("/api/erp/accounting/payroll/tax-filings")
+def erp_acct_payroll_tax_filings():
+    actor, err = _erp_check_perm("payroll.read")
+    if err:
+        return err
+    conn = db()
+    out = _acct_payroll_tax_filings(conn)
+    conn.close()
     return jsonify(quarters=out)
+
+
+@app.get("/api/erp/accounting/payroll/tax-filings.csv")
+def erp_acct_payroll_tax_filings_csv():
+    actor, err = _erp_check_perm("payroll.read")
+    if err:
+        return err
+    conn = db()
+    out = _acct_payroll_tax_filings(conn)
+    conn.close()
+    rows = [[q["quarter"],
+             _acct_money_csv(q["gross_cents"]),
+             _acct_money_csv(q["federal_cents"]),
+             _acct_money_csv(q["ss_cents"]),
+             _acct_money_csv(q["medicare_cents"]),
+             _acct_money_csv(q["employer_tax_cents"]),
+             _acct_money_csv(q["net_cents"]),
+             q["run_count"],
+             q["status"],
+             q["filed_at"] or "",
+             q["filed_by"] or ""]
+            for q in out]
+    return _acct_csv_response(
+        "payroll-tax-filings.csv",
+        ["Quarter", "Gross", "Federal withheld", "Social Security",
+         "Medicare", "Employer tax", "Net", "Runs", "Status",
+         "Filed date", "Filed by"], rows)
 
 
 @app.post("/api/erp/accounting/payroll/tax-filings")
@@ -87268,6 +87664,49 @@ def erp_acct_payroll_tax_forms():
     ein = _erp_company_profile(conn)["ein"]
     conn.close()
     return jsonify(forms=out, ein_present=bool(ein))
+
+
+@app.get("/api/erp/accounting/payroll/tax-forms.csv")
+def erp_acct_payroll_tax_forms_csv():
+    actor, err = _erp_check_perm("payroll.read")
+    if err:
+        return err
+    conn = db()
+    rows = conn.execute(
+        "SELECT * FROM erp_acct_payroll_tax_forms"
+        " ORDER BY form_type, period DESC, employee_name").fetchall()
+    out = [_acct_payroll_tax_form_dict(conn, r) for r in rows]
+    conn.close()
+    csv_rows = []
+    for f in out:
+        reasons = []
+        if not f["ein_present"]:
+            reasons.append("EIN missing")
+        if f["form_type"] == "W-2" and not f["ssn_on_file"]:
+            reasons.append("SSN missing")
+        csv_rows.append([
+            f["form_type"], f["period"],
+            f["employee_name"] if f["form_type"] == "W-2" else "—",
+            _acct_money_csv(f["gross_cents"]),
+            _acct_money_csv(f["federal_cents"]),
+            _acct_money_csv(f["ss_wages_cents"]),
+            _acct_money_csv(f["ss_tax_cents"]),
+            _acct_money_csv(f["medicare_wages_cents"]),
+            _acct_money_csv(f["medicare_tax_cents"]),
+            _acct_money_csv(f["total_tax_cents"]),
+            _acct_money_csv(f["deposits_cents"]),
+            _acct_money_csv(f["balance_due_cents"]),
+            "Complete" if f["complete"]
+            else "Incomplete — " + ", ".join(reasons),
+            "Stale — regenerate" if f["stale"] else "Current",
+            "Filed" if f["filed"] else "Not filed"
+            if f["form_type"] == "941" else "—"])
+    return _acct_csv_response(
+        "payroll-tax-forms.csv",
+        ["Form", "Period", "Employee", "Gross", "Federal", "SS wages",
+         "SS tax", "Medicare wages", "Medicare tax", "Total tax",
+         "Deposits", "Balance due", "Complete", "Stale",
+         "Filed"], csv_rows)
 
 
 @app.get("/api/erp/accounting/payroll/tax-forms/<int:form_id>")
@@ -110235,6 +110674,46 @@ def erp_esg_view():
         out.append({"metric": m, "series": series,
                     "has_data": any(s["value"] is not None
                                     for s in series)})
+    fmt = (request.args.get("format") or "").strip().lower()
+    if fmt == "csv":
+        # Same text the tab shows: esgFmt rounds to 2 dp, esgSigned
+        # adds a leading + when positive, esgPct is the raw number
+        # with a % (and a leading + when positive). JS Math.round is
+        # floor(x + 0.5); Python // on floats is floor division.
+        def _esg_js_round2(n):
+            return ((n * 100 + 0.5) // 1) / 100
+
+        def _esg_num(v):
+            if v is None:
+                return ""
+            return "%.15g" % _esg_js_round2(float(v))
+
+        def _esg_signed(v):
+            if v is None:
+                return ""
+            n = float(v)
+            s = "%.15g" % _esg_js_round2(n)
+            return "+" + s if n > 0 else s
+
+        def _esg_pct(v):
+            if v is None:
+                return ""
+            n = float(v)
+            return ("+" if n > 0 else "") + "%.15g" % n + "%"
+
+        rows = []
+        for item in out:
+            m = item["metric"]
+            for s in item["series"]:
+                rows.append([m["name"], m["unit"], s["period"],
+                             _esg_num(s["value"]),
+                             _esg_signed(s["change"]),
+                             _esg_pct(s["change_pct"])])
+        conn.close()
+        return _erp_csv_response(
+            "erp-esg.csv",
+            ["Metric", "Unit", "Period", "Value", "Change", "Change %"],
+            rows)
     conn.close()
     return jsonify(months=months, metrics=out)
 
@@ -113240,8 +113719,8 @@ def erp_report_spend_by_vendor():
 # second computation. Recipients are admin emails only (ADMIN_EMAILS),
 # enforced at create/update time AND again at send time. Dept 9
 # financial statements are excluded in v1 unless an admin explicitly
-# picks profit_loss, which carries accounting.read -- checked at send
-# time (admins hold accounting.read, so the check is the same
+# picks profit_loss, balance_sheet, or cash_flow, which carry
+# accounting.read -- checked at send time (admins hold accounting.read, so the check is the same
 # ADMIN_EMAILS membership, re-verified because the list can change
 # after the schedule was created). A failed send is logged in the
 # staff audit log and never retried silently; last_sent_at only moves
@@ -113252,6 +113731,8 @@ _REPORT_SCHEDULE_KEYS = {
     "inventory_valuation": "Inventory valuation",
     "spend_by_vendor": "Spend by vendor",
     "profit_loss": "Profit & loss",
+    "balance_sheet": "Balance sheet",
+    "cash_flow": "Cash flow",
 }
 # day_of_week follows Python's date.weekday(): Monday=0 .. Sunday=6.
 _REPORT_SCHEDULE_WEEKDAYS = (
@@ -113410,6 +113891,16 @@ def _erp_report_schedule_csv(conn, report_key, df, dt):
         return ("profit-loss-%s-to-%s.csv" % (df, dt),
                 _erp_csv_text(_PROFIT_LOSS_CSV_HEADER,
                               _acct_profit_loss_csv_rows(rep)))
+    if report_key == "balance_sheet":
+        rep = _acct_balance_sheet(conn, dt)
+        return ("balance-sheet-%s.csv" % dt,
+                _erp_csv_text(["Section", "Code", "Account", "Balance"],
+                              _acct_balance_sheet_csv_rows(rep)))
+    if report_key == "cash_flow":
+        rep = _acct_cash_flow(conn, df, dt)
+        return ("cash-flow-%s-to-%s.csv" % (df, dt),
+                _erp_csv_text(["Section", "Code", "Account", "Amount"],
+                              _acct_cash_flow_csv_rows(rep)))
     raise ValueError("unknown report_key %r" % (report_key,))
 
 
@@ -113417,18 +113908,20 @@ def _erp_send_report_schedule(conn, sched):
     """Send one scheduled report: one email per recipient, each with
     the CSV attached. Returns (ok, error, sent_count). The send-time
     permission check re-verifies every recipient is still in
-    ADMIN_EMAILS -- for profit_loss that is the accounting.read check
-    (admins hold accounting.read). A failure stops at the first
-    recipient that fails, leaves last_sent_at untouched, and never
-    retries; the caller logs it. On full success last_sent_at moves
-    (the caller commits)."""
+    ADMIN_EMAILS -- for profit_loss, balance_sheet, and cash_flow
+    that is the accounting.read check (admins hold accounting.read).
+    A failure stops at the first recipient that fails, leaves
+    last_sent_at untouched, and never retries; the caller logs it.
+    On full success last_sent_at moves (the caller commits)."""
     recipients = sched.get("recipient_list") or []
     for addr in recipients:
         if addr.lower() not in ADMIN_EMAILS:
-            if sched["report_key"] == "profit_loss":
+            if sched["report_key"] in ("profit_loss", "balance_sheet",
+                                       "cash_flow"):
                 return False, ("recipient %s is no longer an admin email"
                                " and does not hold accounting.read;"
-                               " refusing to send profit & loss" % addr), 0
+                               " refusing to send %s"
+                               % (addr, sched["report_key"])), 0
             return False, ("recipient %s is no longer an admin email;"
                            " refusing to send" % addr), 0
     today = datetime.now(timezone.utc).date()
@@ -113443,6 +113936,8 @@ def _erp_send_report_schedule(conn, sched):
                                       sched["report_key"])
     if sched["report_key"] == "inventory_valuation":
         period_text = "snapshot as of %s" % today.isoformat()
+    elif sched["report_key"] == "balance_sheet":
+        period_text = "snapshot as of %s" % dt
     else:
         period_text = "%s to %s" % (df, dt)
     subject = "Pop-A-Licious report: %s (%s)" % (label, period_text)
