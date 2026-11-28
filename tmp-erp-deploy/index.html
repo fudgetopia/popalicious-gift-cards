@@ -6638,7 +6638,7 @@ document.getElementById("logoutBtn").addEventListener("click", function () { doL
             journalCsvBtn.type = "button";
             journalCsvBtn.textContent = "Export CSV";
             journalCsvBtn.addEventListener("click", function () {
-              window.open("/api/erp/accounting/journal.csv");
+              erpDownloadCsv("/api/erp/accounting/journal.csv", "journal.csv");
             });
             jToolbar.appendChild(journalCsvBtn);
             els.body.appendChild(jToolbar);
@@ -8802,7 +8802,7 @@ document.getElementById("logoutBtn").addEventListener("click", function () { doL
           budgetCsvBtn.type = "button";
           budgetCsvBtn.textContent = "Export CSV";
           budgetCsvBtn.addEventListener("click", function () {
-            window.open("/api/erp/accounting/budgets/variance.csv?period=" + encodeURIComponent(erpAcctBudgetMonth()));
+            erpDownloadCsv("/api/erp/accounting/budgets/variance.csv?period=" + encodeURIComponent(erpAcctBudgetMonth()), "budget-variance-" + erpAcctBudgetMonth() + ".csv");
           });
           wrap.appendChild(budgetCsvBtn);
           if (!(v.rows || []).length && !(v.unbudgeted || []).length) {
@@ -9065,7 +9065,7 @@ document.getElementById("logoutBtn").addEventListener("click", function () { doL
           cfCsvBtn.textContent = "Export CSV";
           cfCsvBtn.addEventListener("click", function () {
             var asOf = erpState.acctTreasuryAsOf || "";
-            window.open("/api/erp/accounting/cash-forecast.csv" + (asOf ? "?as_of=" + encodeURIComponent(asOf) : ""));
+            erpDownloadCsv("/api/erp/accounting/cash-forecast.csv" + (asOf ? "?as_of=" + encodeURIComponent(asOf) : ""), "cash-forecast-" + (asOf || new Date().toISOString().slice(0, 10)) + ".csv");
           });
           wrap.appendChild(cfCsvBtn);
           var table = document.createElement("table");
@@ -9276,7 +9276,8 @@ document.getElementById("logoutBtn").addEventListener("click", function () { doL
             csvBtn.type = "button";
             csvBtn.textContent = "Export CSV";
             csvBtn.addEventListener("click", function () {
-              window.open("/api/erp/accounting/statements.csv?" + erpAcctStatementQuery());
+              var safeName = (st.customer.customer_name || "").replace(/[^A-Za-z0-9]/g, "_").slice(0, 40) || "customer";
+              erpDownloadCsv("/api/erp/accounting/statements.csv?" + erpAcctStatementQuery(), "statement-" + safeName + "-" + st.start + "-to-" + st.end + ".csv");
             });
             wrap.appendChild(csvBtn);
             var printBtn = document.createElement("button");
@@ -10280,7 +10281,7 @@ document.getElementById("logoutBtn").addEventListener("click", function () { doL
           tbCsvBtn.type = "button";
           tbCsvBtn.textContent = "Export CSV";
           tbCsvBtn.addEventListener("click", function () {
-            window.open("/api/erp/accounting/trial-balance.csv");
+            erpDownloadCsv("/api/erp/accounting/trial-balance.csv", "trial-balance-" + new Date().toISOString().slice(0, 10) + ".csv");
           });
           wrap.appendChild(tbCsvBtn);
           return wrap;
@@ -10298,6 +10299,13 @@ document.getElementById("logoutBtn").addEventListener("click", function () { doL
             return "/api/erp/accounting/reports/balance-sheet.csv?as_of=" + encodeURIComponent(erpState.acctReportAsOf || "");
           }
           return "/api/erp/accounting/reports/" + k + ".csv?start=" + encodeURIComponent(erpState.acctReportStart || "") + "&end=" + encodeURIComponent(erpState.acctReportEnd || "");
+        }
+        function erpAcctReportCsvFilename() {
+          var k = erpState.acctReportKind;
+          if (k === "balance-sheet") {
+            return "balance-sheet-" + (erpState.acctReportAsOf || "") + ".csv";
+          }
+          return k + "-" + (erpState.acctReportStart || "") + "-to-" + (erpState.acctReportEnd || "") + ".csv";
         }
         async function erpAcctRunReport() {
           var k = erpState.acctReportKind;
@@ -10524,14 +10532,15 @@ document.getElementById("logoutBtn").addEventListener("click", function () { doL
             taxLiabCsvBtn.type = "button";
             taxLiabCsvBtn.textContent = "Export liability CSV";
             taxLiabCsvBtn.addEventListener("click", function () {
-              window.open("/api/erp/accounting/tax/liability.csv");
+              var today = new Date().toISOString().slice(0, 10);
+              erpDownloadCsv("/api/erp/accounting/tax/liability.csv", "tax-liability-" + today.slice(0, 8) + "01-to-" + today + ".csv");
             });
             taxCsvToolbar.appendChild(taxLiabCsvBtn);
             var taxFilingsCsvBtn = document.createElement("button");
             taxFilingsCsvBtn.type = "button";
             taxFilingsCsvBtn.textContent = "Export filings CSV";
             taxFilingsCsvBtn.addEventListener("click", function () {
-              window.open("/api/erp/accounting/tax/filings.csv");
+              erpDownloadCsv("/api/erp/accounting/tax/filings.csv", "tax-filings.csv");
             });
             taxCsvToolbar.appendChild(taxFilingsCsvBtn);
             wrap.appendChild(taxCsvToolbar);
@@ -11505,7 +11514,7 @@ document.getElementById("logoutBtn").addEventListener("click", function () { doL
           payrollFilingsCsvBtn.type = "button";
           payrollFilingsCsvBtn.textContent = "Export filings CSV";
           payrollFilingsCsvBtn.addEventListener("click", function () {
-            window.open("/api/erp/accounting/payroll/tax-filings.csv");
+            erpDownloadCsv("/api/erp/accounting/payroll/tax-filings.csv", "payroll-tax-filings.csv");
           });
           wrap.appendChild(payrollFilingsCsvBtn);
           wrap.appendChild(erpAcctPayrollTaxFormsSection());
@@ -12096,9 +12105,9 @@ document.getElementById("logoutBtn").addEventListener("click", function () { doL
           erpAddTableSearch(table, "Search tax forms\u2026");
           var taxFormsCsvBtn = document.createElement("button");
           taxFormsCsvBtn.type = "button";
-          taxFormsCsvBtn.textContent = "Export CSV";
+          taxFormsCsvBtn.textContent = "Export forms CSV";
           taxFormsCsvBtn.addEventListener("click", function () {
-            window.open("/api/erp/accounting/payroll/tax-forms.csv");
+            erpDownloadCsv("/api/erp/accounting/payroll/tax-forms.csv", "payroll-tax-forms.csv");
           });
           wrap.appendChild(taxFormsCsvBtn);
           if (forms.some(function (f) { return f.run_count === 0; })) {
@@ -13161,7 +13170,7 @@ document.getElementById("logoutBtn").addEventListener("click", function () { doL
             csvBtn.type = "button";
             csvBtn.textContent = "Export CSV";
             csvBtn.addEventListener("click", function () {
-              window.open(erpAcctReportCsvUrl());
+              erpDownloadCsv(erpAcctReportCsvUrl(), erpAcctReportCsvFilename());
             });
             wrap.appendChild(csvBtn);
           }
@@ -14132,7 +14141,7 @@ document.getElementById("logoutBtn").addEventListener("click", function () { doL
           agCsvBtn.type = "button";
           agCsvBtn.textContent = "Export CSV";
           agCsvBtn.addEventListener("click", function () {
-            window.open("/api/erp/accounting/aging.csv?as_of=" + encodeURIComponent(ag.as_of));
+            erpDownloadCsv("/api/erp/accounting/aging.csv?as_of=" + encodeURIComponent(ag.as_of), "aging-" + ag.as_of + ".csv");
           });
           wrap.appendChild(agCsvBtn);
           wrap.appendChild(erpSectionTitle("Accounts receivable"));
