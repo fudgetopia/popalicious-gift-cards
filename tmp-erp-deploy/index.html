@@ -6634,6 +6634,13 @@ document.getElementById("logoutBtn").addEventListener("click", function () { doL
               renderErpAccountingDetail();
             });
             if (erpAcctCanWrite()) jToolbar.appendChild(newEntryBtn);
+            var journalCsvBtn = document.createElement("button");
+            journalCsvBtn.type = "button";
+            journalCsvBtn.textContent = "Export CSV";
+            journalCsvBtn.addEventListener("click", function () {
+              window.open("/api/erp/accounting/journal.csv");
+            });
+            jToolbar.appendChild(journalCsvBtn);
             els.body.appendChild(jToolbar);
             // Wave 3 B9 (SOP 9.33): pending journal approvals show
             // here as "Awaiting approval" with Approve / Reject for
@@ -8791,6 +8798,13 @@ document.getElementById("logoutBtn").addEventListener("click", function () { doL
           var totLine = document.createElement("p");
           totLine.textContent = "Month " + (v.label || "") + " \u2014 Budget " + erpMoney(t.budget_cents || 0) + " \u2014 Actual " + erpMoney(t.actual_cents || 0) + " \u2014 Variance " + erpMoney(t.variance_cents || 0) + (t.variance_pct === null || t.variance_pct === undefined ? "" : " (" + t.variance_pct + "%)") + " \u2014 " + (t.budgeted_account_count || 0) + " budgeted accounts.";
           wrap.appendChild(totLine);
+          var budgetCsvBtn = document.createElement("button");
+          budgetCsvBtn.type = "button";
+          budgetCsvBtn.textContent = "Export CSV";
+          budgetCsvBtn.addEventListener("click", function () {
+            window.open("/api/erp/accounting/budgets/variance.csv?period=" + encodeURIComponent(erpAcctBudgetMonth()));
+          });
+          wrap.appendChild(budgetCsvBtn);
           if (!(v.rows || []).length && !(v.unbudgeted || []).length) {
             var none = document.createElement("p");
             none.textContent = "No budgets and no activity this month yet. Set a budget above to start planning.";
@@ -9046,6 +9060,14 @@ document.getElementById("logoutBtn").addEventListener("click", function () { doL
             short.textContent = "Shortfall weeks: none \u2014 no week closes below $0.00.";
           }
           wrap.appendChild(short);
+          var cfCsvBtn = document.createElement("button");
+          cfCsvBtn.type = "button";
+          cfCsvBtn.textContent = "Export CSV";
+          cfCsvBtn.addEventListener("click", function () {
+            var asOf = erpState.acctTreasuryAsOf || "";
+            window.open("/api/erp/accounting/cash-forecast.csv" + (asOf ? "?as_of=" + encodeURIComponent(asOf) : ""));
+          });
+          wrap.appendChild(cfCsvBtn);
           var table = document.createElement("table");
           var head = document.createElement("tr");
           ["Week", "Dates", "Opening", "In", "Out", "Closing", "Shortfall"].forEach(function (h) {
@@ -10254,6 +10276,13 @@ document.getElementById("logoutBtn").addEventListener("click", function () { doL
           note.className = "erp-form-status";
           note.textContent = tb.balanced ? "Balanced \u2014 debits equal credits." : "OUT OF BALANCE \u2014 debits do not equal credits.";
           wrap.appendChild(note);
+          var tbCsvBtn = document.createElement("button");
+          tbCsvBtn.type = "button";
+          tbCsvBtn.textContent = "Export CSV";
+          tbCsvBtn.addEventListener("click", function () {
+            window.open("/api/erp/accounting/trial-balance.csv");
+          });
+          wrap.appendChild(tbCsvBtn);
           return wrap;
         }
 
@@ -10489,6 +10518,23 @@ document.getElementById("logoutBtn").addEventListener("click", function () { doL
                 wrap.appendChild(rmNone);
               }
             }
+            var taxCsvToolbar = document.createElement("div");
+            taxCsvToolbar.className = "erp-toolbar";
+            var taxLiabCsvBtn = document.createElement("button");
+            taxLiabCsvBtn.type = "button";
+            taxLiabCsvBtn.textContent = "Export liability CSV";
+            taxLiabCsvBtn.addEventListener("click", function () {
+              window.open("/api/erp/accounting/tax/liability.csv");
+            });
+            taxCsvToolbar.appendChild(taxLiabCsvBtn);
+            var taxFilingsCsvBtn = document.createElement("button");
+            taxFilingsCsvBtn.type = "button";
+            taxFilingsCsvBtn.textContent = "Export filings CSV";
+            taxFilingsCsvBtn.addEventListener("click", function () {
+              window.open("/api/erp/accounting/tax/filings.csv");
+            });
+            taxCsvToolbar.appendChild(taxFilingsCsvBtn);
+            wrap.appendChild(taxCsvToolbar);
           }
           wrap.appendChild(erpAcctTaxNexusSection());
           wrap.appendChild(erpAcctTaxFilingSection());
@@ -11455,6 +11501,13 @@ document.getElementById("logoutBtn").addEventListener("click", function () { doL
           wrap.appendChild(erpAcctPayrollDisbursementSection());
           wrap.appendChild(erpSectionTitle("Payroll tax filings"));
           wrap.appendChild(erpAcctPayrollFilingsTable());
+          var payrollFilingsCsvBtn = document.createElement("button");
+          payrollFilingsCsvBtn.type = "button";
+          payrollFilingsCsvBtn.textContent = "Export filings CSV";
+          payrollFilingsCsvBtn.addEventListener("click", function () {
+            window.open("/api/erp/accounting/payroll/tax-filings.csv");
+          });
+          wrap.appendChild(payrollFilingsCsvBtn);
           wrap.appendChild(erpAcctPayrollTaxFormsSection());
           wrap.appendChild(erpAcctPayrollGarnishmentsSection());
           if (erpState.acctPayrollError) {
@@ -12041,6 +12094,13 @@ document.getElementById("logoutBtn").addEventListener("click", function () { doL
           });
           wrap.appendChild(table);
           erpAddTableSearch(table, "Search tax forms\u2026");
+          var taxFormsCsvBtn = document.createElement("button");
+          taxFormsCsvBtn.type = "button";
+          taxFormsCsvBtn.textContent = "Export CSV";
+          taxFormsCsvBtn.addEventListener("click", function () {
+            window.open("/api/erp/accounting/payroll/tax-forms.csv");
+          });
+          wrap.appendChild(taxFormsCsvBtn);
           if (forms.some(function (f) { return f.run_count === 0; })) {
             var zeroNote = document.createElement("p");
             zeroNote.textContent = "A form with 0 runs is an empty draft for a quarter with no payroll \u2014 all figures are zero, and it is not a filing.";
@@ -14068,6 +14128,13 @@ document.getElementById("logoutBtn").addEventListener("click", function () { doL
           var asOf = document.createElement("p");
           asOf.textContent = "As of " + ag.as_of;
           wrap.appendChild(asOf);
+          var agCsvBtn = document.createElement("button");
+          agCsvBtn.type = "button";
+          agCsvBtn.textContent = "Export CSV";
+          agCsvBtn.addEventListener("click", function () {
+            window.open("/api/erp/accounting/aging.csv?as_of=" + encodeURIComponent(ag.as_of));
+          });
+          wrap.appendChild(agCsvBtn);
           wrap.appendChild(erpSectionTitle("Accounts receivable"));
           wrap.appendChild(erpAcctAgingSection("Customer", ag.ar));
           wrap.appendChild(erpSectionTitle("Accounts payable"));
@@ -30095,22 +30162,25 @@ function renderErpScheduledReports(body) {
   // or monthly cadence. Delivery runs from a cron/VM job, not from
   // this page -- this tab only manages the schedules. Recipients are
   // admin emails only (the server refuses any other address, at
-  // create time and again at send time). Profit & loss carries
-  // accounting.read and is checked at send time. A failed send is
-  // logged, never retried silently, and last-sent only moves on
-  // success. day_of_week follows the server convention Monday=0 ..
-  // Sunday=6. Staff with reports.read see the list read-only; the
-  // Add form and the Send now / Edit / Delete buttons are admin-only.
+  // create time and again at send time). Profit & loss, balance sheet,
+  // and cash flow carry accounting.read and are checked at send time.
+  // A failed send is logged, never retried silently, and last-sent
+  // only moves on success. day_of_week follows the server convention
+  // Monday=0 .. Sunday=6. Staff with reports.read see the list
+  // read-only; the Add form and the Send now / Edit / Delete buttons
+  // are admin-only.
   var isAdmin = erpIsAdmin();
   var weekdays = ["Monday", "Tuesday", "Wednesday", "Thursday",
                   "Friday", "Saturday", "Sunday"];
   var reportOptions = [["sales", "Sales"],
                        ["inventory_valuation", "Inventory valuation"],
                        ["spend_by_vendor", "Spend by vendor"],
-                       ["profit_loss", "Profit & loss"]];
+                       ["profit_loss", "Profit & loss"],
+                       ["balance_sheet", "Balance sheet"],
+                       ["cash_flow", "Cash flow"]];
   var note = document.createElement("p");
   note.style.color = "var(--muted)";
-  note.textContent = "Push a report to admin inboxes on a weekly or monthly cadence. The CSV attached to each email is the same export the report tab produces for that period. Recipients must be admin emails -- never customers or vendors. A weekly report covers the 7 days ending on the send day; a monthly report covers the whole previous calendar month; Inventory valuation is a snapshot as of the send day. Delivery runs from a scheduled job, not from this page; use Send now to test a schedule immediately.";
+  note.textContent = "Push a report to admin inboxes on a weekly or monthly cadence. The CSV attached to each email is the same export the report tab produces for that period. Recipients must be admin emails -- never customers or vendors. A weekly report covers the 7 days ending on the send day; a monthly report covers the whole previous calendar month; Inventory valuation and Balance sheet are snapshots as of the send day. Delivery runs from a scheduled job, not from this page; use Send now to test a schedule immediately.";
   body.appendChild(note);
   var status = document.createElement("p");
   status.style.color = "var(--muted)";
@@ -30359,6 +30429,9 @@ function renderErpEsgReport(body) {
   note.style.color = "var(--muted)";
   note.textContent = "Admin-entered sustainability metrics by month — energy use, waste, packaging, or anything else you define. No baselines, no benchmarks: a month with no entered value shows as —, never as zero. Change compares against the previous month with an entered value; change % is blank when there is no previous value or it was zero.";
   body.appendChild(note);
+  var esgCsvBar = document.createElement("div");
+  esgCsvBar.appendChild(erpCsvButton("Export CSV", function () { return "/api/erp/reports/esg"; }));
+  body.appendChild(esgCsvBar);
   var adminWrap = document.createElement("div");
   body.appendChild(adminWrap);
   var out = document.createElement("div");
