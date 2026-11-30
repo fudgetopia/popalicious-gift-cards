@@ -187,12 +187,12 @@ button { font-family: inherit; }
          button; see erpField). Same look as a form label, and full-width
          so the editor is a usable writing box, not a squeezed column. */
       .erp-field-rich { display: inline-flex; gap: 6px; align-items: center; flex: 1 1 100%; min-width: 0; font-size: 14px; font-weight: 400; }
-      /* Plain capped textareas (job-role sections, Nov 30, 2026):
-         full-width like the rich editor — label above, textarea
-         spanning the form width, one section per row, so no section
-         hides in a squeezed column of the wrapping form row. */
-      .erp-form label.erp-field-full { display: flex; flex: 1 1 100%; flex-direction: column; align-items: stretch; gap: 4px; }
-      .erp-form label.erp-field-full textarea { width: 100%; min-height: 96px; padding: 8px 10px; border: 2px solid var(--ink); box-sizing: border-box; }
+      /* Rich-text job-role sections (Nov 30, 2026 full-width; Dec 1,
+         2026 rich editor): label above, editor spanning the form
+         width, one section per row, so no section hides in a
+         squeezed column of the wrapping form row. The wrapper is a
+         plain div, not a <label> — see erpHrRichSection. */
+      .erp-form .erp-field-full { display: flex; flex: 1 1 100%; flex-direction: column; align-items: stretch; gap: 4px; }
       .erp-field-rich .erp-field-label { font-weight: 700; font-size: 14px; }
       .erp-rich-toolbar { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; padding: 6px; border: 2px solid var(--ink); border-bottom: none; background: #f4f4f4; }
       .erp-rich-toolbar button { min-height: 36px; min-width: 36px; padding: 6px 9px; border: 1px solid var(--ink); background: #fff; font-weight: 800; font-size: 14px; cursor: pointer; }
@@ -39802,31 +39802,41 @@ function erpHrRoleShifts(role) {
 function erpHrRoleShiftLabel(role) {
   return erpHrRoleShifts(role).join(", ");
 }
-/* A plain textarea with the same "N / 5,000 characters" cap display
-   as the rich-text description field. Full-width (Nov 30, 2026):
-   the label carries .erp-field-full, so each section sits on its
-   own row with the label above and the textarea spanning the form
-   width — used only by the four job-role sections, so nothing else
-   moves. Returns { field, input }. */
-function erpHrCappedTextarea(labelText, placeholder, value) {
-  var label = document.createElement("label");
-  label.className = "erp-field-full";
-  label.textContent = labelText + " ";
-  var ta = document.createElement("textarea");
-  ta.placeholder = placeholder;
-  ta.maxLength = 5000;
-  ta.rows = 4;
-  ta.value = value || "";
-  label.appendChild(ta);
-  var count = document.createElement("span");
-  count.className = "erp-rich-count";
-  label.appendChild(count);
-  function update() {
-    count.textContent = (ta.value || "").length.toLocaleString() + " / 5,000 characters";
-  }
-  ta.addEventListener("input", update);
-  update();
-  return { field: label, input: ta };
+/* A rich-text section box for the job-role form (Dec 1, 2026): the
+   shared erpRichText editor — toolbar (bold, size, lists, etc.)
+   appears on focus, same as every other wired field — in the
+   full-width layout the sections have had since Nov 30, 2026: the
+   label sits above the box and the box spans the form width, one
+   section per row. A plain <div> carries the label, NOT a <label>:
+   a label's activation behavior fires a synthetic click on the
+   toolbar's Bold button (see erpField) — the same reason erpField
+   wraps rich editors in a div. The editor keeps the 5,000-character
+   cap with the same "N / 5,000 characters" live count as the other
+   wired fields (the count is the stored HTML length, markup
+   included — the 5000-cap decision for wired rich-text fields is
+   still open). Returns { field, input } where input is the editor
+   wrapper — it behaves like a textarea (.value reads/writes
+   sanitized HTML). Used only by the four job-role sections, so
+   nothing else moves. */
+function erpHrRichSection(labelText, placeholder, value) {
+  var wrap = document.createElement("div");
+  wrap.className = "erp-field-full";
+  var t = document.createElement("span");
+  t.className = "erp-field-label";
+  t.textContent = labelText;
+  wrap.appendChild(t);
+  var rich = erpRichText({ placeholder: placeholder, maxLength: 5000 });
+  rich.value = value || "";
+  wrap.appendChild(rich);
+  return { field: wrap, input: rich };
+}
+/* A section value counts as empty when it has no text — a cleared
+   rich editor can store "<br>" (or an empty paragraph), which must
+   still read "—" in the renders, not a blank box. Plain-text legacy
+   values pass through unchanged. */
+function erpHrRoleSectionEmpty(v) {
+  var s = v == null ? "" : String(v);
+  return !s.replace(/<[^>]*>/g, "").replace(/&nbsp;/gi, " ").replace(/\u00a0/g, " ").trim();
 }
 /* The full role form fields, shared by Add role and the detail Edit
    toggle. Position is the actual job title (Title stays the role
@@ -39838,8 +39848,9 @@ function erpHrCappedTextarea(labelText, placeholder, value) {
    category is Production/Event/Store/Drivers/Management; Reports to
    is the free-text title of the supervisor — no role picker, no
    link. Then the four document sections, each its own full-width
-   textarea on its own row (label above, box spanning the form
-   width), each optional, each capped at 5000 characters. LOCATION is
+   rich-text editor on its own row (label above, box spanning the
+   form width, toolbar on focus), each optional, each capped at 5000
+   characters. LOCATION is
    deliberately NOT on the form: it is added at the job posting /
    hiring stage, not on the role. Returns { wrap, values(), inputs }. */
 function erpHrRoleFormFields(role) {
@@ -39920,13 +39931,13 @@ function erpHrRoleFormFields(role) {
   reportsInput.placeholder = "Reports to";
   reportsInput.value = r.reports_to || "";
   wrap.appendChild(erpField("Reports to", reportsInput));
-  var desc = erpHrCappedTextarea("Description", "Description", r.description || "");
+  var desc = erpHrRichSection("Description", "Description", r.description || "");
   wrap.appendChild(desc.field);
-  var whats = erpHrCappedTextarea("What's in it for you", "What's in it for you", r.whats_in_it_for_you || "");
+  var whats = erpHrRichSection("What's in it for you", "What's in it for you", r.whats_in_it_for_you || "");
   wrap.appendChild(whats.field);
-  var bring = erpHrCappedTextarea("What you bring to the table", "What you bring to the table", r.what_you_bring || "");
+  var bring = erpHrRichSection("What you bring to the table", "What you bring to the table", r.what_you_bring || "");
   wrap.appendChild(bring.field);
-  var duties = erpHrCappedTextarea("Job duties and functions", "Job duties and functions", r.job_duties || "");
+  var duties = erpHrRichSection("Job duties and functions", "Job duties and functions", r.job_duties || "");
   wrap.appendChild(duties.field);
   return {
     wrap: wrap,
@@ -39942,10 +39953,10 @@ function erpHrRoleFormFields(role) {
         employment_type: empTypeSel.value,
         job_category: catSel.value,
         reports_to: reportsInput.value,
-        description: desc.input.value,
-        whats_in_it_for_you: whats.input.value,
-        what_you_bring: bring.input.value,
-        job_duties: duties.input.value
+        description: erpHrRoleSectionEmpty(desc.input.value) ? "" : desc.input.value,
+        whats_in_it_for_you: erpHrRoleSectionEmpty(whats.input.value) ? "" : whats.input.value,
+        what_you_bring: erpHrRoleSectionEmpty(bring.input.value) ? "" : bring.input.value,
+        job_duties: erpHrRoleSectionEmpty(duties.input.value) ? "" : duties.input.value
       };
     }
   };
@@ -39953,8 +39964,13 @@ function erpHrRoleFormFields(role) {
 /* The job-description document: the finished role as a big-company
    online job posting — main column with the title + Position and the
    four section boxes, and a right-hand sidebar carrying salary
-   range, category, shift, employment type, and reports to. Plain text only: every
-   user value goes through textContent, never innerHTML. All four
+   range, category, shift, employment type, and reports to. The four
+   sections are rich text (Dec 1, 2026): each renders through
+   erpSetRichHtml, so bold, size, lists, and links show as
+   formatting — the value is sanitized on save and again on every
+   render, and plain-text legacy values still read as plain text.
+   Title, Position, and the sidebar facts stay plain textContent,
+   never innerHTML. All four
    section headings always render — an empty section reads "—", so
    no heading ever goes missing (Nov 30, 2026: this supersedes the
    Nov 27 "empty ones don't render" rule for these four sections
@@ -39988,7 +40004,8 @@ function erpHrRolePostingEl(role) {
     box.appendChild(h3);
     var p = document.createElement("p");
     p.style.whiteSpace = "pre-line";
-    p.textContent = sec[1] || "—";
+    if (erpHrRoleSectionEmpty(sec[1])) p.textContent = "—";
+    else erpSetRichHtml(p, sec[1]);
     box.appendChild(p);
     main.appendChild(box);
   });
@@ -40253,12 +40270,15 @@ function erpHrRoleDetailEl(role, openInfo, status, reload) {
     editWrap.appendChild(cancelBtn);
     wrap.insertBefore(editWrap, tableWrap);
   });
-  // Document sections (empty ones read "—" here so the admin sees
-  // what is still missing; the posting omits them instead).
+  // Document sections: all four headings always render in both the
+  // detail view and the posting, empty ones read "—" (Nov 30, 2026).
+  // All four are rich text (Dec 1, 2026) and render through
+  // erpSetRichHtml; a text-empty value (including a cleared editor's
+  // "<br>") reads "—", never a blank box.
   wrap.appendChild(erpSectionTitle("Description"));
   var descP = document.createElement("p");
-  if (role.description) erpSetRichHtml(descP, role.description);
-  else descP.textContent = "—";
+  if (erpHrRoleSectionEmpty(role.description)) descP.textContent = "—";
+  else erpSetRichHtml(descP, role.description);
   wrap.appendChild(descP);
   [["What's in it for you", role.whats_in_it_for_you],
    ["What you bring to the table", role.what_you_bring],
@@ -40266,7 +40286,8 @@ function erpHrRoleDetailEl(role, openInfo, status, reload) {
     wrap.appendChild(erpSectionTitle(sec[0]));
     var p = document.createElement("p");
     p.style.whiteSpace = "pre-line";
-    p.textContent = sec[1] || "—";
+    if (erpHrRoleSectionEmpty(sec[1])) p.textContent = "—";
+    else erpSetRichHtml(p, sec[1]);
     wrap.appendChild(p);
   });
   return wrap;
