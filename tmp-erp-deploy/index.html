@@ -39931,14 +39931,19 @@ function erpHrRoleFormFields(role) {
   reportsInput.placeholder = "Reports to";
   reportsInput.value = r.reports_to || "";
   wrap.appendChild(erpField("Reports to", reportsInput));
+  /* Section order (Nov 30, 2026): Description, Job duties and
+     functions, What's in it for you, What you bring to the table —
+     the duties come right after the description, before the two
+     pitch boxes. Same order in the detail view, the posting, and
+     print. */
   var desc = erpHrRichSection("Description", "Description", r.description || "");
   wrap.appendChild(desc.field);
+  var duties = erpHrRichSection("Job duties and functions", "Job duties and functions", r.job_duties || "");
+  wrap.appendChild(duties.field);
   var whats = erpHrRichSection("What's in it for you", "What's in it for you", r.whats_in_it_for_you || "");
   wrap.appendChild(whats.field);
   var bring = erpHrRichSection("What you bring to the table", "What you bring to the table", r.what_you_bring || "");
   wrap.appendChild(bring.field);
-  var duties = erpHrRichSection("Job duties and functions", "Job duties and functions", r.job_duties || "");
-  wrap.appendChild(duties.field);
   return {
     wrap: wrap,
     inputs: { title: titleInput, position: positionInput, status: statusSel, baseSalaryRange: salaryInput, shift: shiftBoxes, employmentType: empTypeSel, jobCategory: catSel, reportsTo: reportsInput, description: desc.input, whatsInItForYou: whats.input, whatYouBring: bring.input, jobDuties: duties.input },
@@ -39963,7 +39968,9 @@ function erpHrRoleFormFields(role) {
 }
 /* The job-description document: the finished role as a big-company
    online job posting — main column with the title + Position and the
-   four section boxes, and a right-hand sidebar carrying salary
+   four section boxes, in the Nov 30, 2026 order: Description, Job
+   duties and functions, What's in it for you, What you bring to the
+   table — and a right-hand sidebar carrying salary
    range, category, shift, employment type, and reports to. The four
    sections are rich text (Dec 1, 2026): each renders through
    erpSetRichHtml, so bold, size, lists, and links show as
@@ -39994,9 +40001,9 @@ function erpHrRolePostingEl(role) {
     pos.textContent = r.position;
     main.appendChild(pos);
   }
-  [["Description", r.description], ["What's in it for you", r.whats_in_it_for_you],
-   ["What you bring to the table", r.what_you_bring],
-   ["Job duties and functions", r.job_duties]].forEach(function (sec) {
+  [["Description", r.description], ["Job duties and functions", r.job_duties],
+   ["What's in it for you", r.whats_in_it_for_you],
+   ["What you bring to the table", r.what_you_bring]].forEach(function (sec) {
     var box = document.createElement("div");
     box.className = "erp-job-posting-box";
     var h3 = document.createElement("h3");
@@ -40049,6 +40056,37 @@ function erpShowPrintRolePosting(role) {
   }
   if (!view.parentNode) document.body.appendChild(view);
   view.replaceChildren();
+  /* One-sheet print (Nov 30, 2026): the posting prints on a single
+     US Letter sheet with no boxes. The rules live in an injected
+     <style> — the same discipline as the A6 label print path — so
+     the @page size/margins cannot leak into any other print (the
+     label path injects its own A6 @page the same way), and
+     replaceChildren() in the hide path removes this style along
+     with the rest of the print view. Screen rendering is untouched:
+     the boxes stay on screen. */
+  var printStyle = document.createElement("style");
+  printStyle.id = "erpRolePostingPrintStyle";
+  printStyle.textContent =
+    "@page{size:Letter;margin:0.4in;}" +
+    "@media print{" +
+    "body.erp-printing{background:#fff;}" +
+    "body.erp-printing #erpPrintView{padding-top:0;background:#fff;}" +
+    "#erpPrintView .erp-print-bar{display:none !important;}" +
+    "#erpPrintView .erp-job-posting{display:block;margin:0;}" +
+    "#erpPrintView .erp-job-posting-main h2{font-size:14pt;line-height:1.15;margin:0 0 2pt;}" +
+    "#erpPrintView .erp-job-posting-position{font-size:9.5pt;line-height:1.2;margin:0 0 6pt;}" +
+    "#erpPrintView .erp-job-posting-box{border:0;background:none;box-shadow:none;padding:0;margin:0 0 4pt;}" +
+    "#erpPrintView .erp-job-posting-box h3{font-size:10pt;line-height:1.15;margin:0 0 1pt;}" +
+    "#erpPrintView .erp-job-posting-box p{font-size:9pt;line-height:1.25;margin:0;}" +
+    "#erpPrintView .erp-job-posting-box ul,#erpPrintView .erp-job-posting-box ol{margin:0 0 0 14pt;padding:0;}" +
+    "#erpPrintView .erp-job-posting-box li{font-size:9pt;line-height:1.2;margin:0;}" +
+    "#erpPrintView .erp-job-posting-side{border:0;background:none;padding:0;margin:5pt 0 0;font-size:9pt;line-height:1.25;}" +
+    "#erpPrintView .erp-job-posting-side h3{display:none;}" +
+    "#erpPrintView .erp-job-posting-fact{display:inline-block;margin:0 14pt 2pt 0;}" +
+    "#erpPrintView .erp-job-posting-fact span{display:inline;}" +
+    "#erpPrintView .erp-job-posting-fact span:first-child::after{content:\": \";}" +
+    "}";
+  view.appendChild(printStyle);
   var bar = document.createElement("div");
   bar.className = "erp-print-bar";
   var go = document.createElement("button");
@@ -40076,6 +40114,18 @@ function erpHidePrintRolePosting() {
   var view = document.getElementById("erpPrintView");
   if (view) view.replaceChildren();
   document.body.classList.remove("erp-printing");
+  /* Return to the posting view the print came from (Nov 30, 2026):
+     the posting is still rendered underneath — selectedRolePosting
+     is untouched by the print flow — but the print view opened at
+     scroll 0, so without this the user is left at the top of the
+     very long HR page while the role sits thousands of pixels down
+     it. The print view's own posting copy is gone by now
+     (replaceChildren above), so the query finds the posting
+     underneath, and the same role stays selected. */
+  if (typeof document.querySelector === "function") {
+    var posting = document.querySelector(".erp-job-posting");
+    if (posting && posting.scrollIntoView) posting.scrollIntoView({ block: "start" });
+  }
 }
 /* Cmd/Ctrl+P while the posting is showing prints only the posting:
    route the print into the same print view the Print button opens,
@@ -40280,9 +40330,9 @@ function erpHrRoleDetailEl(role, openInfo, status, reload) {
   if (erpHrRoleSectionEmpty(role.description)) descP.textContent = "—";
   else erpSetRichHtml(descP, role.description);
   wrap.appendChild(descP);
-  [["What's in it for you", role.whats_in_it_for_you],
-   ["What you bring to the table", role.what_you_bring],
-   ["Job duties and functions", role.job_duties]].forEach(function (sec) {
+  [["Job duties and functions", role.job_duties],
+   ["What's in it for you", role.whats_in_it_for_you],
+   ["What you bring to the table", role.what_you_bring]].forEach(function (sec) {
     wrap.appendChild(erpSectionTitle(sec[0]));
     var p = document.createElement("p");
     p.style.whiteSpace = "pre-line";
