@@ -187,6 +187,12 @@ button { font-family: inherit; }
          button; see erpField). Same look as a form label, and full-width
          so the editor is a usable writing box, not a squeezed column. */
       .erp-field-rich { display: inline-flex; gap: 6px; align-items: center; flex: 1 1 100%; min-width: 0; font-size: 14px; font-weight: 400; }
+      /* Plain capped textareas (job-role sections, Nov 30, 2026):
+         full-width like the rich editor — label above, textarea
+         spanning the form width, one section per row, so no section
+         hides in a squeezed column of the wrapping form row. */
+      .erp-form label.erp-field-full { display: flex; flex: 1 1 100%; flex-direction: column; align-items: stretch; gap: 4px; }
+      .erp-form label.erp-field-full textarea { width: 100%; min-height: 96px; padding: 8px 10px; border: 2px solid var(--ink); box-sizing: border-box; }
       .erp-field-rich .erp-field-label { font-weight: 700; font-size: 14px; }
       .erp-rich-toolbar { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; padding: 6px; border: 2px solid var(--ink); border-bottom: none; background: #f4f4f4; }
       .erp-rich-toolbar button { min-height: 36px; min-width: 36px; padding: 6px 9px; border: 1px solid var(--ink); background: #fff; font-weight: 800; font-size: 14px; cursor: pointer; }
@@ -39773,10 +39779,38 @@ function erpHrRoleStatusLabel(role) {
   if (role && (role.active === 0 || role.active === false)) return "Inactive";
   return "Active";
 }
+/* Shift is multi-value since Nov 30, 2026: Day / Evening / Night /
+   Weekend, stored comma-joined ("Day, Weekend") and returned as
+   both the display string `shift` and the list `shifts`. A role
+   saved before then carries a single value ("Evening"), which
+   parses to one shift — no migration, no data loss. Unknown values
+   never reach here: the backend rejects them. */
+function erpHrRoleShifts(role) {
+  var r = role || {};
+  var list = [];
+  if (Array.isArray(r.shifts)) list = r.shifts.slice();
+  else if (typeof r.shift === "string" && r.shift) list = r.shift.split(",");
+  var known = ["Day", "Evening", "Night", "Weekend"];
+  var out = [];
+  list.forEach(function (s) {
+    s = String(s == null ? "" : s).trim();
+    if (s && known.indexOf(s) >= 0 && out.indexOf(s) < 0) out.push(s);
+  });
+  out.sort(function (a, b) { return known.indexOf(a) - known.indexOf(b); });
+  return out;
+}
+function erpHrRoleShiftLabel(role) {
+  return erpHrRoleShifts(role).join(", ");
+}
 /* A plain textarea with the same "N / 5,000 characters" cap display
-   as the rich-text description field. Returns { field, input }. */
+   as the rich-text description field. Full-width (Nov 30, 2026):
+   the label carries .erp-field-full, so each section sits on its
+   own row with the label above and the textarea spanning the form
+   width — used only by the four job-role sections, so nothing else
+   moves. Returns { field, input }. */
 function erpHrCappedTextarea(labelText, placeholder, value) {
   var label = document.createElement("label");
+  label.className = "erp-field-full";
   label.textContent = labelText + " ";
   var ta = document.createElement("textarea");
   ta.placeholder = placeholder;
@@ -39797,11 +39831,15 @@ function erpHrCappedTextarea(labelText, placeholder, value) {
 /* The full role form fields, shared by Add role and the detail Edit
    toggle. Position is the actual job title (Title stays the role
    name); Status is Active/Inactive; Base salary range is free text
-   and is shown to applicants; Shift is Day/Evening/Night; Job
+   and is shown to applicants; Shift is one or more of
+   Day/Evening/Night/Weekend (checkboxes — tick every shift the role
+   covers, or none); Employment Type is Full-time or Part-time,
+   single choice from a dropdown; Job
    category is Production/Event/Store/Drivers/Management; Reports to
    is the free-text title of the supervisor — no role picker, no
-   link. Then the four document sections, each its own textarea,
-   each optional, each capped at 5000 characters. LOCATION is
+   link. Then the four document sections, each its own full-width
+   textarea on its own row (label above, box spanning the form
+   width), each optional, each capped at 5000 characters. LOCATION is
    deliberately NOT on the form: it is added at the job posting /
    hiring stage, not on the role. Returns { wrap, values(), inputs }. */
 function erpHrRoleFormFields(role) {
@@ -39831,15 +39869,43 @@ function erpHrRoleFormFields(role) {
   salaryInput.placeholder = "$16–$19/hr";
   salaryInput.value = r.base_salary_range || "";
   wrap.appendChild(erpField("Base salary range (shown to applicants)", salaryInput));
-  var shiftSel = document.createElement("select");
-  [["", "— Select —"], ["Day", "Day"], ["Evening", "Evening"], ["Night", "Night"]].forEach(function (p) {
+  /* Shift is multi-select since Nov 30, 2026: one checkbox per
+     shift (Day / Evening / Night / Weekend) — tick every shift the
+     role covers, or none. The group is NOT wrapped in erpField: a
+     <label> cannot hold the per-option labels (nested labels are
+     invalid, and the outer label's activation would toggle the
+     first box), so the heading is a plain span, the same shape as
+     the rich-editor field above. */
+  var shiftWrap = document.createElement("div");
+  var shiftLabel = document.createElement("span");
+  shiftLabel.className = "erp-field-label";
+  shiftLabel.textContent = "Shift";
+  shiftWrap.appendChild(shiftLabel);
+  var shiftBoxes = [];
+  var pickedShifts = erpHrRoleShifts(r);
+  ["Day", "Evening", "Night", "Weekend"].forEach(function (s) {
+    var lab = document.createElement("label");
+    var box = document.createElement("input");
+    box.type = "checkbox";
+    box.value = s;
+    box.checked = pickedShifts.indexOf(s) >= 0;
+    lab.appendChild(box);
+    var labText = document.createElement("span");
+    labText.textContent = " " + s;
+    lab.appendChild(labText);
+    shiftWrap.appendChild(lab);
+    shiftBoxes.push(box);
+  });
+  wrap.appendChild(shiftWrap);
+  var empTypeSel = document.createElement("select");
+  [["", "— Select —"], ["Full-time", "Full-time"], ["Part-time", "Part-time"]].forEach(function (p) {
     var o = document.createElement("option");
     o.value = p[0];
     o.textContent = p[1];
-    shiftSel.appendChild(o);
+    empTypeSel.appendChild(o);
   });
-  shiftSel.value = r.shift || "";
-  wrap.appendChild(erpField("Shift", shiftSel));
+  empTypeSel.value = r.employment_type || "";
+  wrap.appendChild(erpField("Employment Type", empTypeSel));
   var catSel = document.createElement("select");
   [["", "— Select —"], ["Production", "Production"], ["Event", "Event"], ["Store", "Store"], ["Drivers", "Drivers"], ["Management", "Management"]].forEach(function (p) {
     var o = document.createElement("option");
@@ -39864,7 +39930,7 @@ function erpHrRoleFormFields(role) {
   wrap.appendChild(duties.field);
   return {
     wrap: wrap,
-    inputs: { title: titleInput, position: positionInput, status: statusSel, baseSalaryRange: salaryInput, shift: shiftSel, jobCategory: catSel, reportsTo: reportsInput, description: desc.input, whatsInItForYou: whats.input, whatYouBring: bring.input, jobDuties: duties.input },
+    inputs: { title: titleInput, position: positionInput, status: statusSel, baseSalaryRange: salaryInput, shift: shiftBoxes, employmentType: empTypeSel, jobCategory: catSel, reportsTo: reportsInput, description: desc.input, whatsInItForYou: whats.input, whatYouBring: bring.input, jobDuties: duties.input },
     values: function () {
       return {
         title: titleInput.value,
@@ -39872,7 +39938,8 @@ function erpHrRoleFormFields(role) {
         status: statusSel.value,
         active: statusSel.value === "Active" ? 1 : 0,
         base_salary_range: salaryInput.value,
-        shift: shiftSel.value,
+        shift: shiftBoxes.filter(function (b) { return b.checked; }).map(function (b) { return b.value; }),
+        employment_type: empTypeSel.value,
         job_category: catSel.value,
         reports_to: reportsInput.value,
         description: desc.input.value,
@@ -39886,10 +39953,13 @@ function erpHrRoleFormFields(role) {
 /* The job-description document: the finished role as a big-company
    online job posting — main column with the title + Position and the
    four section boxes, and a right-hand sidebar carrying salary
-   range, category, shift, and reports to. Plain text only: every
-   user value goes through textContent, never innerHTML. Empty
-   sections do not render; empty sidebar facts do not render, and
-   when all four are empty there is no sidebar at all. This is the
+   range, category, shift, employment type, and reports to. Plain text only: every
+   user value goes through textContent, never innerHTML. All four
+   section headings always render — an empty section reads "—", so
+   no heading ever goes missing (Nov 30, 2026: this supersedes the
+   Nov 27 "empty ones don't render" rule for these four sections
+   only). Empty sidebar facts do not render, and
+   when all five are empty there is no sidebar at all. This is the
    same render the admin preview ("View job posting") and the print
    path use, so the public listing preview never drifts from what
    prints. */
@@ -39911,7 +39981,6 @@ function erpHrRolePostingEl(role) {
   [["Description", r.description], ["What's in it for you", r.whats_in_it_for_you],
    ["What you bring to the table", r.what_you_bring],
    ["Job duties and functions", r.job_duties]].forEach(function (sec) {
-    if (!sec[1]) return;
     var box = document.createElement("div");
     box.className = "erp-job-posting-box";
     var h3 = document.createElement("h3");
@@ -39919,13 +39988,14 @@ function erpHrRolePostingEl(role) {
     box.appendChild(h3);
     var p = document.createElement("p");
     p.style.whiteSpace = "pre-line";
-    p.textContent = sec[1];
+    p.textContent = sec[1] || "—";
     box.appendChild(p);
     main.appendChild(box);
   });
   posting.appendChild(main);
   var facts = [["Base salary range", r.base_salary_range], ["Job category", r.job_category],
-    ["Shift", r.shift], ["Reports to", r.reports_to]].filter(function (f) { return !!f[1]; });
+    ["Shift", erpHrRoleShiftLabel(r)], ["Employment type", r.employment_type],
+    ["Reports to", r.reports_to]].filter(function (f) { return !!f[1]; });
   if (facts.length) {
     var side = document.createElement("aside");
     side.className = "erp-job-posting-side";
@@ -40031,7 +40101,8 @@ function erpHrRoleDetailEl(role, openInfo, status, reload) {
   var meta = document.createElement("div");
   meta.className = "erp-detail-meta";
   [["Position", role.position], ["Status", erpHrRoleStatusLabel(role)],
-   ["Shift", role.shift], ["Job category", role.job_category]].forEach(function (kv) {
+   ["Shift", erpHrRoleShiftLabel(role)], ["Employment type", role.employment_type],
+   ["Job category", role.job_category]].forEach(function (kv) {
     if (!kv[1]) return;
     var s = document.createElement("span");
     s.textContent = kv[0] + ": " + kv[1];
@@ -40113,7 +40184,8 @@ function erpHrRoleDetailEl(role, openInfo, status, reload) {
   }
   var appCount = role.applicant_count || 0;
   [["Position", role.position], ["Status", erpHrRoleStatusLabel(role)],
-   ["Base salary range", role.base_salary_range], ["Shift", role.shift],
+   ["Base salary range", role.base_salary_range], ["Shift", erpHrRoleShiftLabel(role)],
+   ["Employment type", role.employment_type],
    ["Job category", role.job_category], ["Reports to", role.reports_to],
    ["Applicants", appCount + " applicant" + (appCount === 1 ? "" : "s")],
    ["Open seats", openLine]].forEach(function (kv) {
