@@ -2507,8 +2507,10 @@ def init_db():
         -- (added by the guarded ALTER after this script).
         -- Job-description fields (Nov 27, 2026): position is the
         -- actual job title; base_salary_range is free text shown to
-        -- applicants on the public careers listing; shift and
-        -- job_category are closed enums; reports_to is the free-text
+        -- applicants on the public careers listing; shift is
+        -- multi-value (Day/Evening/Night/Weekend, comma-joined) and
+        -- employment_type is a closed enum (Full-time/Part-time);
+        -- job_category is a closed enum; reports_to is the free-text
         -- title of the supervisor (NO link to another role); the
         -- three section texts plus description are the four boxes of
         -- the printable job description (Description, What's in it
@@ -2525,6 +2527,7 @@ def init_db():
             position TEXT NOT NULL DEFAULT '',
             base_salary_range TEXT NOT NULL DEFAULT '',
             shift TEXT NOT NULL DEFAULT '',
+            employment_type TEXT NOT NULL DEFAULT '',
             job_category TEXT NOT NULL DEFAULT '',
             reports_to TEXT NOT NULL DEFAULT '',
             whats_in_it_for_you TEXT NOT NULL DEFAULT '',
@@ -6742,6 +6745,7 @@ def init_db():
             ("position", "TEXT NOT NULL DEFAULT ''"),
             ("base_salary_range", "TEXT NOT NULL DEFAULT ''"),
             ("shift", "TEXT NOT NULL DEFAULT ''"),
+            ("employment_type", "TEXT NOT NULL DEFAULT ''"),
             ("job_category", "TEXT NOT NULL DEFAULT ''"),
             ("reports_to", "TEXT NOT NULL DEFAULT ''"),
             ("whats_in_it_for_you", "TEXT NOT NULL DEFAULT ''"),
@@ -28921,13 +28925,48 @@ def _hr_role_row(conn, role_id):
                         (role_id,)).fetchone()
 
 
-# Job-description fields (Nov 27, 2026): closed enums for shift and
-# job category; everything else is free text with a length cap.
+# Job-description fields (Nov 27, 2026): closed enums for shift,
+# employment type, and job category; everything else is free text
+# with a length cap. Shift is MULTI-VALUE since Nov 30, 2026
+# (Day/Evening/Night/Weekend, checkboxes in the form); employment
+# type is single-choice (Full-time/Part-time, Nov 30, 2026).
 # Location is deliberately NOT a role field (user decision): it is
 # added at the job posting / hiring stage, not on the role.
-HR_ROLE_SHIFTS = ("Day", "Evening", "Night")
+HR_ROLE_SHIFTS = ("Day", "Evening", "Night", "Weekend")
+HR_ROLE_EMPLOYMENT_TYPES = ("Full-time", "Part-time")
 HR_ROLE_CATEGORIES = ("Production", "Event", "Store", "Drivers",
                       "Management")
+
+
+def _hr_role_shifts_parse(value):
+    """Parse a shift value into the canonical list of shifts, in
+    HR_ROLE_SHIFTS order, duplicates dropped. Accepts a list (what
+    the form posts), a comma-joined string (what the column stores),
+    or a single shift string (what every pre-Nov-30 role stores --
+    a legacy \"Evening\" parses to [\"Evening\"], so existing roles
+    migrate with no data change). None / blank parses to [].
+    Returns None when the value is unusable: a non-string/non-list
+    type, a non-string item, or any unknown shift name."""
+    if value is None:
+        return []
+    if isinstance(value, str):
+        parts = value.split(",")
+    elif isinstance(value, (list, tuple)):
+        parts = list(value)
+    else:
+        return None
+    out = []
+    for part in parts:
+        if not isinstance(part, str):
+            return None
+        part = part.strip()
+        if not part:
+            continue
+        if part not in HR_ROLE_SHIFTS:
+            return None
+        if part not in out:
+            out.append(part)
+    return [s for s in HR_ROLE_SHIFTS if s in out]
 
 
 def _hr_role_col(row, name):
@@ -28981,7 +29020,9 @@ def _hr_role_fields(data, current=None):
     the fields present in the body (plus status, always, resolved
     against the current row). Lengths: description and each section
     <= 5000, position and reports_to <= 100, base_salary_range
-    <= 200. shift / job_category must be one of the closed enums
+    <= 200. shift is multi-value (a list or a comma-joined string,
+    each entry one of the closed shift enums) or blank;
+    employment_type / job_category must be one of the closed enums
     or blank."""
     values = {}
     for key, limit in (("description", 5000),
@@ -29000,14 +29041,29 @@ def _hr_role_fields(data, current=None):
                 return None, "%s must be %d characters or fewer" % (
                     key, limit)
             values[key] = value
-    if "shift" in data:
-        shift = (data.get("shift") or "").strip() \
-            if isinstance(data.get("shift"), str) else data.get("shift")
-        if not isinstance(shift, str):
-            return None, "shift must be Day, Evening, Night or blank"
-        if shift and shift not in HR_ROLE_SHIFTS:
-            return None, "shift must be Day, Evening, Night or blank"
-        values["shift"] = shift
+    if "shift" in data or "shifts" in data:
+        # The form posts a list; stored values and legacy single
+        # values arrive as strings. Both parse through the same
+        # helper, and the column keeps the comma-joined display
+        # string ("Day, Weekend"). "shift" wins when both keys
+        # are present.
+        raw = data.get("shift", data.get("shifts"))
+        parsed = _hr_role_shifts_parse(raw)
+        if parsed is None:
+            return None, ("shift must be Day, Evening, Night,"
+                          " Weekend or blank")
+        values["shift"] = ", ".join(parsed)
+    if "employment_type" in data:
+        etype = (data.get("employment_type") or "").strip() \
+            if isinstance(data.get("employment_type"), str) \
+            else data.get("employment_type")
+        if not isinstance(etype, str):
+            return None, ("employment_type must be Full-time,"
+                          " Part-time or blank")
+        if etype and etype not in HR_ROLE_EMPLOYMENT_TYPES:
+            return None, ("employment_type must be Full-time,"
+                          " Part-time or blank")
+        values["employment_type"] = etype
     if "job_category" in data:
         category = (data.get("job_category") or "").strip() \
             if isinstance(data.get("job_category"), str) \
@@ -29044,6 +29100,8 @@ def _hr_role_payload(conn, row):
         "status": "Active" if active else "Inactive",
         "base_salary_range": _hr_role_col(row, "base_salary_range"),
         "shift": _hr_role_col(row, "shift"),
+        "shifts": _hr_role_shifts_parse(_hr_role_col(row, "shift")) or [],
+        "employment_type": _hr_role_col(row, "employment_type"),
         "job_category": _hr_role_col(row, "job_category"),
         "reports_to": _hr_role_col(row, "reports_to"),
         "whats_in_it_for_you": _hr_role_col(
@@ -29068,7 +29126,8 @@ def _hr_role_posting(conn, row):
     if row is None:
         return {"role_title": "", "position": "",
                 "base_salary_range": "", "job_category": "",
-                "shift": "", "reports_to": "", "role_description": "",
+                "shift": "", "shifts": [], "employment_type": "",
+                "reports_to": "", "role_description": "",
                 "whats_in_it_for_you": "", "what_you_bring": "",
                 "job_duties": ""}
     return {"role_title": row["title"] or "",
@@ -29076,6 +29135,9 @@ def _hr_role_posting(conn, row):
             "base_salary_range": _hr_role_col(row, "base_salary_range"),
             "job_category": _hr_role_col(row, "job_category"),
             "shift": _hr_role_col(row, "shift"),
+            "shifts": _hr_role_shifts_parse(
+                _hr_role_col(row, "shift")) or [],
+            "employment_type": _hr_role_col(row, "employment_type"),
             "reports_to": _hr_role_col(row, "reports_to"),
             "role_description": _hr_role_col(row, "description"),
             "whats_in_it_for_you": _hr_role_col(
@@ -31331,12 +31393,13 @@ def public_list_careers():
     """Public, no auth: open requisitions only -- id, title,
     description, scope label, openings, plus the linked role's
     public job posting (role_title, position, base_salary_range,
-    job_category, shift, reports_to, and the four description
-    sections). The salary range is public by the user's call, so the
-    listing carries it. No applicant data, no internal fields (no
-    role id, no audit columns, no draft/closed rows). The public
-    career page on the website reads this. A requisition whose role
-    was deleted still lists, with empty role fields."""
+    job_category, shift, shifts, employment_type, reports_to, and
+    the four description sections). The salary range is public by
+    the user's call, so the listing carries it. No applicant data,
+    no internal fields (no role id, no audit columns, no draft/
+    closed rows). The public career page on the website reads this.
+    A requisition whose role was deleted still lists, with empty
+    role fields."""
     conn = db()
     rows = conn.execute(
         "SELECT id, title, description, scope_type, scope_store_id,"
@@ -31481,12 +31544,16 @@ def hr_create_role():
     description is optional, max 5000 chars. A duplicate title
     (case-insensitive) is 400. Job-description fields are optional:
     position (<=100), base_salary_range (<=200, free text, shown to
-    applicants), shift (Day/Evening/Night), job_category
+    applicants), shift (one or more of Day/Evening/Night/Weekend),
+    employment_type (Full-time/Part-time, single choice),
+    job_category
     (Production/Event/Store/Drivers/Management), reports_to (<=100,
     free-text supervisor title -- no link to another role), and the
     three sections whats_in_it_for_you / what_you_bring / job_duties
     (<=5000 each). Status defaults to Active; "status" or "active"
-    may set it. No location field exists on a role by design."""
+    may set it. No location field exists on a role by design. Shift
+    and employment_type are both optional -- blank when a role has
+    none."""
     actor, err = _require_erp_admin()
     if err:
         return err
@@ -31508,13 +31575,15 @@ def hr_create_role():
     now = datetime.now(timezone.utc).isoformat()
     cur = conn.execute(
         "INSERT INTO erp_hr_roles (title, description, position,"
-        " base_salary_range, shift, job_category, reports_to,"
+        " base_salary_range, shift, employment_type, job_category,"
+        " reports_to,"
         " whats_in_it_for_you, what_you_bring, job_duties, active,"
         " created_by, created_at, updated_by, updated_at)"
-        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '')",
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '')",
         (title, fields.get("description", ""),
          fields.get("position", ""), fields.get("base_salary_range", ""),
-         fields.get("shift", ""), fields.get("job_category", ""),
+         fields.get("shift", ""), fields.get("employment_type", ""),
+         fields.get("job_category", ""),
          fields.get("reports_to", ""),
          fields.get("whats_in_it_for_you", ""),
          fields.get("what_you_bring", ""), fields.get("job_duties", ""),
@@ -31590,7 +31659,7 @@ def hr_update_role(role_id):
         conn.close()
         return jsonify(error=ferr), 400
     for key in ("description", "position", "base_salary_range",
-                "shift", "job_category", "reports_to",
+                "shift", "employment_type", "job_category", "reports_to",
                 "whats_in_it_for_you", "what_you_bring", "job_duties"):
         if key in fields:
             current_val = _hr_role_col(row, key)
