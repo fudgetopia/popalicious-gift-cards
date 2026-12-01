@@ -480,6 +480,7 @@ button { font-family: inherit; }
         body.erp-printing #erpPrintView { padding-top: 0; }
         #erpPrintView .erp-print-bar { display: none !important; }
         #erpPrintView .label { zoom: 1 !important; }
+        #erpPrintView .caselabel { zoom: 1 !important; }
         /* Print uses the SAME flex layout as the screen view (v13):
            the earlier block/float print layout moved the QR/barcode
            block up under the ingredients text instead of bottom-
@@ -3737,7 +3738,10 @@ document.getElementById("logoutBtn").addEventListener("click", function () { doL
           form.className = "erp-form";
           var fields = [
             {name: "sku", label: "SKU", placeholder: "KERNELS-50LB"},
-            {name: "name", label: "Name", placeholder: "Popcorn kernels"}
+            {name: "name", label: "Name", placeholder: "Popcorn kernels"},
+            // Scan receiving: the UPC/EAN printed on the package —
+            // type it once and every later scan resolves to this item.
+            {name: "barcode", label: "Barcode (UPC)", placeholder: "e.g. 036000291452"}
           ];
           var inputs = {};
           fields.forEach(function (f) {
@@ -3882,6 +3886,7 @@ document.getElementById("logoutBtn").addEventListener("click", function () { doL
             var newBody = {
               sku: inputs.sku.value.trim(),
               name: inputs.name.value.trim(),
+              barcode: inputs.barcode.value.trim(),
               type: typeSel.value,
               unit: unitSel.value,
               track_lots: lotCheck.checked,
@@ -4569,24 +4574,40 @@ document.getElementById("logoutBtn").addEventListener("click", function () { doL
           return { flavor: name, lot: parsed.lot, expiry: parsed.expiry };
         }
         // Resolve a scanned code to an item: exact SKU first, then the
+        // item's own package barcode (UPC/EAN off the packaging, typed
+        // once on the item — scan receiving, Dec 1, 2026), then the
         // flavor UPC from the label map (erpMatchFlavorCode). Returns
-        // {item, via} or null. No code is ever invented.
-        function erpResolveScanCode(code) {
-          var items = erpState.items || [];
+        // {item, via} or null. No code is ever invented. `items` is an
+        // optional explicit list (the store-delivery form keeps its own
+        // list); defaults to erpState.items.
+        function erpResolveScanCode(code, items) {
+          var list = items || erpState.items || [];
           var raw = String(code || "").trim();
           if (!raw) return null;
           var lower = raw.toLowerCase();
-          for (var i = 0; i < items.length; i++) {
-            if (String(items[i].sku || "").toLowerCase() === lower) {
-              return {item: items[i], via: "sku"};
+          for (var i = 0; i < list.length; i++) {
+            if (String(list[i].sku || "").toLowerCase() === lower) {
+              return {item: list[i], via: "sku"};
             }
           }
           var digits = erpNormalizeScanCode(raw);
+          if (digits) {
+            for (var j = 0; j < list.length; j++) {
+              var stored = erpNormalizeScanCode(list[j].barcode || "");
+              if (!stored) continue;
+              if (stored === digits) return {item: list[j], via: "barcode"};
+              // EAN-13 with a leading zero is the same 12-digit UPC.
+              if (digits.length === 13 && digits.slice(0, 1) === "0" &&
+                  digits.slice(1) === stored) return {item: list[j], via: "barcode"};
+              if (stored.length === 13 && stored.slice(0, 1) === "0" &&
+                  stored.slice(1) === digits) return {item: list[j], via: "barcode"};
+            }
+          }
           if (digits.length === 12) {
-            for (var j = 0; j < items.length; j++) {
+            for (var k = 0; k < list.length; k++) {
               var fc = null;
-              try { fc = erpMatchFlavorCode(items[j].name); } catch (e) { fc = null; }
-              if (fc && fc.upc === digits) return {item: items[j], via: "upc"};
+              try { fc = erpMatchFlavorCode(list[k].name); } catch (e) { fc = null; }
+              if (fc && fc.upc === digits) return {item: list[k], via: "upc"};
             }
           }
           return null;
@@ -5866,6 +5887,7 @@ document.getElementById("logoutBtn").addEventListener("click", function () { doL
                 : " · avg cost " + erpMoney(item.avg_cost_cents))) +
             (item.oz_per_cup ? " · 1 cup = " + erpQty(item.oz_per_cup) + " oz" : "") +
             (item.grams_each ? " · 1 piece = " + erpQty(item.grams_each) + " g" : "") +
+            (item.barcode ? " · barcode " + item.barcode : "") +
             " · total on hand " + erpQty(item.on_hand_total) + " " + (item.unit || "");
           head.appendChild(meta);
           body.appendChild(head);
@@ -5903,6 +5925,15 @@ document.getElementById("logoutBtn").addEventListener("click", function () { doL
             eName.value = item.name || "";
             eNameL.appendChild(eName);
             eform.appendChild(eNameL);
+            // Scan receiving: the UPC/EAN printed on the package —
+            // type it once and every later scan resolves to this item.
+            var eBarcodeL = document.createElement("label");
+            eBarcodeL.textContent = "Barcode (UPC) ";
+            var eBarcode = document.createElement("input");
+            eBarcode.value = item.barcode || "";
+            eBarcode.placeholder = "e.g. 036000291452";
+            eBarcodeL.appendChild(eBarcode);
+            eform.appendChild(eBarcodeL);
             var eTypeL = document.createElement("label");
             eTypeL.textContent = "Type ";
             var eType = document.createElement("select");
@@ -6013,6 +6044,7 @@ document.getElementById("logoutBtn").addEventListener("click", function () { doL
               var eBody = {
                 sku: eSku.value.trim(),
                 name: eName.value.trim(),
+                barcode: eBarcode.value.trim(),
                 type: eType.value,
                 unit: eUnit.value,
                 track_lots: eLot.checked,
@@ -20343,6 +20375,10 @@ function renderErpBatchDetail(body) {
       if (actions.children.length) body.appendChild(actions);
     }
 
+    // Case labels print from a completed batch (read action — any
+    // staff who can view the batch can print them).
+    erpRenderBatchCaseLabels(body, b);
+
     // recipe lines scaled to this batch
     var lh = document.createElement("h3");
     lh.textContent = "Ingredients (recipe v" + b.recipe_version + ")";
@@ -22673,8 +22709,10 @@ function erpRecipeLabelDoc(r, nut, serving) {
    margins. Clearing any previous scale before measuring lets a refit
    after an image loads shrink further instead of stacking on the
    old scale. */
-function erpFitLabelToBox(labelEl, fitEl) {
+function erpFitLabelToBox(labelEl, fitEl, widthMm) {
   if (!labelEl || !fitEl) return;
+  /* widthMm is the sheet width the 5mm safe area is measured against:
+     105 for the A6 retail label, 101.6 for the 4x6 case label. */
   /* Measure with the screen zoom switched off: while the label is
      zoomed, scrollHeight reads ~5px short (the top padding's worth),
      so a refit after the zoom is applied would under-measure and
@@ -22691,8 +22729,9 @@ function erpFitLabelToBox(labelEl, fitEl) {
     padL = parseFloat(cs.paddingLeft) || 0;
     padT = parseFloat(cs.paddingTop) || 0;
   }
-  /* 5mm safe area, in px, from the label's own width (105mm). */
-  var safe = 5 * (labelEl.clientWidth / 105);
+  /* 5mm safe area, in px, from the label's own width (105mm A6,
+     101.6mm for the 4x6 case label). */
+  var safe = 5 * (labelEl.clientWidth / (widthMm || 105));
   var sw = fitEl.scrollWidth, sh = fitEl.scrollHeight;
   var k = 1;
   if (sw > 0) k = Math.min(k, (labelEl.clientWidth - 2 * safe) / sw);
@@ -22778,8 +22817,11 @@ function erpShowPrintLabel(r, nut, serving) {
 function erpPrintScreenZoom() {
   if (!document.body.classList.contains("erp-printing")) return;
   var view = document.getElementById("erpPrintView");
-  var labelEl = view ? view.querySelector(".label") : null;
+  /* The A6 retail label (.label) and the 4x6 case label (.caselabel)
+     share this print view; zoom whichever one is showing. */
+  var labelEl = view ? (view.querySelector(".label") || view.querySelector(".caselabel")) : null;
   if (!view || !labelEl) return;
+  var sel = labelEl.classList.contains("caselabel") ? ".caselabel" : ".label";
   var st = document.getElementById("erpPrintZoomStyle");
   if (!st) {
     st = document.createElement("style");
@@ -22791,13 +22833,170 @@ function erpPrintScreenZoom() {
   var zw = (window.innerWidth - 24) / labelEl.offsetWidth;
   var zh = (window.innerHeight - 130) / labelEl.offsetHeight;
   var z = Math.max(1, Math.min(zw, zh, 2.5));
-  st.textContent = "@media screen{#erpPrintView .label{zoom:" + z + ";}}";
+  st.textContent = "@media screen{#erpPrintView " + sel + "{zoom:" + z + ";}}";
 }
 function erpHidePrintLabel() {
   window.removeEventListener("resize", erpPrintScreenZoom);
   var view = document.getElementById("erpPrintView");
   if (view) view.innerHTML = "";
   document.body.classList.remove("erp-printing");
+}
+/* ---------- Case labels (4x6in, Dec 1, 2026) ----------
+   One label per order a completed batch serves: same lot code,
+   different order and customer. Mirrors the approved no-barcode v2
+   preview (reindeer-munch-case-label-4x6-preview-nobarcode-v2.png):
+   wordmark, flavor, QTY 12 BAGS, net wt, LOT / PACKED / BEST BY /
+   ORDER / CUSTOMER rows, footer address + KEEP COOL & DRY. No barcode
+   — the case GTIN-14 returns only if a distributor requires it, and
+   the bag UPC must never go on a case (it scans as one bag, not 12).
+   The real logo is not embedded in this standalone file (same as the
+   ZPL, where the logo prints via the PDF/driver route), so the
+   wordmark is styled text. All values come from the case-label
+   endpoint at print time: flavor + net wt from the recipe, lot +
+   best-by from the batch as stored. A blank order/customer renders
+   as a write-in line, exactly as on the approved preview. */
+function erpCaseLabelParts(d) {
+  var flavor = (d.recipe_name || "").toUpperCase();
+  var flavorPt = flavor.length <= 14 ? 28 : (flavor.length <= 20 ? 24 : 18);
+  function rowVal(v, isWriteIn) {
+    if (!v) {
+      return isWriteIn ? "<span class=\"cl-writein\">&nbsp;</span>" : "&mdash;";
+    }
+    var pt = v.length > 28 ? 13 : (v.length > 20 ? 16 : 20);
+    return "<span style=\"font-size:" + pt + "pt;\">" + erpEscapeHtml(v) + "</span>";
+  }
+  function row(lab, val, isWriteIn) {
+    return "<div class=\"cl-row\"><div class=\"cl-row-lab\">" + lab + "</div>" +
+      "<div class=\"cl-row-val\">" + rowVal(val, isWriteIn) + "</div></div>";
+  }
+  var labels = (d.labels && d.labels.length ? d.labels : [{order_number: "", customer_name: ""}]);
+  var out = "";
+  labels.forEach(function (lab) {
+    out += "<div class=\"caselabel\"><div class=\"casefit\">" +
+      "<div class=\"cl-wordmark\">Pop-A-Licious</div>" +
+      "<div class=\"cl-rule-red\"></div>" +
+      "<div class=\"cl-flavor\" style=\"font-size:" + flavorPt + "pt;\">" + erpEscapeHtml(flavor) + "</div>" +
+      "<div class=\"cl-sub\">GOURMET FLAVORED POPCORN</div>" +
+      "<div class=\"cl-qty\">QTY: " + (d.case_qty_bags || 12) + " BAGS</div>" +
+      (d.net_wt_line ? "<div class=\"cl-net\">" + erpEscapeHtml(d.net_wt_line) + "</div>" : "") +
+      "<div class=\"cl-rule-gray\"></div>" +
+      row("LOT", d.lot_code || "", false) +
+      row("PACKED", d.packed_display || "", false) +
+      row("BEST BY", d.best_by_display || "", false) +
+      row("ORDER", lab.order_number || "", true) +
+      row("CUSTOMER", lab.customer_name || "", true) +
+      "<div class=\"cl-foot\">POP-A-LICIOUS &nbsp;&bull;&nbsp; 6290 McLeod Dr, Ste 120, Las Vegas, NV 89120" +
+      "<br><b>KEEP COOL &amp; DRY</b></div>" +
+      "</div></div>";
+  });
+  return {
+    title: "Case label \u2014 " + (d.recipe_name || "") + " (" + (d.lot_code || "") + ")",
+    style:
+    "#erpPrintView *{box-sizing:content-box;}" +
+    "#erpPrintView .caselabel{box-sizing:border-box;}" +
+    "@page{size:4in 6in;margin:0;}" +
+    "html,body{margin:0;padding:0;}" +
+    "body{font-family:Arial,Helvetica,sans-serif;color:#000;background:#fff;}" +
+    ".noprint{margin:12px;}@media print{.noprint{display:none;}" +
+    "body{background:#fff;}.caselabel{box-shadow:none;}}" +
+    ".caselabel{width:4in;height:6in;padding:4mm 5mm;box-sizing:border-box;" +
+    "background:#fff;margin:0 auto;overflow:hidden;" +
+    "print-color-adjust:exact;-webkit-print-color-adjust:exact;" +
+    "page-break-after:always;}" +
+    ".caselabel:last-child{page-break-after:auto;}" +
+    ".cl-wordmark{text-align:center;color:#CE1126;font-weight:800;font-size:28pt;letter-spacing:1px;}" +
+    ".cl-rule-red{border-top:2.5pt solid #CE1126;margin:6pt 0 10pt;}" +
+    ".cl-flavor{text-align:center;color:#1B2A4A;font-weight:800;line-height:1.05;white-space:nowrap;}" +
+    ".cl-sub{text-align:center;color:#6E6E6E;font-weight:700;font-size:11pt;letter-spacing:1px;margin-top:3pt;}" +
+    ".cl-qty{text-align:center;color:#CE1126;font-weight:800;font-size:30pt;margin-top:8pt;line-height:1.05;}" +
+    ".cl-net{text-align:center;color:#000;font-size:11pt;margin-top:4pt;}" +
+    ".cl-rule-gray{border-top:1pt solid #888;margin:10pt 0 4pt;}" +
+    ".cl-row{display:flex;align-items:baseline;column-gap:4pt;margin:11pt 0;}" +
+    ".cl-row-lab{width:28%;flex:none;color:#6E6E6E;font-weight:700;font-size:12pt;}" +
+    ".cl-row-val{flex:1;min-width:0;color:#000;font-weight:700;font-size:20pt;word-break:break-word;line-height:1.1;}" +
+    ".cl-writein{display:inline-block;width:55%;border-bottom:2pt solid #000;}" +
+    ".cl-foot{border-top:1pt solid #888;margin-top:10pt;padding-top:8pt;text-align:center;color:#6E6E6E;font-size:10pt;line-height:1.4;}" +
+    "",
+    label: out
+  };
+}
+/* Print the case labels from this page: the same #erpPrintView +
+   body.erp-printing discipline as the A6 label print path, with a
+   4x6 @page instead of A6. One label per order; the browser print
+   dialog handles extra copies (one label = one 12-bag case). */
+function erpShowPrintCaseLabel(d) {
+  var p = erpCaseLabelParts(d);
+  var view = document.getElementById("erpPrintView");
+  if (!view) {
+    view = document.createElement("div");
+    view.id = "erpPrintView";
+    document.body.appendChild(view);
+  }
+  view.innerHTML = "<style>" + p.style + "</style>" +
+    "<div class=\"erp-print-bar\"><button type=\"button\" id=\"erpPrintGo\">Print</button>" +
+    "<button type=\"button\" id=\"erpPrintBack\">Back to batch</button>" +
+    "<p class=\"erp-print-help\">Case label &mdash; one 4&times;6 in label per order " +
+    "(same lot, different order and customer). It always prints at true 4 &times; 6 in. " +
+    "In the print dialog pick 4&times;6 in paper and set margins to Minimum (or None).</p></div>" + p.label;
+  document.body.classList.add("erp-printing");
+  window.scrollTo(0, 0);
+  var labels = view.querySelectorAll(".caselabel");
+  var fits = view.querySelectorAll(".casefit");
+  for (var i = 0; i < labels.length; i++) erpFitLabelToBox(labels[i], fits[i], 101.6);
+  /* A font swap after the first fit can grow the text; refit once
+     layout has settled so the safe area still holds. */
+  if (typeof requestAnimationFrame === "function") {
+    requestAnimationFrame(function () {
+      var ls = view.querySelectorAll(".caselabel"), fs = view.querySelectorAll(".casefit");
+      for (var j = 0; j < ls.length; j++) erpFitLabelToBox(ls[j], fs[j], 101.6);
+    });
+  }
+  erpPrintScreenZoom();
+  window.addEventListener("resize", erpPrintScreenZoom);
+  document.getElementById("erpPrintGo").addEventListener("click", function () {
+    window.print();
+  });
+  document.getElementById("erpPrintBack").addEventListener("click", erpHidePrintLabel);
+}
+/* Case-label section on a completed batch's detail page. Printing is
+   a read action, so this sits outside the batches.write gate: any
+   staff who can view the batch can print its labels. */
+function erpRenderBatchCaseLabels(body, b) {
+  if (b.status !== "completed") return;
+  var h = document.createElement("h3");
+  h.textContent = "Case labels (4\u00d76)";
+  body.appendChild(h);
+  var note = document.createElement("p");
+  note.textContent = "One label per order \u2014 same lot code, different order and customer. " +
+    "Each label is one 12-bag case; print as many copies as cases packed for the order. " +
+    "Net weight comes from the recipe at print time. No barcode: the bag UPC never goes on a case.";
+  body.appendChild(note);
+  var toolbar = document.createElement("div");
+  toolbar.className = "erp-toolbar";
+  var printBtn = document.createElement("button");
+  printBtn.type = "button";
+  printBtn.textContent = "Print case labels";
+  printBtn.addEventListener("click", function () {
+    printBtn.disabled = true;
+    setAdminDetailStatus("Preparing case labels\u2026");
+    erpGet("/api/erp/batches/" + encodeURIComponent(String(b.id)) + "/case-label").then(function (res) {
+      setAdminDetailStatus("");
+      erpShowPrintCaseLabel(res);
+    }).catch(function (error) {
+      printBtn.disabled = false;
+      setAdminDetailStatus(error.message, true);
+    });
+  });
+  toolbar.appendChild(printBtn);
+  var zplBtn = document.createElement("button");
+  zplBtn.type = "button";
+  zplBtn.textContent = "Download ZPL (.zpl)";
+  zplBtn.addEventListener("click", function () {
+    erpDownloadFile("/api/erp/batches/" + encodeURIComponent(String(b.id)) + "/case-label.zpl",
+      "case-label-" + b.batch_number + ".zpl");
+  });
+  toolbar.appendChild(zplBtn);
+  body.appendChild(toolbar);
 }
 /* Cmd/Ctrl+P (and Share > Print on iPhone/iPad) while the nutrition
    panel is showing used to print the whole recipe page — sidebar,
@@ -30015,13 +30214,13 @@ erpState.reportFilters = {from: "", to: "", channel: "all"};
 erpState.reportData = null;
 erpState.qbStatus = null;
 
-async function erpDownloadCsv(path, filename) {
-  setAdminDetailStatus("Preparing export…");
+async function erpDownloadFile(path, filename, workingText, errorText) {
+  setAdminDetailStatus(workingText || "Preparing download…");
   try {
     var response = await authFetch(path);
     if (!response.ok) {
       var data = await response.json().catch(function () { return {}; });
-      throw new Error(authMessage(data, "Export failed."));
+      throw new Error(authMessage(data, errorText || "Download failed."));
     }
     var blob = await response.blob();
     var a = document.createElement("a");
@@ -30034,6 +30233,9 @@ async function erpDownloadCsv(path, filename) {
   } catch (error) {
     setAdminDetailStatus(error.message, true);
   }
+}
+async function erpDownloadCsv(path, filename) {
+  return erpDownloadFile(path, filename, "Preparing export…", "Export failed.");
 }
 
 function erpReportTable(headers, rows) {
@@ -59803,6 +60005,21 @@ function renderErpStoresWaveD(card, st, d, status, reload) {
     });
   }
   drawDelLines();
+  // Scan receiving (Dec 1, 2026): scan a package barcode and the item
+  // is selected, its unit prefilled, and the qty box focused — the
+  // rest of the line (qty, lot, expiry) is entered exactly as by hand.
+  // An unknown code says so and never invents an item.
+  delForm.appendChild(erpScanBox(function (code, scanStatus) {
+    var found = erpResolveScanCode(code, d.items || []);
+    if (!found) {
+      scanStatus.textContent = "No item matches '" + code + "'.";
+      return;
+    }
+    delItem.value = String(found.item.id);
+    delUnit.value = found.item.unit || "";
+    if (delQty.focus) delQty.focus();
+    scanStatus.textContent = "Found " + found.item.name + " — enter the quantity, then Add line.";
+  }));
   var delItem = document.createElement("select");
   (d.items || []).forEach(function (it) {
     var opt = document.createElement("option");
