@@ -34754,6 +34754,18 @@ function mktTwoTapDelete(btn, statusText, doDelete) {
     doDelete().then(loadMktAutomation).catch(function (e) { btn.disabled = false; setAdminDetailStatus(e.message, true); });
   });
 }
+function mktTwoTapClear(btn, statusText, doClear) {
+  btn.addEventListener("click", function () {
+    if (!btn.dataset.armed) {
+      btn.dataset.armed = "1";
+      btn.textContent = "Tap again to confirm clear";
+      setAdminDetailStatus(statusText);
+      return;
+    }
+    btn.disabled = true;
+    doClear().then(loadMktAutomation).catch(function (e) { btn.disabled = false; setAdminDetailStatus(e.message, true); });
+  });
+}
 function renderMktLeadScoring(body) {
   var rulesData = erpState.mktScoreRules;
   var scoresData = erpState.mktScores;
@@ -35129,7 +35141,7 @@ function renderMktAutomation(body) {
   var h = document.createElement("h3");
   h.textContent = "Abandoned carts (pending)";
   body.appendChild(h);
-  body.appendChild(mktNote("One reminder per cart. Sending marks the cart sent — it can never be reminded again."));
+  body.appendChild(mktNote("One reminder per shopper per 30 days. Sending marks the cart sent — it can never be reminded again. Clearing removes a cart without emailing it."));
   var carts = d.carts || [];
   if (!carts.length) {
     body.appendChild(mktNote("No pending abandoned carts."));
@@ -35159,6 +35171,11 @@ function renderMktAutomation(body) {
           if (!window.confirm("Send the cart reminder to " + cart.email + "? One email, once per cart.")) return;
           erpPost("/api/erp/marketing/automation/abandoned-carts/" + cart.id + "/send-reminder", {}).then(loadMktAutomation).catch(function (e) { setAdminDetailStatus(e.message, true); });
         }));
+        var clearBtn = mktBtn("Clear", function () {});
+        mktTwoTapClear(clearBtn, "Tap Clear again to clear this cart without emailing " + cart.email + ".", function () {
+          return erpPost("/api/erp/marketing/automation/abandoned-carts/" + cart.id + "/clear", {});
+        });
+        td.appendChild(clearBtn);
       }
       tr.appendChild(td);
       tbody.appendChild(tr);
@@ -67211,6 +67228,17 @@ function renderErpHrMeForms(me) {
     return;
   }
   hrMeNote(sec, "Your HR forms — fill in, submit, and sign your own forms here. A submitted form cannot be edited: if something needs changing, ask an admin to correct it as a new version, and you will need to sign it again. You can delete a draft you no longer need from its form view — only a draft that was never submitted can be deleted, never a submitted form. The paper packet is still the fallback if you would rather sign on paper.");
+  var packet = document.createElement("p");
+  packet.className = "admin-orders-empty";
+  packet.appendChild(document.createTextNode("Paper packet: "));
+  var packetLink = document.createElement("a");
+  packetLink.href = "https://erp.pop-a-licious.com/pop-a-licious-hr-forms-packet.pdf";
+  packetLink.target = "_blank";
+  packetLink.rel = "noopener";
+  packetLink.textContent = "Download the paper packet (PDF, 18 pages)";
+  packet.appendChild(packetLink);
+  packet.appendChild(document.createTextNode(" — all HR forms, printable and signable."));
+  sec.appendChild(packet);
   var status = document.createElement("p");
   status.className = "admin-orders-empty";
   sec.appendChild(status);
@@ -67646,6 +67674,17 @@ function renderErpHrFormsSection(reload, employees) {
   note.className = "admin-orders-empty";
   note.textContent = "Admin-only. Fill-in HR forms for HR-02 through HR-16 (HR-01, the Employment Application, is not here — hiring goes through a future careers website). A form is a draft until submitted; the submitted data is frozen as version 1, and any later correction creates a new version and supersedes every signature, so the form must be re-signed. Drafts can be deleted; submitted records are never deleted — the paper packet stays the printable fallback. HR-03 is a tracking sheet only: the federal I-9 and W-4 stay official paper, and no I-9 document details are ever stored.";
   wrap.appendChild(note);
+  var packet = document.createElement("p");
+  packet.className = "admin-orders-empty";
+  packet.appendChild(document.createTextNode("Paper packet: "));
+  var packetLink = document.createElement("a");
+  packetLink.href = "https://erp.pop-a-licious.com/pop-a-licious-hr-forms-packet.pdf";
+  packetLink.target = "_blank";
+  packetLink.rel = "noopener";
+  packetLink.textContent = "Download the paper packet (PDF, 18 pages)";
+  packet.appendChild(packetLink);
+  packet.appendChild(document.createTextNode(" — all HR forms, printable and signable."));
+  wrap.appendChild(packet);
   var status = hrFormStatusLine();
   wrap.appendChild(status);
   var loaded = false;
