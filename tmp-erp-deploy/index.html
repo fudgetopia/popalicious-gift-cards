@@ -375,6 +375,32 @@ button { font-family: inherit; }
       .ws-prod-line.done { background: #d1fae5; }
       .ws-prod-line button { padding: 12px 18px; font-size: 15px; font-weight: 800; min-width: 110px; }
       .ws-progress { font-weight: 800; margin: 10px 0; }
+      /* Production board (Dec 1, 2026): wall-display sizes — flavor names
+         and quantities must read from across the warehouse. */
+      .erp-board-counts { font-size: 18px; font-weight: 800; margin: 10px 0; }
+      .erp-board-group { border: 2px solid var(--ink); border-radius: 8px; background: var(--surface);
+        padding: 12px; margin: 12px 0; }
+      .erp-board-group.overdue { border-color: var(--red-dark); }
+      .erp-board-flavor { font-size: 48px; font-weight: 900; line-height: 1.1; }
+      .erp-board-flavor .erp-board-left { font-size: 64px; }
+      .erp-board-group.overdue .erp-board-flavor { color: var(--red-dark); }
+      .erp-board-meta { font-size: 16px; color: var(--muted); margin: 4px 0 8px; }
+      .erp-board-line { display: flex; align-items: center; justify-content: space-between; gap: 8px;
+        padding: 8px 0; border-top: 1px solid var(--line); font-size: 16px; }
+      .erp-board-line.done { color: var(--muted); text-decoration: line-through; }
+      .erp-board-line.done button { text-decoration: none; }
+      .erp-board-line button { padding: 10px 16px; font-size: 15px; font-weight: 800; }
+      .erp-board-scan { margin: 12px 0; }
+      .erp-board-scan input { font-size: 18px; }
+      /* Production ticket (print view, receipt width). */
+      .erp-prod-ticket { width: 72mm; margin: 0 auto 10mm; padding: 4mm 2mm;
+        border: 1px dashed var(--ink); page-break-inside: avoid; text-align: center; }
+      .erp-prod-ticket .erp-prod-ticket-word { font-size: 18px; font-weight: 900; letter-spacing: 1px; }
+      .erp-prod-ticket .erp-prod-ticket-flavor { font-size: 28px; font-weight: 900; margin: 4px 0; }
+      .erp-prod-ticket .erp-prod-ticket-bags { font-size: 22px; font-weight: 900; margin: 2px 0 6px; }
+      .erp-prod-ticket .erp-prod-ticket-meta { font-size: 14px; margin: 2px 0; }
+      .erp-prod-ticket .erp-prod-ticket-code { font-size: 16px; font-weight: 700; letter-spacing: 1px; margin-top: 6px; }
+      .erp-prod-ticket .erp-prod-ticket-sign { font-size: 14px; margin-top: 10px; text-align: left; }
       .ws-empty { color: var(--muted); padding: 24px 0; text-align: center; }
       .ws-error { color: var(--red-dark); font-weight: 700; margin: 10px 0; }
       .pw-wrap { position: relative; display: block; }
@@ -1501,6 +1527,13 @@ function erpHighlightRow(id) {
 }
 function renderRoute() {
   if (!isLoggedIn()) { showLogin(); return; }
+  // Production board wall display refreshes itself every 30 seconds;
+  // any route change stops it (the timer also self-clears on its hash
+  // check, so this is the belt to its braces).
+  if (erpState.prodBoardTimer) {
+    window.clearInterval(erpState.prodBoardTimer);
+    erpState.prodBoardTimer = null;
+  }
   // "Accept order" button from the new-order admin email: #/login?accept_order=W-1002
   if (erpSession().role === "admin") {
     var acceptNum = hashQueryParam("accept_order");
@@ -1565,6 +1598,21 @@ function renderRoute() {
     loadErpPurchasingDetail();
   } else if (r === "production") {
     document.title = "Production \u00b7 Pop-A-Licious ERP";
+    // Production board (Dec 1, 2026): its own route under Production.
+    // It needs orders.write (the checklist perm), not the recipes /
+    // batches read perms the list view needs — a warehouse staffer with
+    // orders.write can open the board directly.
+    if ((location.hash || "") === "#/production/board") {
+      if (!erpCan("orders.write")) { location.hash = "#/"; return; }
+      document.title = "Production board \u00b7 Pop-A-Licious ERP";
+      erpState.selectedBatchId = null;
+      erpState.selectedRecipeId = null;
+      erpState.selectedEquipmentId = null;
+      erpState.selectedKitId = null;
+      erpState.selectedWorkOrderId = null;
+      renderErpProductionDetail();
+      return;
+    }
     if (!erpCan("recipes.read") && !erpCan("batches.read")) { location.hash = "#/"; return; }
     erpState.selectedBatchId = null;
     erpState.selectedRecipeId = null;
@@ -4620,12 +4668,14 @@ document.getElementById("logoutBtn").addEventListener("click", function () { doL
         // A scan-mode input: a USB keyboard-wedge scanner types the code
         // + Enter; camera scan uses the native Barcode Detection API where
         // the browser supports it, with a plain fallback message elsewhere.
-        function erpScanBox(onScan) {
+        // Optional second argument overrides the input placeholder
+        // (the production board scans tickets, not SKUs).
+        function erpScanBox(onScan, placeholder) {
           var wrap = document.createElement("div");
           wrap.className = "erp-scan-box";
           var input = document.createElement("input");
           input.type = "text";
-          input.placeholder = "Scan barcode or type SKU, then Enter";
+          input.placeholder = placeholder || "Scan barcode or type SKU, then Enter";
           input.setAttribute("aria-label", "Scan barcode or SKU");
           input.autocomplete = "off";
           var status = document.createElement("p");
@@ -17529,11 +17579,29 @@ function erpRecipeById(id) {
 function renderErpProductionDetail() {
   var els = adminDetailEls();
   els.body.replaceChildren();
+  // Production board (Dec 1, 2026): its own route under Production.
+  if ((location.hash || "") === "#/production/board") {
+    renderErpProductionBoard(els.body);
+    return;
+  }
   if (erpState.selectedBatchId) { renderErpBatchDetail(els.body); return; }
   if (erpState.selectedRecipeId) { renderErpRecipeDetail(els.body); return; }
   if (erpState.selectedEquipmentId) { renderErpProdEquipmentDetail(els.body); return; }
   if (erpState.selectedKitId) { renderErpKitDetail(els.body); return; }
   if (erpState.selectedWorkOrderId) { renderErpWorkOrderDetail(els.body); return; }
+
+  // Production board entry point (Dec 1, 2026): the warehouse's
+  // "what to make today" view, with scan-to-done tickets.
+  if (erpCan("orders.write")) {
+    var boardBar = document.createElement("div");
+    boardBar.className = "erp-toolbar";
+    var boardBtn = document.createElement("button");
+    boardBtn.type = "button";
+    boardBtn.textContent = "Production board";
+    boardBtn.addEventListener("click", function () { location.hash = "#/production/board"; });
+    boardBar.appendChild(boardBtn);
+    els.body.appendChild(boardBar);
+  }
 
   // ---- Batches section ----
   if (erpCan("batches.read")) {
@@ -25839,7 +25907,9 @@ function renderErpOrderDetail(body) {
       var prodWrap = document.createElement("div");
       prodWrap.id = "erpProdChecklist";
       body.appendChild(prodWrap);
-      erpRenderProductionChecklist(prodWrap, id, o.status, function () { renderErpOrderDetail(body); });
+      erpRenderProductionChecklist(prodWrap, id, o.status, function () { renderErpOrderDetail(body); },
+        { number: o.order_number, customer: o.customer_name || (o.account && o.account.name) || "",
+          due_date: o.due_date, order_date: o.order_date });
     }
 
     // QuickBooks (Phase 4: wholesale orders only, admin only)
@@ -29068,7 +29138,7 @@ function erpEditAccountForm(a) {
 }
 
 /* ---------- Phase 5: production checklist ---------- */
-function erpRenderProductionChecklist(container, orderId, orderStatus, onDone) {
+function erpRenderProductionChecklist(container, orderId, orderStatus, onDone, orderInfo) {
   container.replaceChildren();
   erpGet("/api/erp/wholesale-orders/" + encodeURIComponent(String(orderId)) + "/production").then(function (res) {
     var lines = res.lines || [];
@@ -29096,6 +29166,23 @@ function erpRenderProductionChecklist(container, orderId, orderStatus, onDone) {
         info.appendChild(sub);
       }
       row.appendChild(info);
+      // Production board (Dec 1, 2026): reprint this line's ticket
+      // (lost, damaged, or smudged barcode). A done line can still be
+      // reprinted from here.
+      var ticketBtn = document.createElement("button");
+      ticketBtn.type = "button";
+      ticketBtn.textContent = "Ticket";
+      ticketBtn.addEventListener("click", function () {
+        erpShowPrintProductionTicket({
+          id: l.id, order_id: orderId, flavor_name: l.flavor_name,
+          qty_bags: l.qty_bags,
+          order_number: (orderInfo && orderInfo.number) || "",
+          customer: (orderInfo && orderInfo.customer) || "",
+          due_date: (orderInfo && orderInfo.due_date) || "",
+          order_date: (orderInfo && orderInfo.order_date) || ""
+        });
+      });
+      row.appendChild(ticketBtn);
       var btn = document.createElement("button");
       btn.type = "button";
       btn.textContent = l.done ? "Undo" : "Mark done";
@@ -29113,6 +29200,348 @@ function erpRenderProductionChecklist(container, orderId, orderStatus, onDone) {
       container.appendChild(row);
     });
   }).catch(function () { /* checklist unavailable — not fatal */ });
+}
+
+/* ---------- production board (Dec 1, 2026) ---------- */
+// One "what to make today" view for the warehouse: all wholesale orders
+// in production, summed by flavor, with scan-to-done via printed tickets.
+// The ticket token PROD-<order_id>-<line_id> is NOT a credential — the
+// signed-in session's orders.write perm is the boundary, same as the tap.
+
+// Code 128 (128B) barcode encoder. Table transcribed from the cl-pdf
+// Code 128 table (raw.githubusercontent.com/mbattyani/cl-pdf/master/
+// bar-codes.lisp); each entry is the bar/space width string for that
+// value (stop = 7 elements). Verified: erpCode128Modules("PROD-1042-7")
+// reproduces the known vector, and every data symbol sums to 11 modules.
+var ERP_CODE128_TABLE = ["212222", "222122", "222221", "121223", "121322", "131222", "122213", "122312", "132212", "221213", "221312", "231212", "112232", "122132", "122231", "113222", "123122", "123221", "223211", "221132", "221231", "213212", "223112", "312131", "311222", "321122", "321221", "312212", "322112", "322211", "212123", "212321", "232121", "111323", "131123", "131321", "112313", "132113", "132311", "211313", "231113", "231311", "112133", "112331", "132131", "113123", "113321", "133121", "313121", "211331", "231131", "213113", "213311", "213131", "311123", "311321", "331121", "312113", "312311", "332111", "314111", "221411", "431111", "111224", "111422", "121124", "121421", "141122", "141221", "112214", "112412", "122114", "122411", "142112", "142211", "241211", "221114", "413111", "241112", "134111", "111242", "121142", "121241", "114212", "124112", "124211", "411212", "421112", "421211", "212141", "214121", "412121", "111143", "111341", "131141", "114113", "114311", "411113", "411311", "113141", "114131", "311141", "411131", "211412", "211214", "211232", "2331112"];
+function erpCode128Modules(text) {
+  var s = String(text == null ? "" : text);
+  if (!s) return null;
+  var vals = [104]; // Start B
+  for (var i = 0; i < s.length; i++) {
+    var code = s.charCodeAt(i);
+    if (code < 32 || code > 126) return null; // outside Code 128B
+    vals.push(code - 32);
+  }
+  var sum = 104;
+  for (var j = 1; j < vals.length; j++) sum += vals[j] * j;
+  vals.push(sum % 103, 106); // mod-103 checksum, then Stop
+  var out = "";
+  for (var k = 0; k < vals.length; k++) out += ERP_CODE128_TABLE[vals[k]];
+  return out;
+}
+function erpCode128Svg(text, height) {
+  var mods = erpCode128Modules(text);
+  if (!mods) return "";
+  var h = height || 56;
+  var x = 0;
+  var rects = "";
+  for (var i = 0; i < mods.length; i++) {
+    var w = parseInt(mods.charAt(i), 10);
+    if (i % 2 === 0) {
+      rects += '<rect x="' + x + '" y="0" width="' + w + '" height="' + h + '"/>';
+    }
+    x += w;
+  }
+  return '<svg xmlns="http://www.w3.org/2000/svg" width="' + x + '" height="' + h + '"' +
+    ' viewBox="0 0 ' + x + ' ' + h + '" preserveAspectRatio="none"' +
+    ' style="width:100%;height:' + h + 'px;display:block" role="img" aria-label="Barcode ' +
+    erpEscapeHtml(text) + '"><rect width="100%" height="100%" fill="#fff"/>' + rects + "</svg>";
+}
+// Parse a scanned ticket token: PROD-<order_id>-<line_id>. Anything else
+// (a SKU, a bag UPC, a stray scan) is not a ticket.
+function erpParseProdToken(code) {
+  var m = /^PROD-(\d+)-(\d+)$/i.exec(String(code || "").trim());
+  if (!m) return null;
+  return { orderId: parseInt(m[1], 10), lineId: parseInt(m[2], 10) };
+}
+// Pure message picker for the board's scan status line (tested by
+// hidden_files/test-production-board.js). kind: "done" | "closed" |
+// anything else = unknown token.
+function erpBoardScanStatus(kind, line, orderNumber, orderStatus) {
+  if (kind === "done") {
+    return "Already done by " + ((line && line.done_by) || "?") + " at " +
+      erpFmtDate(line ? line.done_at : "") + ".";
+  }
+  if (kind === "closed") {
+    return "Order " + orderNumber + " is already " + orderStatus +
+      " — this ticket is closed.";
+  }
+  return "Ticket not recognised — check the ticket or reprint it.";
+}
+// One production ticket (receipt width): flavor + bags large, order +
+// customer, due date, the Code 128 barcode with the human-readable token
+// under it (a damaged barcode can be typed into the scan box by hand),
+// and a "Popped by" line. Blank order/customer render write-in lines —
+// never an invented value.
+function erpProductionTicketHtml(line) {
+  var token = "PROD-" + line.order_id + "-" + line.id;
+  var orderNo = String(line.order_number || "");
+  var customer = String(line.customer || "");
+  var due = line.due_date ? erpFmtDate(line.due_date) : "";
+  var h = '<div class="erp-prod-ticket">';
+  h += '<div class="erp-prod-ticket-word">POP-A-LICIOUS</div>';
+  h += '<div class="erp-prod-ticket-word">PRODUCTION TICKET</div>';
+  h += '<div class="erp-prod-ticket-flavor">' + erpEscapeHtml(String(line.flavor_name || "").toUpperCase()) + '</div>';
+  h += '<div class="erp-prod-ticket-bags">' + erpEscapeHtml(erpQty(line.qty_bags)) + ' BAGS</div>';
+  h += '<div class="erp-prod-ticket-meta">' +
+    (orderNo ? "Order " + erpEscapeHtml(orderNo) : "Order ______") + '</div>';
+  h += '<div class="erp-prod-ticket-meta">' +
+    (customer ? erpEscapeHtml(customer) : "Customer ______") + '</div>';
+  h += '<div class="erp-prod-ticket-meta">' +
+    (due ? "Due " + erpEscapeHtml(due) : "Due ______") + '</div>';
+  h += erpCode128Svg(token, 56);
+  h += '<div class="erp-prod-ticket-code">' + erpEscapeHtml(token) + '</div>';
+  h += '<div class="erp-prod-ticket-meta">Scan to mark done</div>';
+  h += '<div class="erp-prod-ticket-sign">Popped by ____________________</div>';
+  h += '</div>';
+  return h;
+}
+function erpShowPrintProductionTickets(lines) {
+  var view = document.getElementById("erpPrintView");
+  if (!view) {
+    view = document.createElement("div");
+    view.id = "erpPrintView";
+    document.body.appendChild(view);
+  }
+  var html = '<div class="erp-print-bar"><button type="button" id="erpPrintGo">Print</button>' +
+    '<button type="button" id="erpPrintBack">Back</button></div>';
+  lines.forEach(function (l) { html += erpProductionTicketHtml(l); });
+  view.innerHTML = html;
+  document.body.classList.add("erp-printing");
+  window.scrollTo(0, 0);
+  document.getElementById("erpPrintGo").addEventListener("click", function () {
+    window.print();
+  });
+  document.getElementById("erpPrintBack").addEventListener("click", erpHidePrintLabel);
+}
+function erpShowPrintProductionTicket(line) {
+  erpShowPrintProductionTickets([line]);
+}
+// Mark one production line done (or undo it) from the board. On success
+// the status line names the flavor, order, and quantity; on failure it
+// shows the server's message (including the closed-ticket refusal) and
+// the board reloads so the row reflects the server state either way.
+function erpBoardMarkDone(l, done, setStatus, onOk) {
+  erpPost("/api/erp/wholesale-orders/" + encodeURIComponent(String(l.order_id)) +
+    "/production/" + l.id + "/done", { done: done }).then(function () {
+    var who = "";
+    try { who = (erpSession() && (erpSession().name || erpSession().email)) || ""; } catch (e) { who = ""; }
+    setStatus(l.flavor_name + " — " + l.order_number + " — " + erpQty(l.qty_bags) +
+      " bags — " + (done ? "done" + (who ? " by " + who : "") + "." : "reopened."), false);
+    if (onOk) onOk();
+  }).catch(function (e) {
+    setStatus(e.message, true);
+    if (onOk) onOk();
+  });
+}
+function renderErpProductionBoard(body) {
+  // Sub-tab row (hidden by CSS; the sidebar mirrors it, so the board is
+  // reachable from the Production sub-list while it is open).
+  var tabs = document.createElement("div");
+  tabs.className = "erp-subtabs";
+  tabs.setAttribute("data-erp-subtabs", "production");
+  var ovBtn = document.createElement("button");
+  ovBtn.type = "button";
+  ovBtn.textContent = "Overview";
+  ovBtn.addEventListener("click", function () { location.hash = "#/production"; });
+  tabs.appendChild(ovBtn);
+  var bdBtn = document.createElement("button");
+  bdBtn.type = "button";
+  bdBtn.textContent = "Production board";
+  bdBtn.classList.add("active");
+  tabs.appendChild(bdBtn);
+  body.appendChild(tabs);
+
+  var h2 = document.createElement("h2");
+  h2.textContent = "Production board";
+  body.appendChild(h2);
+
+  var counts = document.createElement("p");
+  counts.className = "erp-board-counts";
+  counts.textContent = "Loading…";
+  body.appendChild(counts);
+
+  var status = document.createElement("p");
+  status.className = "erp-form-status";
+  function setBoardStatus(msg, isErr) {
+    status.textContent = msg || "";
+    status.style.color = isErr ? "var(--red-dark)" : "";
+  }
+
+  // Scan box — always focused while the board is open, so the wall
+  // station doubles as the scan station.
+  var scanWrap = erpScanBox(function (code) {
+    erpBoardOnScan(code);
+  }, "Scan a production ticket, then Enter");
+  scanWrap.classList.add("erp-board-scan");
+  body.appendChild(scanWrap);
+  var scanInput = scanWrap.querySelector("input");
+
+  var toolbar = document.createElement("div");
+  toolbar.className = "erp-toolbar";
+  var printBtn = document.createElement("button");
+  printBtn.type = "button";
+  printBtn.textContent = "Print tickets";
+  printBtn.addEventListener("click", function () {
+    var open = [];
+    (erpState.prodBoardData && erpState.prodBoardData.groups || []).forEach(function (g) {
+      (g.lines || []).forEach(function (l) { if (!l.done) open.push(l); });
+    });
+    if (!open.length) { setBoardStatus("Nothing to print — every line is done."); return; }
+    erpShowPrintProductionTickets(open);
+  });
+  toolbar.appendChild(printBtn);
+  var refreshBtn = document.createElement("button");
+  refreshBtn.type = "button";
+  refreshBtn.textContent = "Refresh";
+  refreshBtn.addEventListener("click", function () { loadBoard(); });
+  toolbar.appendChild(refreshBtn);
+  body.appendChild(toolbar);
+  body.appendChild(status);
+
+  var groupsWrap = document.createElement("div");
+  body.appendChild(groupsWrap);
+
+  function refocusScan() {
+    if (scanInput && document.body.contains(scanInput)) scanInput.focus();
+  }
+  function loadBoard() {
+    erpGet("/api/erp/production/board").then(function (res) {
+      erpState.prodBoardData = res;
+      renderBoard(res);
+    }).catch(function (e) {
+      counts.textContent = "Could not load the board.";
+      setBoardStatus(e.message, true);
+    });
+  }
+  function renderBoard(res) {
+    var c = res.counts || {};
+    counts.textContent = (c.orders || 0) + " order" + ((c.orders || 0) === 1 ? "" : "s") +
+      " in production · " + (c.flavors_open || 0) + " flavor" + ((c.flavors_open || 0) === 1 ? "" : "s") +
+      " open · " + erpQty(c.bags_left || 0) + " bags left to pop";
+    groupsWrap.replaceChildren();
+    var groups = res.groups || [];
+    if (!groups.length) {
+      var empty = document.createElement("p");
+      empty.className = "admin-orders-empty";
+      empty.textContent = "Nothing in production";
+      groupsWrap.appendChild(empty);
+      return;
+    }
+    groups.forEach(function (g) {
+      var box = document.createElement("div");
+      box.className = "erp-board-group" + (g.overdue ? " overdue" : "");
+      var fl = document.createElement("div");
+      fl.className = "erp-board-flavor";
+      var leftSpan = document.createElement("span");
+      leftSpan.className = "erp-board-left";
+      leftSpan.textContent = erpQty(g.bags_left);
+      fl.appendChild(leftSpan);
+      fl.appendChild(document.createTextNode(" " + g.flavor + " left"));
+      box.appendChild(fl);
+      var meta = document.createElement("div");
+      meta.className = "erp-board-meta";
+      var bits = [erpQty(g.bags_total) + " bags total", erpQty(g.bags_done) + " done",
+        g.orders + " order" + (g.orders === 1 ? "" : "s")];
+      if (g.earliest_due) bits.push("Earliest due " + erpFmtDate(g.earliest_due));
+      if (g.overdue) bits.push("OVERDUE");
+      meta.textContent = bits.join(" · ");
+      box.appendChild(meta);
+      (g.lines || []).forEach(function (l) {
+        var row = document.createElement("div");
+        row.className = "erp-board-line" + (l.done ? " done" : "");
+        var info = document.createElement("div");
+        var num = document.createElement("a");
+        num.href = "#/orders";
+        num.textContent = l.order_number;
+        num.addEventListener("click", function (e) {
+          e.preventDefault();
+          erpGoToOrder("wholesale", l.order_id);
+        });
+        info.appendChild(num);
+        var det = document.createElement("span");
+        det.textContent = " — " + (l.customer || "") + " — " + erpQty(l.qty_bags) + " bags" +
+          (l.due_date ? " — due " + erpFmtDate(l.due_date) : "") +
+          (l.done && l.done_by ? " — done by " + l.done_by : "");
+        info.appendChild(det);
+        row.appendChild(info);
+        var actions = document.createElement("div");
+        var reBtn = document.createElement("button");
+        reBtn.type = "button";
+        reBtn.textContent = "Reprint ticket";
+        reBtn.addEventListener("click", function () { erpShowPrintProductionTicket(l); });
+        actions.appendChild(reBtn);
+        var doneBtn = document.createElement("button");
+        doneBtn.type = "button";
+        doneBtn.textContent = l.done ? "Undo" : "Mark done";
+        doneBtn.addEventListener("click", function () {
+          doneBtn.disabled = true;
+          erpBoardMarkDone(l, !l.done, setBoardStatus, loadBoard);
+        });
+        actions.appendChild(doneBtn);
+        row.appendChild(actions);
+        box.appendChild(row);
+      });
+      groupsWrap.appendChild(box);
+    });
+  }
+  function erpBoardOnScan(code) {
+    var tok = erpParseProdToken(code);
+    var data = erpState.prodBoardData;
+    if (!tok || !data) {
+      setBoardStatus(erpBoardScanStatus("unknown"), true);
+      refocusScan();
+      return;
+    }
+    var found = null;
+    (data.groups || []).forEach(function (g) {
+      (g.lines || []).forEach(function (l) {
+        if (l.order_id === tok.orderId && l.id === tok.lineId) found = l;
+      });
+    });
+    if (!found) {
+      // Not on the board: is it a closed order's ticket, or unknown?
+      erpGet("/api/erp/wholesale-orders/" + encodeURIComponent(String(tok.orderId))).then(function (res) {
+        var o = res.order || {};
+        if (o && o.status && o.status !== "in_production") {
+          setBoardStatus(erpBoardScanStatus("closed", null, o.order_number || ("W-" + tok.orderId), o.status), true);
+        } else {
+          setBoardStatus(erpBoardScanStatus("unknown"), true);
+        }
+        refocusScan();
+      }).catch(function () {
+        setBoardStatus(erpBoardScanStatus("unknown"), true);
+        refocusScan();
+      });
+      return;
+    }
+    if (found.done) {
+      setBoardStatus(erpBoardScanStatus("done", found));
+      loadBoard();
+      refocusScan();
+      return;
+    }
+    erpBoardMarkDone(found, true, function (msg, isErr) {
+      setBoardStatus(msg, isErr);
+      refocusScan();
+    }, loadBoard);
+  }
+
+  loadBoard();
+  refocusScan();
+  // Wall display: refresh every 30 seconds. The timer self-clears when
+  // the board is no longer open, and renderRoute clears it on any route
+  // change, so a stale timer can never keep polling.
+  if (erpState.prodBoardTimer) window.clearInterval(erpState.prodBoardTimer);
+  erpState.prodBoardTimer = window.setInterval(function () {
+    if ((location.hash || "") !== "#/production/board" || !document.body.contains(groupsWrap)) {
+      window.clearInterval(erpState.prodBoardTimer);
+      erpState.prodBoardTimer = null;
+      return;
+    }
+    loadBoard();
+  }, 30000);
 }
 
 /* ---------- batch detail: linked orders section (Phase 3 extension) ---------- */
@@ -66380,7 +66809,8 @@ function hrFormDefByCode(code) {
 var HR_FORM_SUBMIT_SIGNERS = {
   "HR-04": ["employee"], "HR-05": ["employee"], "HR-06": ["employee"],
   "HR-07": ["employee"], "HR-08": ["manager"], "HR-09": ["employee"],
-  "HR-10": ["employee"], "HR-11": ["manager"], "HR-12": ["manager"]
+  "HR-10": ["employee"], "HR-11": ["manager"], "HR-12": ["manager"],
+  "HR-14": ["manager"], "HR-15": ["manager"], "HR-16": ["interviewer"]
 };
 // Roles the /sign endpoint accepts, by form code -- mirrors
 // _HR_FORM_SIGN_ROLES in the backend.
@@ -66388,7 +66818,9 @@ var HR_FORM_SIGN_ROLES = {
   "HR-02": ["company"], "HR-04": ["employee"], "HR-05": ["employee"],
   "HR-06": ["employee", "company"], "HR-07": ["employee", "manager"],
   "HR-09": ["employee"], "HR-10": ["employee", "supervisor"],
-  "HR-11": ["employee", "manager"], "HR-12": ["employee", "manager"]
+  "HR-11": ["employee", "manager"], "HR-12": ["employee", "manager"],
+  "HR-13": ["employee"], "HR-14": ["employee", "manager"],
+  "HR-15": ["employee", "manager"], "HR-16": ["employee", "interviewer"]
 };
 // Forms a staff member may start themselves -- mirrors
 // HR_FORM_STAFF_STARTABLE in the backend.
@@ -66396,6 +66828,7 @@ var HR_FORM_STAFF_STARTABLE = ["HR-04", "HR-05", "HR-06", "HR-07", "HR-09", "HR-
 function hrFormDisplayValue(f, value) {
   if (value === null || value === undefined || value === "") return "—";
   if (f.type === "money") return erpMoney(value);
+  if (f.type === "date_list") return (value || []).join(", ") || "—";
   if (f.type === "checkbox") return value ? "Yes" : "No";
   if (f.type === "checkbox_group") return (value || []).join(", ") || "—";
   if (f.type === "checkitem") {
@@ -66420,6 +66853,7 @@ function hrFormBuildField(f, value, disabled) {
   var input = null;
   var detailInput = null;
   var boxes = null;
+  var dateList = null;
   if (f.type === "longtext") {
     input = document.createElement("textarea");
     input.value = value || "";
@@ -66459,6 +66893,44 @@ function hrFormBuildField(f, value, disabled) {
       wrap.appendChild(document.createElement("br"));
       boxes.push({ opt: opt, cb: cb });
     });
+  } else if (f.type === "date_list") {
+    // Repeatable date rows (HR-15 check-in dates): one date input
+    // per row, an Add date button, and a Remove button per row.
+    var rows = [];
+    var rmBtns = [];
+    var listWrap = document.createElement("div");
+    var addBtn = document.createElement("button");
+    addBtn.type = "button";
+    addBtn.textContent = "Add date";
+    function addDateRow(val) {
+      var row = document.createElement("div");
+      var inp = document.createElement("input");
+      inp.type = "text";
+      inp.placeholder = "YYYY-MM-DD";
+      inp.value = val || "";
+      row.appendChild(inp);
+      var rm = document.createElement("button");
+      rm.type = "button";
+      rm.textContent = "Remove";
+      rm.addEventListener("click", function () {
+        row.remove();
+        var at = rows.indexOf(inp);
+        if (at >= 0) rows.splice(at, 1);
+        var bt = rmBtns.indexOf(rm);
+        if (bt >= 0) rmBtns.splice(bt, 1);
+      });
+      row.appendChild(rm);
+      listWrap.appendChild(row);
+      rows.push(inp);
+      rmBtns.push(rm);
+      return inp;
+    }
+    (value || []).forEach(function (v) { addDateRow(v); });
+    if (!rows.length) addDateRow("");
+    addBtn.addEventListener("click", function () { addDateRow(""); });
+    wrap.appendChild(listWrap);
+    wrap.appendChild(addBtn);
+    dateList = { rows: rows, addBtn: addBtn, rmBtns: rmBtns };
   } else if (f.type === "checkitem") {
     var item = value || {};
     input = document.createElement("input");
@@ -66496,9 +66968,18 @@ function hrFormBuildField(f, value, disabled) {
   if (disabled && input) input.disabled = true;
   if (disabled && detailInput) detailInput.disabled = true;
   if (disabled && boxes) boxes.forEach(function (b) { b.cb.disabled = true; });
+  if (disabled && dateList) {
+    dateList.rows.forEach(function (i) { i.disabled = true; });
+    dateList.addBtn.disabled = true;
+    dateList.rmBtns.forEach(function (b) { b.disabled = true; });
+  }
   return {
     wrap: wrap,
     getValue: function () {
+      if (f.type === "date_list") {
+        return dateList.rows.filter(function (i) { return i.value.trim(); })
+          .map(function (i) { return i.value.trim(); });
+      }
       if (f.type === "checkbox_group") {
         return boxes.filter(function (b) { return b.cb.checked; }).map(function (b) { return b.opt; });
       }
@@ -66682,6 +67163,24 @@ function hrFormPrint(detail) {
     row.textContent = f.label + ": " + hrFormDisplayValue(f, data[f.key]);
     view.appendChild(row);
   });
+  // The decision and the staged review/office fields are not data
+  // inputs, so they print here, not in the field loop above.
+  if (detail.decision) {
+    var decRow = document.createElement("p");
+    var decLabel = detail.decision === "goals_met" ? "Goals met" : detail.decision === "partly_met" ? "Goals partly met" : detail.decision === "not_met" ? "Goals not met" : hrFormStatusLabel(detail.decision);
+    decRow.textContent = "Decision: " + decLabel + (detail.decision_notes ? " — " + detail.decision_notes : "");
+    view.appendChild(decRow);
+  }
+  if (detail.form_code === "HR-13") {
+    var offRow = document.createElement("p");
+    offRow.textContent = "Background-check vendor: " + (detail.office_vendor || "—") + " · Date check requested: " + (detail.office_date_requested || "—") + " · Report reference: " + (detail.office_report_reference || "—");
+    view.appendChild(offRow);
+  }
+  if (detail.form_code === "HR-15" && data.extended_to) {
+    var extRow = document.createElement("p");
+    extRow.textContent = "Plan extended to: " + data.extended_to;
+    view.appendChild(extRow);
+  }
   (detail.signatures || []).forEach(function (s) {
     var p = document.createElement("p");
     p.textContent = s.role + " — " + (s.signer_name || s.typed_name || "—") + " (" + (s.signed_at || "—") + ")" + (s.superseded_by_version ? " — superseded by version " + s.superseded_by_version : "");
@@ -66700,7 +67199,7 @@ function hrFormPrint(detail) {
 }
 
 function renderErpHrMeForms(me) {
-  // My HR -> Forms (SOPs 12.40-12.46): the staff member's own
+  // My HR -> Forms (SOPs 12.40-12.46, 12.53-12.56): the staff member's own
   // forms only. They fill in, submit, and sign their own forms
   // here; the admin's forms and other employees' forms never
   // appear. A submitted form's data cannot be edited -- only an
@@ -66841,6 +67340,16 @@ function renderErpHrMeForms(me) {
       bal.textContent = "Your leave balances (display only): " + d.pto_balances.map(function (b) { return (b.type_name || b.type || "?") + " " + (b.remaining_days !== undefined ? b.remaining_days : "?"); }).join(", ");
       detail.appendChild(bal);
     }
+    if (d.form_code === "HR-14") {
+      var rate = document.createElement("p");
+      rate.textContent = "Current rate on record: " + (d.current_rate_cents !== null && d.current_rate_cents !== undefined ? erpMoney(d.current_rate_cents) + "/hr" : "no rate on record yet") + ". Signing acknowledges the new rate — your pay record updates to it.";
+      detail.appendChild(rate);
+    }
+    if (d.form_code === "HR-15" && (d.check_in_dates_overdue || []).length) {
+      var od = document.createElement("p");
+      od.textContent = "Check-in dates overdue: " + d.check_in_dates_overdue.join(", ") + ".";
+      detail.appendChild(od);
+    }
     var dataArea = document.createElement("div");
     detail.appendChild(dataArea);
     var currentData = null;
@@ -66922,6 +67431,12 @@ function renderErpHrMeForms(me) {
           disc.textContent = "The employee's signature confirms this action was discussed with them. It does not by itself mean the employee agrees with it.";
           signWrap.appendChild(disc);
         }
+        if (d.form_code === "HR-15") {
+          var disc15 = document.createElement("p");
+          disc15.className = "admin-orders-empty";
+          disc15.textContent = "The employee's signature confirms this plan was discussed with them. It does not by itself mean the employee agrees with it.";
+          signWrap.appendChild(disc15);
+        }
         var signTyped = document.createElement("input");
         signTyped.type = "text";
         signTyped.placeholder = "Type your full name to sign";
@@ -66934,6 +67449,12 @@ function renderErpHrMeForms(me) {
           respInput.placeholder = "Your response (optional) — write here or leave blank";
           signWrap.appendChild(erpField("Your response", respInput));
         }
+        var commentsInput = null;
+        if (d.form_code === "HR-15") {
+          commentsInput = document.createElement("textarea");
+          commentsInput.placeholder = "Your comments (optional) — write here or leave blank";
+          signWrap.appendChild(erpField("Your comments", commentsInput));
+        }
         actions.appendChild(signWrap);
         var signBtn = hrFormButton("Sign");
         signBtn.addEventListener("click", function () {
@@ -66941,6 +67462,7 @@ function renderErpHrMeForms(me) {
           dstatus.textContent = "Signing…";
           var signBody = { role: "employee", typed_name: signTyped.value };
           if (respInput) signBody.employee_response = respInput.value;
+          if (commentsInput) signBody.employee_comments = commentsInput.value;
           erpPost("/api/erp/hr/forms/" + d.id + "/sign", signBody).then(function () {
             return erpGet("/api/erp/hr/me");
           }).then(function (fresh) {
@@ -67109,19 +67631,20 @@ function renderHrFormPublicSigning(token) {
 
 
 function renderErpHrFormsSection(reload, employees) {
-  // Admin Forms (SOPs 12.40-12.46): every submission, with the
+  // Admin Forms (SOPs 12.40-12.46, 12.53-12.56): every submission, with the
   // fill-in form, signatures, versions, and the admin actions.
   // The employee submits their own forms from My HR -- the admin
   // can only submit the forms whose submit signature is the
-  // manager's (HR-08, HR-11, HR-12) or that need no signature
-  // (HR-03). Employee signatures happen in My HR or on paper.
+  // manager's or interviewer's (HR-08, HR-11, HR-12, HR-14, HR-15,
+  // HR-16) or that need no signature (HR-03, HR-13). Employee
+  // signatures happen in My HR or on paper.
   var wrap = document.createElement("div");
   var title = document.createElement("h2");
   title.textContent = "Forms";
   wrap.appendChild(title);
   var note = document.createElement("p");
   note.className = "admin-orders-empty";
-  note.textContent = "Admin-only. Fill-in HR forms for HR-02 through HR-12 (HR-01, the Employment Application, is not here — hiring goes through a future careers website). A form is a draft until submitted; the submitted data is frozen as version 1, and any later correction creates a new version and supersedes every signature, so the form must be re-signed. Drafts can be deleted; submitted records are never deleted — the paper packet stays the printable fallback. HR-03 is a tracking sheet only: the federal I-9 and W-4 stay official paper, and no I-9 document details are ever stored.";
+  note.textContent = "Admin-only. Fill-in HR forms for HR-02 through HR-16 (HR-01, the Employment Application, is not here — hiring goes through a future careers website). A form is a draft until submitted; the submitted data is frozen as version 1, and any later correction creates a new version and supersedes every signature, so the form must be re-signed. Drafts can be deleted; submitted records are never deleted — the paper packet stays the printable fallback. HR-03 is a tracking sheet only: the federal I-9 and W-4 stay official paper, and no I-9 document details are ever stored.";
   wrap.appendChild(note);
   var status = hrFormStatusLine();
   wrap.appendChild(status);
@@ -67215,7 +67738,7 @@ function renderErpHrFormsSection(reload, employees) {
     });
     filterRow.appendChild(formFilter);
     var statusFilter = document.createElement("select");
-    ["", "draft", "submitted", "in_review", "sent", "candidate_signed", "approved", "approved_with_changes", "denied", "countersigned", "signed", "verified", "reviewed", "complete", "declined"].forEach(function (s) {
+    ["", "draft", "submitted", "in_review", "sent", "candidate_signed", "approved", "approved_with_changes", "denied", "countersigned", "signed", "verified", "reviewed", "complete", "acknowledged", "decided", "declined"].forEach(function (s) {
       var o = document.createElement("option");
       o.value = s;
       o.textContent = s ? hrFormStatusLabel(s) : "All statuses";
@@ -67332,6 +67855,30 @@ function renderErpHrFormsSection(reload, employees) {
       bal.textContent = "Leave balances at decision time (display only — approval does not post leave): " + d.pto_balances.map(function (b) { return (b.type_name || b.type || "?") + " " + (b.remaining_days !== undefined ? b.remaining_days : "?"); }).join(", ");
       detail.appendChild(bal);
     }
+    // The decision, when one has been recorded (HR-09 approve /
+    // deny, HR-15 review outcome). The notes carry the next step
+    // for a PIP that was not met.
+    if (d.decision) {
+      var dec = document.createElement("p");
+      var decLabel = d.decision === "goals_met" ? "Goals met" : d.decision === "partly_met" ? "Goals partly met" : d.decision === "not_met" ? "Goals not met" : hrFormStatusLabel(d.decision);
+      dec.textContent = "Decision: " + decLabel + (d.decision_notes ? " — " + d.decision_notes : "") + (d.decided_by ? " (" + d.decided_by + ", " + (d.decided_at || "").slice(0, 10) + ")" : "");
+      detail.appendChild(dec);
+    }
+    if (d.form_code === "HR-13") {
+      var off = document.createElement("p");
+      off.textContent = "Background check: " + (d.office_vendor ? "vendor " + d.office_vendor : "vendor not recorded yet") + (d.office_date_requested ? " · requested " + d.office_date_requested : "") + (d.office_report_reference ? " · report " + d.office_report_reference : "") + (d.linked_background_check_id ? " · register row #" + d.linked_background_check_id : "");
+      detail.appendChild(off);
+    }
+    if (d.form_code === "HR-14") {
+      var rate = document.createElement("p");
+      rate.textContent = "Current rate on record: " + (d.current_rate_cents !== null && d.current_rate_cents !== undefined ? erpMoney(d.current_rate_cents) + "/hr" : "no rate on record yet") + ". When the employee acknowledges this form, the pay record updates to the new rate automatically.";
+      detail.appendChild(rate);
+    }
+    if (d.form_code === "HR-15" && (d.check_in_dates_overdue || []).length) {
+      var od = document.createElement("p");
+      od.textContent = "Check-in dates overdue: " + d.check_in_dates_overdue.join(", ") + " — check in with the employee.";
+      detail.appendChild(od);
+    }
     // Data form: editable when draft, or when correcting.
     var dataArea = document.createElement("div");
     detail.appendChild(dataArea);
@@ -67375,11 +67922,11 @@ function renderErpHrFormsSection(reload, employees) {
       return b;
     }
     if (d.status === "draft") {
-      // Submit: only the forms the admin can submit (manager
-      // signature, or no signature). Employee-signed forms are
-      // submitted by the employee from My HR.
+      // Submit: only the forms the admin can submit (a manager or
+      // interviewer signature, or no signature). Employee-signed
+      // forms are submitted by the employee from My HR.
       var submitters = HR_FORM_SUBMIT_SIGNERS[d.form_code] || [];
-      if (d.form_code === "HR-03" || (submitters.length === 1 && submitters[0] === "manager")) {
+      if (d.form_code === "HR-03" || (submitters.length === 1 && submitters[0] !== "employee")) {
         var sigWrap = document.createElement("div");
         sigWrap.appendChild(hrFormAttestNote());
         var sigInputs = {};
@@ -67549,8 +68096,8 @@ function renderErpHrFormsSection(reload, employees) {
           }).catch(function (error) { status.textContent = error.message; });
         });
       }
-      // HR-11: record a declined signature with a witness.
-      if (d.form_code === "HR-11" && d.status === "in_review") {
+      // HR-11 / HR-15: record a declined signature with a witness.
+      if ((d.form_code === "HR-11" || d.form_code === "HR-15") && d.status === "in_review") {
         var witInput = document.createElement("input");
         witInput.type = "text";
         witInput.placeholder = "Witness initials";
@@ -67617,6 +68164,83 @@ function renderErpHrFormsSection(reload, employees) {
           status.textContent = "Verifying…";
           erpPost("/api/erp/hr/forms/" + d.id + "/verify", {
             received_by: verBy.value, date_received: verDate.value, first_deposit_date: verFirst.value
+          }).then(function () {
+            if (typeof reload === "function") reload();
+          }).catch(function (error) { status.textContent = error.message; });
+        });
+      }
+      // HR-13: record the office-use block (vendor, requested
+      // date, report reference, linked register row). The office
+      // block is not part of what the employee signs, so it can
+      // be recorded before or after the employee signs.
+      if (d.form_code === "HR-13" && (d.status === "in_review" || d.status === "signed")) {
+        var recWrap = document.createElement("div");
+        var recVendor = document.createElement("input");
+        recVendor.type = "text";
+        recVendor.placeholder = "Screening company name";
+        recVendor.value = d.office_vendor || "";
+        recWrap.appendChild(erpField("Background-check vendor", recVendor));
+        var recDate = document.createElement("input");
+        recDate.type = "text";
+        recDate.placeholder = "YYYY-MM-DD";
+        recDate.value = d.office_date_requested || "";
+        recWrap.appendChild(erpField("Date check requested", recDate));
+        var recRef = document.createElement("input");
+        recRef.type = "text";
+        recRef.placeholder = "Vendor report / case number";
+        recRef.value = d.office_report_reference || "";
+        recWrap.appendChild(erpField("Report reference", recRef));
+        var recLinked = document.createElement("input");
+        recLinked.type = "text";
+        recLinked.placeholder = "Register row # (optional)";
+        recLinked.value = d.linked_background_check_id ? String(d.linked_background_check_id) : "";
+        recWrap.appendChild(erpField("Linked background-check register row", recLinked));
+        actions.appendChild(recWrap);
+        addAction("Record background-check details", function () {
+          status.textContent = "Recording…";
+          var body = { vendor: recVendor.value, date_requested: recDate.value, report_reference: recRef.value };
+          if (recLinked.value.trim()) body.linked_background_check_id = parseInt(recLinked.value, 10);
+          erpPost("/api/erp/hr/forms/" + d.id + "/record-check", body).then(function () {
+            if (typeof reload === "function") reload();
+          }).catch(function (error) { status.textContent = error.message; });
+        });
+      }
+      // HR-15: record the review outcome. Partly met needs an
+      // extended date; not met needs a next step. The employee
+      // must have signed (or declined with a witness) and the
+      // manager must have signed first.
+      if (d.form_code === "HR-15" && d.status === "in_review") {
+        var outWrap = document.createElement("div");
+        var outSel = document.createElement("select");
+        [["goals_met", "Goals met"], ["partly_met", "Goals partly met"], ["not_met", "Goals not met"]].forEach(function (p) {
+          var o = document.createElement("option");
+          o.value = p[0];
+          o.textContent = p[1];
+          outSel.appendChild(o);
+        });
+        outWrap.appendChild(erpField("Review outcome", outSel));
+        var outExt = document.createElement("input");
+        outExt.type = "text";
+        outExt.placeholder = "YYYY-MM-DD";
+        outWrap.appendChild(erpField("Plan extended to (required when partly met)", outExt));
+        var outNext = document.createElement("textarea");
+        outNext.placeholder = "Next step (required when goals are not met)";
+        outWrap.appendChild(erpField("Next step", outNext));
+        var outTyped = document.createElement("input");
+        outTyped.type = "text";
+        outTyped.placeholder = "Type your name";
+        outTyped.value = myName;
+        outWrap.appendChild(erpField("Your typed name", outTyped));
+        outWrap.appendChild(hrFormAttestNote());
+        var outNote = document.createElement("p");
+        outNote.className = "admin-orders-empty";
+        outNote.textContent = "If the goals are not met, the next step may include extending the plan, changing the role, or ending employment. Record the decision here and discuss it with the employee.";
+        outWrap.appendChild(outNote);
+        actions.appendChild(outWrap);
+        addAction("Decide", function () {
+          status.textContent = "Deciding…";
+          erpPost("/api/erp/hr/forms/" + d.id + "/decide", {
+            decision: outSel.value, extended_to: outExt.value, next_step: outNext.value, typed_name: outTyped.value
           }).then(function () {
             if (typeof reload === "function") reload();
           }).catch(function (error) { status.textContent = error.message; });
