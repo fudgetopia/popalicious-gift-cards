@@ -14641,6 +14641,16 @@ def track_cart():
     conn.close()
     return jsonify(ok=True)
 
+# One cart-reminder email per shopper per 30 days. A new pending snapshot
+# for an email whose last reminder went out inside this window is not
+# created (and so never emailed) — unless the shopper completed a purchase
+# since, which mark_abandoned_converted records as a 'converted' row.
+# A permanent suppression would mean a real customer who abandons a cart
+# in January never gets a reminder in June; 30 days is the standard
+# cooling-off and matches "only one email and no more" for one abandonment.
+ABANDONED_CART_REMINDER_COOLDOWN_DAYS = 30
+
+
 def abandoned_cart_email_html(items, subtotal_cents):
     dollars = lambda c: f"${c / 100:,.2f}"
     rows = "".join(
@@ -14694,6 +14704,12 @@ def save_abandoned_cart():
     One pending snapshot per email: repeat saves update the items and the
     updated_at timestamp, which is what the 2-hour inactivity window keys
     off. A snapshot already emailed (status 'sent') is never revived.
+    An empty items list clears the pending snapshot for the email (the
+    shopper emptied the cart — there is nothing left to remind about).
+    One reminder per email per 30 days: a new pending snapshot is not
+    created inside ABANDONED_CART_REMINDER_COOLDOWN_DAYS of the last sent
+    reminder, unless the shopper completed a purchase since (a 'converted'
+    row newer than the last send).
     """
     data = request.get_json(force=True) or {}
     email = (data.get("email") or "").strip().lower()
@@ -14701,7 +14717,7 @@ def save_abandoned_cart():
         return jsonify(error="valid email required"), 400
     raw_items = data.get("items")
     if not isinstance(raw_items, list) or not raw_items:
-        return jsonify(ok=True)
+        return jsonify(ok=True, cleared=_abandoned_clear_pending(email))
     items = []
     item_count = 0
     subtotal = 0
@@ -14718,7 +14734,7 @@ def save_abandoned_cart():
         item_count += qty
         subtotal += qty * cents
     if not items:
-        return jsonify(ok=True)
+        return jsonify(ok=True, cleared=_abandoned_clear_pending(email))
     try:
         provided_subtotal = int(data.get("subtotal_cents"))
     except (TypeError, ValueError):
@@ -14728,6 +14744,9 @@ def save_abandoned_cart():
     summary = ", ".join(f"{it['quantity']}x {it['name']}" for it in items)[:500]
     now = datetime.now(timezone.utc).isoformat()
     conn = db()
+    if _abandoned_in_cooldown(conn, email):
+        conn.close()
+        return jsonify(ok=True, suppressed=True)
     existing = conn.execute(
         "SELECT id FROM abandoned_carts WHERE email = ? AND status = 'pending' ORDER BY id DESC LIMIT 1",
         (email,),
@@ -14746,6 +14765,49 @@ def save_abandoned_cart():
     conn.commit()
     conn.close()
     return jsonify(ok=True)
+
+
+def _abandoned_clear_pending(email):
+    """Mark any pending snapshot for the email 'converted' (never emailed).
+    Returns how many rows were cleared. The shopper emptied the cart, so
+    there is nothing left to remind about."""
+    conn = db()
+    cur = conn.execute(
+        "UPDATE abandoned_carts SET status = 'converted', updated_at = ? WHERE email = ? AND status = 'pending'",
+        (datetime.now(timezone.utc).isoformat(), email),
+    )
+    cleared = cur.rowcount or 0
+    conn.commit()
+    conn.close()
+    return cleared
+
+
+def _abandoned_in_cooldown(conn, email):
+    """True when the email got a cart reminder inside the cooldown window
+    and has not completed a purchase since. A purchase is recorded by
+    mark_abandoned_converted as a 'converted' row newer than the send.
+    An unparseable timestamp fails safe toward suppression (fewer emails)."""
+    last_sent = conn.execute(
+        "SELECT sent_at FROM abandoned_carts WHERE email = ? AND status = 'sent' AND sent_at IS NOT NULL"
+        " ORDER BY sent_at DESC LIMIT 1",
+        (email,),
+    ).fetchone()
+    if not last_sent:
+        return False
+    sent_dt = _mkt_parse_dt(last_sent["sent_at"])
+    if not sent_dt:
+        return False
+    if sent_dt < datetime.now(timezone.utc) - timedelta(days=ABANDONED_CART_REMINDER_COOLDOWN_DAYS):
+        return False
+    converted = conn.execute(
+        "SELECT updated_at FROM abandoned_carts WHERE email = ? AND status = 'converted'"
+        " ORDER BY updated_at DESC LIMIT 1",
+        (email,),
+    ).fetchone()
+    if not converted:
+        return True
+    conv_dt = _mkt_parse_dt(converted["updated_at"])
+    return not (conv_dt and conv_dt > sent_dt)
 
 
 @app.post("/api/cart/abandoned/run")
@@ -21533,6 +21595,34 @@ def mkt_automation_abandoned_send(cart_id):
     conn.commit()
     conn.close()
     return jsonify(ok=True, id=cart_id, sent=True)
+
+
+@app.post("/api/erp/marketing/automation/abandoned-carts/<int:cart_id>/clear")
+def mkt_automation_abandoned_clear(cart_id):
+    """Clear one pending cart without emailing it. The row is marked
+    'converted' — the same terminal state checkout uses — so the hourly
+    reminder run never picks it up. For stale or test rows (e.g. a cart
+    the shopper emptied long ago). No email is sent."""
+    actor, err = _erp_check_perm("newsletter.write")
+    if err:
+        return err
+    conn = db()
+    row = conn.execute("SELECT * FROM abandoned_carts WHERE id = ?",
+                       (cart_id,)).fetchone()
+    if not row:
+        conn.close()
+        return jsonify(error="cart not found"), 404
+    if row["status"] != "pending":
+        conn.close()
+        return jsonify(error="cart already %s" % row["status"]), 409
+    conn.execute(
+        "UPDATE abandoned_carts SET status = 'converted', updated_at = ? WHERE id = ?",
+        (datetime.now(timezone.utc).isoformat(), cart_id))
+    _mkt_audit(conn, actor, "abandoned_cart_clear", "abandoned_cart",
+               cart_id, row["email"])
+    conn.commit()
+    conn.close()
+    return jsonify(ok=True, id=cart_id, cleared=True)
 
 
 @app.get("/api/erp/marketing/automation/win-back")
