@@ -1843,6 +1843,11 @@ def init_db():
         CREATE TABLE IF NOT EXISTS erp_items (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             sku TEXT UNIQUE NOT NULL,
+            -- Scan receiving (Dec 1, 2026): the package barcode (UPC/EAN)
+            -- printed on the ingredient's retail or supplier packaging,
+            -- typed once on the item so every later scan resolves to it.
+            -- '' = none recorded; matched normalized, never invented.
+            barcode TEXT NOT NULL DEFAULT '',
             name TEXT NOT NULL,
             type TEXT NOT NULL,
             unit TEXT NOT NULL DEFAULT 'each',
@@ -6942,6 +6947,11 @@ def init_db():
                      " ADD COLUMN scheduled_date TEXT NOT NULL DEFAULT ''")
     if "allergens_text" not in icols:
         conn.execute("ALTER TABLE erp_items ADD COLUMN allergens_text TEXT")
+    # Scan receiving (Dec 1, 2026): package barcode on the item, so a
+    # scan at receiving resolves to it. Guarded for databases created
+    # before this column existed.
+    if "barcode" not in icols:
+        conn.execute("ALTER TABLE erp_items ADD COLUMN barcode TEXT NOT NULL DEFAULT ''")
     conn.commit()
     # Location-specific inventory: backfill item<->location assignments.
     # Items go where they have ledger history; items with no history anywhere
@@ -72801,6 +72811,11 @@ def erp_create_item():
     itype = (data.get("type") or "").strip()
     unit = (data.get("unit") or "each").strip()
     track_lots = 1 if data.get("track_lots") else 0
+    # Scan receiving: package barcode (UPC/EAN) off the item's packaging,
+    # stored as entered, matched normalized. Blank = none recorded.
+    barcode = (data.get("barcode") or "").strip()
+    if len(barcode) > 64:
+        return jsonify(error="barcode is too long"), 400
     if not name:
         return jsonify(error="name is required"), 400
     if itype not in ERP_ITEM_TYPES:
@@ -72821,12 +72836,12 @@ def erp_create_item():
         return jsonify(error="sku already exists"), 400
     nut_cols = list(_ERP_NUTRITION_TEXT_FIELDS) + list(_ERP_NUTRITION_NUM_FIELDS)
     cur = conn.execute(
-        "INSERT INTO erp_items (sku, name, type, unit, track_lots, avg_cost_cents,"
+        "INSERT INTO erp_items (sku, barcode, name, type, unit, track_lots, avg_cost_cents,"
         " cost_cents, oz_per_cup, grams_each, pkg_price_cents, pkg_size, pkg_unit,"
         " active, created_at, " + ", ".join(nut_cols) + ")"
-        " VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, 1, ?"
+        " VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, 1, ?"
         + ", ?" * len(nut_cols) + ")",
-        (sku, name, itype, unit, track_lots, cost_fields["cost_cents"],
+        (sku, barcode, name, itype, unit, track_lots, cost_fields["cost_cents"],
          cost_fields["oz_per_cup"], cost_fields["grams_each"],
          cost_fields["pkg_price_cents"],
          cost_fields["pkg_size"], cost_fields["pkg_unit"],
@@ -72915,6 +72930,14 @@ def erp_update_item(item_id):
     if nferr:
         conn.close()
         return jsonify(error=nferr), 400
+    # Scan receiving: package barcode (UPC/EAN) off the item's packaging,
+    # stored as entered, matched normalized. Blank clears it.
+    barcode = None
+    if "barcode" in data:
+        barcode = (data.get("barcode") or "").strip()
+        if len(barcode) > 64:
+            conn.close()
+            return jsonify(error="barcode is too long"), 400
     conn.execute(
         "UPDATE erp_items SET sku = ?, name = ?, type = ?, unit = ?,"
         " track_lots = ? WHERE id = ?",
@@ -72925,6 +72948,9 @@ def erp_update_item(item_id):
     for col, val in nut_fields.items():
         conn.execute("UPDATE erp_items SET %s = ? WHERE id = ?" % col,
                      (val, item_id))
+    if barcode is not None:
+        conn.execute("UPDATE erp_items SET barcode = ? WHERE id = ?",
+                     (barcode, item_id))
     conn.commit()
     row = conn.execute("SELECT * FROM erp_items WHERE id = ?", (item_id,)).fetchone()
     conn.close()
@@ -94860,6 +94886,164 @@ def _erp_parse_batch_labor(data, batch=None):
     return (minutes, rate, pct), None
 
 
+# Case labels (Dec 1, 2026): one wholesale case holds 12 bags — the
+# approved 4x6 case label (no-barcode v2) prints QTY: 12 BAGS per case.
+_ERP_CASE_BAGS = 12
+
+
+def _erp_fmt_us_date(iso_date):
+    """'YYYY-MM-DD' -> 'MM/DD/YYYY' for the case label; blank or
+    unparseable -> '' (never invent a date)."""
+    if not iso_date:
+        return ""
+    try:
+        d = datetime.strptime(str(iso_date)[:10], "%Y-%m-%d").date()
+    except (TypeError, ValueError):
+        return ""
+    return d.strftime("%m/%d/%Y")
+
+
+def _erp_case_label_data(conn, batch):
+    """Case-label payload for a completed batch, derived at print time.
+
+    Everything comes from the recipe + the batch: the flavor name and the
+    bag net weight come from the recipe's serving data (serving_grams x
+    servings_per_bag / 28.3495, bag weight rounded to 0.1 oz first, then
+    the case weight is 12 x that rounded bag weight — the same math as
+    the approved preview builder). The lot code and the best-by date come
+    from the batch as stored at completion: the stored expiry_date is the
+    source of truth and is NEVER recomputed here (not every flavor keeps
+    6 months). No per-flavor config: a new recipe prints immediately.
+    Missing serving data -> no net weight on the label (blank, never
+    invented).
+    """
+    recipe = _erp_get_recipe(conn, batch["recipe_id"])
+    sg = None
+    spb = None
+    if recipe:
+        try:
+            sg = float(recipe["serving_grams"]) \
+                if recipe["serving_grams"] is not None else None
+        except (TypeError, ValueError):
+            sg = None
+        try:
+            spb = float(recipe["servings_per_bag"]) \
+                if recipe["servings_per_bag"] is not None else None
+        except (TypeError, ValueError):
+            spb = None
+    bag_net_oz = None
+    if sg and sg > 0 and spb and spb > 0:
+        bag_net_oz = round(sg * spb / 28.3495, 1)
+    case_net_oz = None
+    case_net_lb = None
+    net_wt_line = None
+    net_wt_line_zpl = None
+    if bag_net_oz is not None:
+        case_net_oz = round(_ERP_CASE_BAGS * bag_net_oz, 1)
+        case_net_lb = case_net_oz / 16
+        net_wt_line = ("NET WT %s LB (%s OZ) \u2022 %d \u00d7 %s OZ BAGS"
+                       % ("%g" % case_net_lb, "%g" % case_net_oz,
+                          _ERP_CASE_BAGS, "%g" % bag_net_oz))
+        net_wt_line_zpl = ("NET WT %s LB (%s OZ)"
+                           % ("%g" % case_net_lb, "%g" % case_net_oz))
+    # One label per order the batch serves (same lot, different
+    # order/customer). Links come from erp_batch_orders (Phase 3
+    # extension: batch_id + order_source + order_id + qty_bags).
+    labels = []
+    for lk in conn.execute(
+            "SELECT * FROM erp_batch_orders WHERE batch_id = ? ORDER BY id",
+            (batch["id"],)).fetchall():
+        ld = _erp_batch_link_dict(conn, lk)
+        labels.append({"order_number": ld["order_number"],
+                       "customer_name": ld["customer_name"],
+                       "qty_bags": ld["qty_bags"],
+                       "order_source": ld["order_source"]})
+    if not labels:
+        # No links: fall back to the batch's free-text order ref (one
+        # label, customer blank = write-in line on the label, as on the
+        # approved preview). Make-to-stock batches have neither, so the
+        # label prints with both lines blank for handwriting.
+        labels.append({"order_number": (batch["order_ref"] or "").strip(),
+                       "customer_name": "", "qty_bags": None,
+                       "order_source": ""})
+    return {
+        "batch_id": batch["id"],
+        "batch_number": batch["batch_number"],
+        "recipe_name": recipe["name"] if recipe else "",
+        "lot_code": batch["lot_code"] or "",
+        "packed": (batch["completed_at"] or "")[:10],
+        "packed_display": _erp_fmt_us_date((batch["completed_at"] or "")[:10]),
+        "best_by": batch["expiry_date"] or "",
+        "best_by_display": _erp_fmt_us_date(batch["expiry_date"]),
+        "case_qty_bags": _ERP_CASE_BAGS,
+        "bag_net_oz": bag_net_oz,
+        "case_net_oz": case_net_oz,
+        "case_net_lb": case_net_lb,
+        "net_wt_line": net_wt_line,
+        "net_wt_line_zpl": net_wt_line_zpl,
+        "labels": labels,
+    }
+
+
+def _erp_zpl_field(text):
+    """ZPL ^FD data: ^ and ~ are control characters and non-ASCII has no
+    place in a field — replace them rather than emitting a broken label."""
+    out = []
+    for ch in str(text or ""):
+        if ch in "^~":
+            out.append("-")
+        elif ord(ch) < 32 or ord(ch) > 126:
+            continue
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def _erp_case_label_zpl(data):
+    """ZPL for the ZT420: one ^XA...^XZ block per label entry, mirroring
+    the approved no-barcode v2 ZPL (4x6in at 203 dpi: ^PW812 ^LL1218),
+    text only, no barcode — the case GTIN-14 returns only if a
+    distributor requires it, and the bag UPC must never go on the case.
+    Centered lines use an estimated 0.35 x font size per character (the
+    v2 file's own centering); a live ZT420 test print is still owed."""
+    def cx(text, size):
+        return max(0, int((812 - len(text) * size * 0.35) / 2))
+
+    def row(lines, y, label, value):
+        v = _erp_zpl_field(value) if (value or "").strip() else "________"
+        txt = "%s: %s" % (label, v)
+        size = 56
+        while len(txt) * size * 0.35 > 700 and size > 32:
+            size -= 8
+        lines.append("^FO96,%d^A0N,%d,%d^FD%s^FS" % (y, size, size, txt))
+
+    blocks = []
+    for lab in data["labels"]:
+        flavor = _erp_zpl_field((data["recipe_name"] or "").upper())
+        fsize = 110 if len(flavor) <= 14 else (90 if len(flavor) <= 18 else 72)
+        lines = ["^XA", "^PW812", "^LL1218"]
+        lines.append("^FO%d,40^A0N,90,90^FDPOP-A-LICIOUS^FS"
+                     % cx("POP-A-LICIOUS", 90))
+        lines.append("^FO%d,150^A0N,%d,%d^FD%s^FS"
+                     % (cx(flavor, fsize), fsize, fsize, flavor))
+        lines.append("^FO%d,280^A0N,80,80^FDQTY: %d BAGS^FS"
+                     % (cx("QTY: %d BAGS" % data["case_qty_bags"], 80),
+                        data["case_qty_bags"]))
+        if data.get("net_wt_line_zpl"):
+            nw = _erp_zpl_field(data["net_wt_line_zpl"])
+            lines.append("^FO%d,370^A0N,40,40^FD%s^FS" % (cx(nw, 40), nw))
+        row(lines, 480, "LOT", data["lot_code"])
+        row(lines, 570, "PACKED", data["packed_display"])
+        row(lines, 660, "BEST BY", data["best_by_display"])
+        row(lines, 750, "ORDER", lab["order_number"])
+        row(lines, 840, "CUSTOMER", lab["customer_name"])
+        lines.append("^FO116,950^A0N,32,32^FD6290 McLeod Dr Ste 120,"
+                     " Las Vegas, NV 89120^FS")
+        lines.append("^XZ")
+        blocks.append("\n".join(lines))
+    return "\n".join(blocks) + "\n"
+
+
 def _erp_batch_dict(conn, batch):
     d = dict(batch)
     recipe = _erp_get_recipe(conn, batch["recipe_id"])
@@ -106793,6 +106977,51 @@ def erp_unlink_batch_order(batch_id, link_id):
     conn.commit()
     conn.close()
     return jsonify(ok=True)
+
+
+@app.get("/api/erp/batches/<int:batch_id>/case-label")
+def erp_batch_case_label(batch_id):
+    """Case-label data for a completed batch (4x6, one label per order
+    served). Only completed batches print: the lot code and the stored
+    expiry only exist once the batch completes."""
+    actor, err = _erp_check_perm("batches.read")
+    if err:
+        return err
+    conn = db()
+    batch = _erp_get_batch(conn, batch_id)
+    if not batch:
+        conn.close()
+        return jsonify(error="batch not found"), 404
+    if batch["status"] != "completed":
+        conn.close()
+        return jsonify(error="case labels print from a completed batch"), 400
+    data = _erp_case_label_data(conn, batch)
+    conn.close()
+    return jsonify(data)
+
+
+@app.get("/api/erp/batches/<int:batch_id>/case-label.zpl")
+def erp_batch_case_label_zpl(batch_id):
+    """ZPL for the ZT420: the same label data as the JSON endpoint,
+    rendered as text (one ^XA block per order). Same rules, same data —
+    PDF and ZPL can never disagree."""
+    actor, err = _erp_check_perm("batches.read")
+    if err:
+        return err
+    conn = db()
+    batch = _erp_get_batch(conn, batch_id)
+    if not batch:
+        conn.close()
+        return jsonify(error="batch not found"), 404
+    if batch["status"] != "completed":
+        conn.close()
+        return jsonify(error="case labels print from a completed batch"), 400
+    data = _erp_case_label_data(conn, batch)
+    conn.close()
+    resp = Response(_erp_case_label_zpl(data), mimetype="text/plain")
+    resp.headers["Content-Disposition"] = (
+        "attachment; filename=\"case-label-%s.zpl\"" % batch["batch_number"])
+    return resp
 
 
 @app.get("/api/erp/orders/<source>/<int:order_id>/trace")
