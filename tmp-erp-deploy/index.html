@@ -1682,14 +1682,14 @@ var ERP_SIDEBAR_SECTIONS = {
   purchasing: ["Vendors", "Purchase orders", "Vendor scorecards"],
   production: [["Batches", "batches.read"], ["Equipment", "batches.read"], ["Kits & bundles", "batches.read"], ["Work orders", "batches.read"], "Yield & waste trend", "Finished-goods stock vs targets", "Demand forecast & MRP", "Production calendar", ["Recipes", "recipes.read"], ["Website flavors staged for preview", "recipes.read"]],
   "staff-perms": ["Staff", "Add staff member", "Staff audit log"],
-  hr: ["Employee records", "Overtime alerts", "Add employee", "Onboarding templates — by role", "Events — scheduling & roster", "Time tracking — per-person totals", "Time off (PTO)", "Performance reviews", "Feed to payrun — event staff (opt-in only)", "Recurring schedules", "Documents expiring soon", "Hiring pipeline", "Job roles", "Headcount planning", "Positions & org chart", "Succession planning", "Career paths", "Training records", "Benefits administration", "Compensation", "Bonus plans", "Commissions", "Background checks", "Pay grades", "E-learning", "HR Help Desk", "Bulletins", "Policies & handbooks", "Forms", "Projects"],
+  hr: ["Employee records", "Overtime alerts", "Add employee", "Onboarding templates — by role", "Events — scheduling & roster", "Time tracking — per-person totals", "Time off (PTO)", "Performance reviews", "Feed to payrun — event staff (opt-in only)", "Recurring schedules", "Documents expiring soon", "Hiring pipeline", "Job roles", "Headcount planning", "Positions & org chart", "Succession planning", "Career paths", "Training records", "Benefits administration", "Compensation", "Bonus plans", "Rewards", "Commissions", "Background checks", "Pay grades", "E-learning", "HR Help Desk", "Bulletins", "Policies & handbooks", "Forms", "Projects"],
   quality: ["Recall plan", "Trace a lot", "Recall drills", "Supplier COAs", "HACCP plan", "Complaint trending", "Digital quality checklists", "Equipment calibration", "Internal audits", "CAPA", "Supplier audits", "FSMA 204 traceability", "SQF / BRC audit prep", "Allergen management", "Statistical process control", "Workplace safety incidents", "Sanitation & pest control", "SOP Library"],
   legal: ["Trademark + IP register", "Contracts + insurance", "Licenses & permits", "Compliance calendar", "Risk register", "Lease accounting — ASC 842"],
   stores: ["All stores", "Add store", "Closed stores", "Transfers", "Fleet register"]
 };
 // Staff see a different HR page ("My HR" self-service), so they get
 // its own sidebar list instead of the admin one.
-var ERP_SIDEBAR_SECTIONS_HR_STAFF = ["Your profile", "Time off (PTO)", "Performance reviews", "Recurring schedule", "Events you're assigned to", "Your time + cash", "Your documents", "Ask HR", "Bulletins", "Policies & handbooks", "Forms", "My tasks", "Expense claims"];
+var ERP_SIDEBAR_SECTIONS_HR_STAFF = ["Your profile", "My rewards", "Time off (PTO)", "Performance reviews", "Recurring schedule", "Events you're assigned to", "Your time + cash", "Your documents", "Ask HR", "Bulletins", "Policies & handbooks", "Forms", "My tasks", "Expense claims"];
 // Tabs with a real sub-tab row. The subs lists below are the same lists
 // the rows build (same keys, same labels, same order) and are only used
 // as a fallback when the row is not in the DOM — in a detail view, where
@@ -3173,7 +3173,12 @@ document.getElementById("logoutBtn").addEventListener("click", function () { doL
           loyaltyTierRulePreview: null, loyaltyTierRuleApplyArm: false,
           loyaltyReferrals: null,
           loyaltyReferralFilter: "all", loyaltyReferralDetailId: null,
-          loyaltyReferralRewardArm: null, loyaltyReferralsMsg: ""
+          loyaltyReferralRewardArm: null, loyaltyReferralsMsg: "",
+          rewardsOverview: null, rewardsMe: null, rewardsMsg: "",
+          rewardsTierEditId: null, rewardsRewardEditId: null,
+          rewardsRuleEditId: null, rewardsCap: "", rewardsRedeemArm: null,
+          rewardsAwardEmpId: null, rewardsAwardAction: "",
+          rewardsShoutEmpId: null
         };
         function erpQty(q) {
           var n = Number(q);
@@ -38685,6 +38690,7 @@ function renderErpHrDetail(data, staffList, events, timeTotals, overtimeAlerts, 
   els.body.appendChild(renderErpHrBenefitsAdminSection(loadErpHrDetail));
   els.body.appendChild(renderErpHrCompSection(loadErpHrDetail));
   els.body.appendChild(renderErpHrBonusPlansSection(loadErpHrDetail));
+  els.body.appendChild(renderErpHrRewardsSection(loadErpHrDetail));
   els.body.appendChild(renderErpHrCommissionsSection(loadErpHrDetail));
   els.body.appendChild(renderErpHrBackgroundChecksSection(loadErpHrDetail));
   els.body.appendChild(renderErpHrPayGradesSection(loadErpHrDetail));
@@ -47209,6 +47215,493 @@ function renderErpHrPoliciesSection(reload) {
   loadPolList();
   return wrap;
 }
+function renderErpHrRewardsSection(reload) {
+  // Employee rewards (SOPs 12.48-12.52): the popcorn-themed recognition
+  // system. Currency "Pops" (NOT Kernels -- Kernels is customer
+  // loyalty and staff already hold a Kernel balance). One ladder for
+  // everyone, all levels, all departments. Pops never expire and tiers
+  // never downgrade. Peer shout-outs auto-post -- there is no approval
+  // step. Gift cards are Pop-A-Licious gift cards from the company's
+  // own gift-card system, company-funded, capped at $50 face value per
+  // calendar month (admin-adjustable below). Redemptions are requests,
+  // never automatic payouts. Staff see nothing of this section: it
+  // renders on the admin HR page only; managers award from My HR.
+  var wrap = document.createElement("div");
+  var title = document.createElement("h2");
+  title.textContent = "Rewards";
+  wrap.appendChild(title);
+  var note = document.createElement("p");
+  note.className = "admin-orders-empty";
+  note.textContent = "Admin-only. One recognition currency for every employee: Pops. Award Pops for the earning actions below, staff shout each other out (10 Pops, posts immediately), and training, goals and anniversaries award Pops automatically. Balances and tiers are computed from the ledger on every read, never stored. Gift cards are Pop-A-Licious gift cards, paid for by the company as employee recognition, capped at $50 face value a month across all staff. A redemption is a request — popcorn and merch are claimed in person with a code, gift cards are handed over by DJ or Matt, time off and shift picks are approved like any other request and never post automatically.";
+  wrap.appendChild(note);
+  var status = document.createElement("p");
+  status.style.color = "var(--muted)";
+  wrap.appendChild(status);
+  var body = document.createElement("div");
+  wrap.appendChild(body);
+  function rewardsInput(placeholder, type) {
+    var input = document.createElement("input");
+    input.type = type || "text";
+    input.placeholder = placeholder || "";
+    return input;
+  }
+  // Two-tap confirm: the first tap arms the button and says what will
+  // be lost; the second tap runs. No window.confirm — it auto-dismisses
+  // in the browser, which would read as a cancel.
+  function armButton(btn, armLabel, run) {
+    btn.addEventListener("click", function () {
+      if (!btn.dataset.armed) {
+        btn.dataset.armed = "1";
+        btn.textContent = armLabel;
+        return;
+      }
+      btn.disabled = true;
+      run();
+    });
+  }
+  function rewardsTable(headers) {
+    var table = document.createElement("table");
+    table.className = "admin-orders-table";
+    var thead = document.createElement("thead");
+    var tr = document.createElement("tr");
+    headers.forEach(function (h) {
+      var th = document.createElement("th");
+      th.textContent = h;
+      tr.appendChild(th);
+    });
+    thead.appendChild(tr);
+    table.appendChild(thead);
+    var tbody = document.createElement("tbody");
+    table.appendChild(tbody);
+    return { table: table, tbody: tbody };
+  }
+  function rewardsCard(heading) {
+    var card = document.createElement("div");
+    card.className = "erp-form";
+    var h3 = document.createElement("h3");
+    h3.textContent = heading;
+    card.appendChild(h3);
+    return card;
+  }
+  function renderOverview(ov) {
+    body.replaceChildren();
+    // Gift-card budget line.
+    var capCard = rewardsCard("Gift-card budget — this month");
+    var capLine = document.createElement("p");
+    capLine.className = "admin-orders-empty";
+    capLine.textContent = "Gift cards requested this month: " + erpMoney(ov.giftcard_spent_this_month_cents || 0) + " of " + erpMoney(ov.giftcard_monthly_cap_cents || 0) + " cap. The cap is face value across all staff, per calendar month.";
+    capCard.appendChild(capLine);
+    var capIn = rewardsInput("Monthly cap in dollars (e.g. 50)", "number");
+    capIn.min = "0";
+    capIn.step = "1";
+    capIn.value = String(Math.round((ov.giftcard_monthly_cap_cents || 0) / 100));
+    capCard.appendChild(erpField("Monthly gift-card cap ($)", capIn));
+    var capBtn = document.createElement("button");
+    capBtn.type = "button";
+    capBtn.textContent = "Save cap";
+    capBtn.addEventListener("click", function () {
+      var dollars = Number(capIn.value);
+      if (!isFinite(dollars) || dollars < 0) {
+        status.textContent = "The cap must be $0 or more.";
+        return;
+      }
+      capBtn.disabled = true;
+      status.textContent = "Saving cap…";
+      erpPost("/api/erp/rewards/settings", { giftcard_monthly_cap_cents: Math.round(dollars * 100) }).then(function () {
+        status.textContent = "Cap saved.";
+        if (typeof reload === "function") reload();
+      }).catch(function (e) { status.textContent = e.message; capBtn.disabled = false; });
+    });
+    capCard.appendChild(capBtn);
+    body.appendChild(capCard);
+    // Award Pops.
+    var awardCard = rewardsCard("Award Pops");
+    var empPick = document.createElement("select");
+    (ov.employees || []).forEach(function (e) {
+      var opt = document.createElement("option");
+      opt.value = String(e.employee_id);
+      opt.textContent = e.name + " — " + e.balance + " Pops · " + e.tier;
+      empPick.appendChild(opt);
+    });
+    awardCard.appendChild(erpField("Employee", empPick));
+    var actPick = document.createElement("select");
+    (ov.earning_rules || []).forEach(function (r) {
+      var opt = document.createElement("option");
+      opt.value = r.action_key;
+      opt.textContent = r.label + " — " + r.pops + " Pops";
+      actPick.appendChild(opt);
+    });
+    awardCard.appendChild(erpField("Earning action", actPick));
+    var awardNote = rewardsInput("Note (optional)");
+    awardCard.appendChild(erpField("Note", awardNote));
+    var awardBtn = document.createElement("button");
+    awardBtn.type = "button";
+    awardBtn.textContent = "Award Pops";
+    awardBtn.addEventListener("click", function () {
+      if (!empPick.value || !actPick.value) {
+        status.textContent = "Pick an employee and an earning action.";
+        return;
+      }
+      awardBtn.disabled = true;
+      status.textContent = "Awarding Pops…";
+      erpPost("/api/erp/rewards/award", { employee_id: Number(empPick.value), action_key: actPick.value, note: awardNote.value.trim() }).then(function (d) {
+        status.textContent = "Awarded " + d.awarded + " Pops. New balance: " + d.balance + " Pops (" + d.tier + ").";
+        if (typeof reload === "function") reload();
+      }).catch(function (e) { status.textContent = e.message; awardBtn.disabled = false; });
+    });
+    awardCard.appendChild(awardBtn);
+    body.appendChild(awardCard);
+    // Leaderboard (everyone visible).
+    var lbCard = rewardsCard("Leaderboard — everyone visible");
+    var lb = rewardsTable(["#", "Employee", "Tier", "Lifetime Pops", "Balance", "Badges"]);
+    (ov.leaderboard || []).slice(0, 20).forEach(function (row, i) {
+      var tr = document.createElement("tr");
+      [String(i + 1), row.name || "", row.tier || "", String(row.lifetime), String(row.balance), String(row.badges)].forEach(function (cell) {
+        var td = document.createElement("td");
+        td.textContent = cell;
+        tr.appendChild(td);
+      });
+      lb.tbody.appendChild(tr);
+    });
+    if (!(ov.leaderboard || []).length) {
+      var lbNone = document.createElement("p");
+      lbNone.className = "admin-orders-empty";
+      lbNone.textContent = "No employees yet — add an employee record first.";
+      lbCard.appendChild(lbNone);
+    } else {
+      lbCard.appendChild(lb.table);
+    }
+    body.appendChild(lbCard);
+    // Redemptions awaiting fulfillment.
+    var redCard = rewardsCard("Redemptions awaiting fulfillment");
+    var pending = ov.pending_redemptions || [];
+    if (!pending.length) {
+      var redNone = document.createElement("p");
+      redNone.className = "admin-orders-empty";
+      redNone.textContent = "No redemptions waiting. When someone redeems Pops, the request lands here — fulfill it once the item, gift card or time off is handed over.";
+      redCard.appendChild(redNone);
+    } else {
+      var red = rewardsTable(["Employee", "Reward", "Pops", "Claim code", "Gift card", ""]);
+      pending.forEach(function (r) {
+        var tr = document.createElement("tr");
+        [r.employee_name || ("Employee #" + r.employee_id), r.reward_key || "", String(r.pops_spent), r.claim_code || "—", r.gift_card_choice || "—"].forEach(function (cell) {
+          var td = document.createElement("td");
+          td.textContent = cell;
+          tr.appendChild(td);
+        });
+        var td = document.createElement("td");
+        var fulfillBtn = document.createElement("button");
+        fulfillBtn.type = "button";
+        fulfillBtn.textContent = "Fulfill";
+        armButton(fulfillBtn, "Confirm fulfill", function () {
+          status.textContent = "Fulfilling…";
+          erpPost("/api/erp/rewards/redemptions/" + r.id + "/fulfill", {}).then(function () {
+            status.textContent = "Redemption fulfilled.";
+            if (typeof reload === "function") reload();
+          }).catch(function (e) { status.textContent = e.message; fulfillBtn.disabled = false; delete fulfillBtn.dataset.armed; fulfillBtn.textContent = "Fulfill"; });
+        });
+        td.appendChild(fulfillBtn);
+        tr.appendChild(td);
+        red.tbody.appendChild(tr);
+      });
+      redCard.appendChild(red.table);
+    }
+    body.appendChild(redCard);
+    // Tiers.
+    var tierCard = rewardsCard("Tiers — the popcorn ladder");
+    var tiers = ov.tiers || [];
+    tiers.forEach(function (t) {
+      var row = document.createElement("div");
+      row.className = "erp-form";
+      var h = document.createElement("h3");
+      h.textContent = t.name;
+      row.appendChild(h);
+      var sum = document.createElement("p");
+      sum.className = "admin-orders-empty";
+      sum.textContent = "from " + t.min_lifetime_pops + " lifetime Pops · " + (t.perks || "") + (t.active ? "" : " · inactive");
+      row.appendChild(sum);
+      var editBtn = document.createElement("button");
+      editBtn.type = "button";
+      editBtn.textContent = "Edit";
+      editBtn.addEventListener("click", function () {
+        erpState.rewardsTierEditId = (erpState.rewardsTierEditId === t.id) ? null : t.id;
+        if (typeof reload === "function") reload();
+      });
+      row.appendChild(editBtn);
+      var delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.textContent = "Delete";
+      armButton(delBtn, "Confirm delete", function () {
+        status.textContent = "Deleting tier…";
+        erpDelete("/api/erp/rewards/tiers/" + t.id).then(function () {
+          status.textContent = "Tier deleted.";
+          if (typeof reload === "function") reload();
+        }).catch(function (e) { status.textContent = e.message; delBtn.disabled = false; delete delBtn.dataset.armed; delBtn.textContent = "Delete"; });
+      });
+      row.appendChild(delBtn);
+      if (erpState.rewardsTierEditId === t.id) {
+        var form = document.createElement("div");
+        form.className = "erp-form";
+        var nameIn = rewardsInput("Tier name");
+        nameIn.value = t.name;
+        form.appendChild(erpField("Name", nameIn));
+        var minIn = rewardsInput("Lifetime Pops threshold", "number");
+        minIn.min = "0";
+        minIn.step = "1";
+        minIn.value = String(t.min_lifetime_pops);
+        form.appendChild(erpField("Lifetime Pops", minIn));
+        var perksIn = rewardsInput("Perks (what this tier unlocks)");
+        perksIn.value = t.perks || "";
+        form.appendChild(erpField("Perks", perksIn));
+        var saveBtn = document.createElement("button");
+        saveBtn.type = "button";
+        saveBtn.textContent = "Save tier";
+        saveBtn.addEventListener("click", function () {
+          var minVal = Number(minIn.value);
+          if (!nameIn.value.trim() || !isFinite(minVal) || minVal < 0) {
+            status.textContent = "Check the tier: a name and a threshold of 0 or more.";
+            return;
+          }
+          saveBtn.disabled = true;
+          status.textContent = "Saving tier…";
+          erpPost("/api/erp/rewards/tiers/" + t.id + "/update", { name: nameIn.value.trim(), min_lifetime_pops: minVal, perks: perksIn.value.trim() }).then(function () {
+            erpState.rewardsTierEditId = null;
+            status.textContent = "Tier saved.";
+            if (typeof reload === "function") reload();
+          }).catch(function (e) { status.textContent = e.message; saveBtn.disabled = false; });
+        });
+        form.appendChild(saveBtn);
+        row.appendChild(form);
+      }
+      tierCard.appendChild(row);
+    });
+    var newTierName = rewardsInput("New tier name");
+    tierCard.appendChild(erpField("New tier — name", newTierName));
+    var newTierMin = rewardsInput("Lifetime Pops threshold", "number");
+    newTierMin.min = "0";
+    newTierMin.step = "1";
+    tierCard.appendChild(erpField("New tier — lifetime Pops", newTierMin));
+    var newTierBtn = document.createElement("button");
+    newTierBtn.type = "button";
+    newTierBtn.textContent = "Add tier";
+    newTierBtn.addEventListener("click", function () {
+      var minVal = Number(newTierMin.value);
+      if (!newTierName.value.trim() || !isFinite(minVal) || minVal < 0) {
+        status.textContent = "A new tier needs a name and a threshold of 0 or more.";
+        return;
+      }
+      newTierBtn.disabled = true;
+      status.textContent = "Adding tier…";
+      erpPost("/api/erp/rewards/tiers", { name: newTierName.value.trim(), min_lifetime_pops: minVal }).then(function () {
+        status.textContent = "Tier added.";
+        if (typeof reload === "function") reload();
+      }).catch(function (e) { status.textContent = e.message; newTierBtn.disabled = false; });
+    });
+    tierCard.appendChild(newTierBtn);
+    body.appendChild(tierCard);
+    // Catalog.
+    var catCard = rewardsCard("Catalog — what Pops buy");
+    (ov.catalog || []).forEach(function (r) {
+      var row = document.createElement("div");
+      row.className = "erp-form";
+      var h = document.createElement("h3");
+      h.textContent = r.label;
+      row.appendChild(h);
+      var sum = document.createElement("p");
+      sum.className = "admin-orders-empty";
+      sum.textContent = r.pops + " Pops · " + r.kind + (r.amount_cents ? " · $" + (Number(r.amount_cents) / 100).toFixed(2) + " face value" : "") + (r.active ? "" : " · inactive");
+      row.appendChild(sum);
+      var editBtn = document.createElement("button");
+      editBtn.type = "button";
+      editBtn.textContent = "Edit";
+      editBtn.addEventListener("click", function () {
+        erpState.rewardsRewardEditId = (erpState.rewardsRewardEditId === r.id) ? null : r.id;
+        if (typeof reload === "function") reload();
+      });
+      row.appendChild(editBtn);
+      var delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.textContent = "Delete";
+      armButton(delBtn, "Confirm delete", function () {
+        status.textContent = "Deleting reward…";
+        erpDelete("/api/erp/rewards/catalog/" + r.id).then(function () {
+          status.textContent = "Reward deleted.";
+          if (typeof reload === "function") reload();
+        }).catch(function (e) { status.textContent = e.message; delBtn.disabled = false; delete delBtn.dataset.armed; delBtn.textContent = "Delete"; });
+      });
+      row.appendChild(delBtn);
+      if (erpState.rewardsRewardEditId === r.id) {
+        var form = document.createElement("div");
+        form.className = "erp-form";
+        var labelIn = rewardsInput("Label");
+        labelIn.value = r.label;
+        form.appendChild(erpField("Label", labelIn));
+        var popsIn = rewardsInput("Pops cost", "number");
+        popsIn.min = "1";
+        popsIn.step = "1";
+        popsIn.value = String(r.pops);
+        form.appendChild(erpField("Pops", popsIn));
+        var amtIn = rewardsInput("Face value in cents (gift cards only)", "number");
+        amtIn.min = "0";
+        amtIn.step = "1";
+        amtIn.value = String(r.amount_cents || 0);
+        form.appendChild(erpField("Face value (cents)", amtIn));
+        var saveBtn = document.createElement("button");
+        saveBtn.type = "button";
+        saveBtn.textContent = "Save reward";
+        saveBtn.addEventListener("click", function () {
+          var popsVal = Number(popsIn.value);
+          var amtVal = Number(amtIn.value);
+          if (!labelIn.value.trim() || !isFinite(popsVal) || popsVal < 1 || !isFinite(amtVal) || amtVal < 0) {
+            status.textContent = "Check the reward: a label, a Pops cost of 1 or more, and a face value of 0 or more.";
+            return;
+          }
+          saveBtn.disabled = true;
+          status.textContent = "Saving reward…";
+          erpPost("/api/erp/rewards/catalog/" + r.id + "/update", { label: labelIn.value.trim(), pops: popsVal, amount_cents: amtVal }).then(function () {
+            erpState.rewardsRewardEditId = null;
+            status.textContent = "Reward saved.";
+            if (typeof reload === "function") reload();
+          }).catch(function (e) { status.textContent = e.message; saveBtn.disabled = false; });
+        });
+        form.appendChild(saveBtn);
+        row.appendChild(form);
+      }
+      catCard.appendChild(row);
+    });
+    var newKey = rewardsInput("Reward key (lowercase, e.g. merch_cap)");
+    catCard.appendChild(erpField("New reward — key (never renamed later)", newKey));
+    var newLabel = rewardsInput("Label");
+    catCard.appendChild(erpField("New reward — label", newLabel));
+    var newPops = rewardsInput("Pops cost", "number");
+    newPops.min = "1";
+    newPops.step = "1";
+    catCard.appendChild(erpField("New reward — Pops", newPops));
+    var newKind = document.createElement("select");
+    ["popcorn", "merch", "giftcard", "timeoff", "shift", "experience"].forEach(function (k) {
+      var opt = document.createElement("option");
+      opt.value = k;
+      opt.textContent = k;
+      newKind.appendChild(opt);
+    });
+    catCard.appendChild(erpField("New reward — kind", newKind));
+    var newAmt = rewardsInput("Face value in cents (gift cards only)", "number");
+    newAmt.min = "0";
+    newAmt.step = "1";
+    newAmt.value = "0";
+    catCard.appendChild(erpField("New reward — face value (cents)", newAmt));
+    var newBtn = document.createElement("button");
+    newBtn.type = "button";
+    newBtn.textContent = "Add reward";
+    newBtn.addEventListener("click", function () {
+      var popsVal = Number(newPops.value);
+      var amtVal = Number(newAmt.value);
+      if (!newKey.value.trim() || !newLabel.value.trim() || !isFinite(popsVal) || popsVal < 1 || !isFinite(amtVal) || amtVal < 0) {
+        status.textContent = "A new reward needs a key, a label, a Pops cost of 1 or more, and a face value of 0 or more.";
+        return;
+      }
+      newBtn.disabled = true;
+      status.textContent = "Adding reward…";
+      erpPost("/api/erp/rewards/catalog", { reward_key: newKey.value.trim(), label: newLabel.value.trim(), pops: popsVal, kind: newKind.value, amount_cents: amtVal }).then(function () {
+        status.textContent = "Reward added.";
+        if (typeof reload === "function") reload();
+      }).catch(function (e) { status.textContent = e.message; newBtn.disabled = false; });
+    });
+    catCard.appendChild(newBtn);
+    body.appendChild(catCard);
+    // Earning rules.
+    var ruleCard = rewardsCard("Earning actions — what earns Pops");
+    var ruleTable = rewardsTable(["Action", "Pops", "Department", ""]);
+    (ov.earning_rules || []).forEach(function (r) {
+      var tr = document.createElement("tr");
+      [r.label || "", String(r.pops), r.scope_department || "everyone"].forEach(function (cell) {
+        var td = document.createElement("td");
+        td.textContent = cell;
+        tr.appendChild(td);
+      });
+      var td = document.createElement("td");
+      var editBtn = document.createElement("button");
+      editBtn.type = "button";
+      editBtn.textContent = "Edit";
+      editBtn.addEventListener("click", function () {
+        erpState.rewardsRuleEditId = (erpState.rewardsRuleEditId === r.id) ? null : r.id;
+        if (typeof reload === "function") reload();
+      });
+      td.appendChild(editBtn);
+      tr.appendChild(td);
+      ruleTable.tbody.appendChild(tr);
+      if (erpState.rewardsRuleEditId === r.id) {
+        var tr2 = document.createElement("tr");
+        var td2 = document.createElement("td");
+        td2.colSpan = 4;
+        var form = document.createElement("div");
+        form.className = "erp-form";
+        var labelIn = rewardsInput("Label");
+        labelIn.value = r.label;
+        form.appendChild(erpField("Label", labelIn));
+        var popsIn = rewardsInput("Pops", "number");
+        popsIn.min = "1";
+        popsIn.step = "1";
+        popsIn.value = String(r.pops);
+        form.appendChild(erpField("Pops", popsIn));
+        var deptIn = rewardsInput("Department scope (blank = everyone)");
+        deptIn.value = r.scope_department || "";
+        form.appendChild(erpField("Department", deptIn));
+        var saveBtn = document.createElement("button");
+        saveBtn.type = "button";
+        saveBtn.textContent = "Save action";
+        saveBtn.addEventListener("click", function () {
+          var popsVal = Number(popsIn.value);
+          if (!labelIn.value.trim() || !isFinite(popsVal) || popsVal < 1) {
+            status.textContent = "Check the action: a label and a Pops value of 1 or more.";
+            return;
+          }
+          saveBtn.disabled = true;
+          status.textContent = "Saving action…";
+          erpPost("/api/erp/rewards/earning-rules/" + r.id + "/update", { label: labelIn.value.trim(), pops: popsVal, scope_department: deptIn.value.trim() }).then(function () {
+            erpState.rewardsRuleEditId = null;
+            status.textContent = "Action saved.";
+            if (typeof reload === "function") reload();
+          }).catch(function (e) { status.textContent = e.message; saveBtn.disabled = false; });
+        });
+        form.appendChild(saveBtn);
+        td2.appendChild(form);
+        tr2.appendChild(td2);
+        ruleTable.tbody.appendChild(tr2);
+      }
+    });
+    ruleCard.appendChild(ruleTable.table);
+    body.appendChild(ruleCard);
+    // Badges (read-only — the system awards them).
+    var badgeCard = rewardsCard("Badges — awarded automatically");
+    var badgeTable = rewardsTable(["Badge", "What it means", "How it is earned"]);
+    (ov.badges || []).forEach(function (b) {
+      var tr = document.createElement("tr");
+      [b.name || "", b.description || "", b.criterion || ""].forEach(function (cell) {
+        var td = document.createElement("td");
+        td.textContent = cell;
+        tr.appendChild(td);
+      });
+      badgeTable.tbody.appendChild(tr);
+    });
+    badgeCard.appendChild(badgeTable.table);
+    body.appendChild(badgeCard);
+  }
+  status.textContent = "Loading rewards…";
+  erpGet("/api/erp/rewards/overview").then(function (ov) {
+    erpState.rewardsOverview = ov;
+    status.textContent = "";
+    renderOverview(ov);
+  }).catch(function (e) {
+    status.textContent = e.message;
+    var none = document.createElement("p");
+    none.className = "admin-orders-empty";
+    none.textContent = "Rewards could not be loaded.";
+    body.appendChild(none);
+  });
+  return wrap;
+}
+
 function renderErpHrCommissionsSection(reload) {
   // Sales commissions (SOP 12.37): a REGISTER only -- one record per
   // commission agreed with a real rep. The amount is typed in from
@@ -48924,6 +49417,231 @@ function hrMeRosterLine(a) {
     + (a.location ? " (" + a.location + ")" : "")
     + (a.assignment_role ? " · role: " + a.assignment_role : "");
 }
+function renderErpHrMyRewardsSection() {
+  // My rewards (SOPs 12.48-12.52): the staff self-service view of the
+  // Pops program. Balance and tier are computed from the ledger on
+  // every read; Pops never expire and tiers never downgrade. Redeems
+  // are two-tap (no window.confirm); a redemption is a request, never
+  // an automatic payout. Shout-outs post immediately (user decision
+  // Dec 1). The leaderboard shows everyone, ranked by lifetime Pops.
+  var card = hrMeSection("My rewards");
+  var status = document.createElement("p");
+  status.className = "admin-orders-empty";
+  status.textContent = "Loading your rewards…";
+  card.appendChild(status);
+  function meInput(placeholder, type) {
+    var input = document.createElement("input");
+    input.type = type || "text";
+    input.placeholder = placeholder || "";
+    return input;
+  }
+  function renderMe(d) {
+    status.textContent = "";
+    hrMeKv(card, "Your Pops balance", String(d.balance) + " Pops");
+    hrMeKv(card, "Your tier", d.tier.name + " — " + (d.tier.perks || ""));
+    if (d.next_tier) {
+      hrMeKv(card, "Next tier", d.next_tier.name + " at " + d.next_tier.min_lifetime_pops + " lifetime Pops — you are " + Math.round((d.progress_to_next_tier || 0) * 100) + "% of the way there (" + d.lifetime + " lifetime Pops)");
+    } else {
+      hrMeKv(card, "Next tier", "You are at the top of the ladder — Kettle Master.");
+    }
+    if ((d.badges || []).length) {
+      hrMeKv(card, "Your badges", d.badges.map(function (b) { return b.name; }).join(", "));
+    } else {
+      hrMeNote(card, "No badges yet — your first Pops award earns the First Pop badge.");
+    }
+    // Catalog with Redeem buttons (two-tap).
+    var catTitle = document.createElement("p");
+    catTitle.textContent = "What Pops buy:";
+    card.appendChild(catTitle);
+    (d.catalog || []).forEach(function (r) {
+      var row = document.createElement("div");
+      var line = document.createElement("p");
+      line.textContent = r.label + " — " + r.pops + " Pops" + (r.kind === "giftcard" ? " · $" + (Number(r.amount_cents) / 100).toFixed(2) + " gift card" : "");
+      row.appendChild(line);
+      // Gift cards need the choice up front (inline input, never
+      // window.prompt -- prompts auto-dismiss in the browser).
+      var choiceIn = null;
+      if (r.kind === "giftcard") {
+        choiceIn = meInput("Which gift card? (e.g. Amazon, Target)");
+        row.appendChild(erpField("Gift card of your choice", choiceIn));
+        var choiceNote = document.createElement("p");
+        choiceNote.className = "admin-orders-empty";
+        choiceNote.textContent = "Visa prepaid starts at $25 and DoorDash digital at $15, so neither works for the $10 reward.";
+        row.appendChild(choiceNote);
+      }
+      var redeemBtn = document.createElement("button");
+      redeemBtn.type = "button";
+      redeemBtn.textContent = "Redeem";
+      redeemBtn.disabled = d.balance < r.pops;
+      redeemBtn.addEventListener("click", function () {
+        if (!redeemBtn.dataset.armed) {
+          redeemBtn.dataset.armed = "1";
+          redeemBtn.textContent = "Tap again to redeem " + r.pops + " Pops";
+          return;
+        }
+        var body = { reward_key: r.reward_key };
+        if (r.kind === "giftcard") {
+          if (!choiceIn || !choiceIn.value.trim()) {
+            status.textContent = "Say which gift card you want first.";
+            redeemBtn.disabled = false;
+            delete redeemBtn.dataset.armed;
+            redeemBtn.textContent = "Redeem";
+            return;
+          }
+          body.gift_card_choice = choiceIn.value.trim();
+        }
+        redeemBtn.disabled = true;
+        status.textContent = "Redeeming…";
+        erpPost("/api/erp/rewards/redeem", body).then(function (res) {
+          status.textContent = res.note || ("Redeemed " + res.label + ".");
+          if (res.claim_code) status.textContent += " Your code: " + res.claim_code;
+          loadErpHrDetail();
+        }).catch(function (e) {
+          status.textContent = e.message;
+          redeemBtn.disabled = false;
+          delete redeemBtn.dataset.armed;
+          redeemBtn.textContent = "Redeem";
+        });
+      });
+      row.appendChild(redeemBtn);
+      card.appendChild(row);
+    });
+    if (d.giftcard_monthly_cap_cents !== undefined) {
+      hrMeNote(card, "Gift cards requested this month across the company: " + erpMoney(d.giftcard_spent_this_month_cents || 0) + " of " + erpMoney(d.giftcard_monthly_cap_cents || 0) + " monthly cap.");
+    }
+    // Shout-out form (peers from the leaderboard).
+    var shoutTitle = document.createElement("p");
+    shoutTitle.textContent = "Give a shout-out — 10 Pops to a teammate, posts immediately:";
+    card.appendChild(shoutTitle);
+    var peerPick = document.createElement("select");
+    (d.leaderboard || []).forEach(function (e) {
+      if (e.employee_id === (d.employee || {}).id) return;
+      var opt = document.createElement("option");
+      opt.value = String(e.employee_id);
+      opt.textContent = e.name + " — " + e.tier;
+      peerPick.appendChild(opt);
+    });
+    card.appendChild(erpField("Teammate", peerPick));
+    var shoutNote = meInput("Why they earned it (required)");
+    card.appendChild(erpField("Reason", shoutNote));
+    var shoutBtn = document.createElement("button");
+    shoutBtn.type = "button";
+    shoutBtn.textContent = "Give shout-out";
+    shoutBtn.addEventListener("click", function () {
+      if (!peerPick.value || !shoutNote.value.trim()) {
+        status.textContent = "Pick a teammate and say why they earned it.";
+        return;
+      }
+      shoutBtn.disabled = true;
+      status.textContent = "Sending shout-out…";
+      erpPost("/api/erp/rewards/shout-out", { to_employee_id: Number(peerPick.value), note: shoutNote.value.trim() }).then(function (res) {
+        status.textContent = "Shout-out sent — " + res.to + " got " + res.awarded + " Pops.";
+        loadErpHrDetail();
+      }).catch(function (e) { status.textContent = e.message; shoutBtn.disabled = false; });
+    });
+    card.appendChild(shoutBtn);
+    // Recent awards.
+    var histTitle = document.createElement("p");
+    histTitle.textContent = "Your recent awards:";
+    card.appendChild(histTitle);
+    if (!(d.recent_awards || []).length) {
+      hrMeNote(card, "No Pops yet — your first award lands here.");
+    } else {
+      d.recent_awards.slice(0, 10).forEach(function (a) {
+        hrMeNote(card, (a.pops > 0 ? "+" : "") + a.pops + " Pops — " + a.source_key + (a.note ? " — " + a.note : "") + " · " + (a.created_at || "").slice(0, 10));
+      });
+    }
+    // My redemptions.
+    if ((d.redemptions || []).length) {
+      var redTitle = document.createElement("p");
+      redTitle.textContent = "Your redemptions:";
+      card.appendChild(redTitle);
+      d.redemptions.forEach(function (r) {
+        var line = document.createElement("p");
+        line.textContent = r.reward_key + " — " + r.pops_spent + " Pops · " + r.status + (r.claim_code ? " · code " + r.claim_code : "");
+        card.appendChild(line);
+        if (r.status === "requested") {
+          var cancelBtn = document.createElement("button");
+          cancelBtn.type = "button";
+          cancelBtn.textContent = "Cancel redemption";
+          cancelBtn.addEventListener("click", function () {
+            if (!cancelBtn.dataset.armed) {
+              cancelBtn.dataset.armed = "1";
+              cancelBtn.textContent = "Tap again to cancel (Pops come back)";
+              return;
+            }
+            cancelBtn.disabled = true;
+            status.textContent = "Cancelling…";
+            erpPost("/api/erp/rewards/redemptions/" + r.id + "/cancel", {}).then(function () {
+              status.textContent = "Redemption cancelled — your Pops are back.";
+              loadErpHrDetail();
+            }).catch(function (e) { status.textContent = e.message; cancelBtn.disabled = false; delete cancelBtn.dataset.armed; cancelBtn.textContent = "Cancel redemption"; });
+          });
+          card.appendChild(cancelBtn);
+        }
+      });
+    }
+    // Leaderboard (everyone visible).
+    var lbTitle = document.createElement("p");
+    lbTitle.textContent = "Leaderboard — everyone visible, ranked by lifetime Pops:";
+    card.appendChild(lbTitle);
+    (d.leaderboard || []).slice(0, 20).forEach(function (row, i) {
+      hrMeNote(card, (i + 1) + ". " + row.name + " — " + row.tier + " · " + row.lifetime + " lifetime Pops");
+    });
+  }
+  erpGet("/api/erp/rewards/me").then(function (d) {
+    erpState.rewardsMe = d;
+    renderMe(d);
+    // Managers holding rewards.award get a Give Pops form here (the
+    // admin HR page is admin-only, so this is where managers award).
+    var perms = (erpSession().perms || []);
+    if (perms.indexOf("rewards.award") !== -1 || erpIsAdmin()) {
+      erpGet("/api/erp/rewards/overview").then(function (ov) {
+        var giveTitle = document.createElement("p");
+        giveTitle.textContent = "Give Pops (manager):";
+        card.appendChild(giveTitle);
+        var empPick = document.createElement("select");
+        (ov.employees || []).forEach(function (e) {
+          var opt = document.createElement("option");
+          opt.value = String(e.employee_id);
+          opt.textContent = e.name + " — " + e.balance + " Pops · " + e.tier;
+          empPick.appendChild(opt);
+        });
+        card.appendChild(erpField("Employee", empPick));
+        var actPick = document.createElement("select");
+        (ov.earning_rules || []).forEach(function (r) {
+          var opt = document.createElement("option");
+          opt.value = r.action_key;
+          opt.textContent = r.label + " — " + r.pops + " Pops";
+          actPick.appendChild(opt);
+        });
+        card.appendChild(erpField("Earning action", actPick));
+        var giveNote = meInput("Note (optional)");
+        card.appendChild(erpField("Note", giveNote));
+        var giveBtn = document.createElement("button");
+        giveBtn.type = "button";
+        giveBtn.textContent = "Award Pops";
+        giveBtn.addEventListener("click", function () {
+          if (!empPick.value || !actPick.value) {
+            status.textContent = "Pick an employee and an earning action.";
+            return;
+          }
+          giveBtn.disabled = true;
+          status.textContent = "Awarding Pops…";
+          erpPost("/api/erp/rewards/award", { employee_id: Number(empPick.value), action_key: actPick.value, note: giveNote.value.trim() }).then(function (res) {
+            status.textContent = "Awarded " + res.awarded + " Pops. New balance: " + res.balance + " (" + res.tier + ").";
+            loadErpHrDetail();
+          }).catch(function (e) { status.textContent = e.message; giveBtn.disabled = false; });
+        });
+        card.appendChild(giveBtn);
+      }).catch(function () { /* overview is admin/manager-only; plain staff never see this form */ });
+    }
+  }).catch(function (e) {
+    status.textContent = e.message;
+    hrMeNote(card, "Your rewards could not be loaded.");
+  });
+  return card;
+}
 function renderErpHrSelfService(me) {
   var els = adminDetailEls();
   els.body.replaceChildren();
@@ -48951,6 +49669,12 @@ function renderErpHrSelfService(me) {
   hrMeKv(prof, "Hourly rate", hrRateDollars(emp.hourly_rate_cents));
   hrMeKv(prof, "Status", emp.active ? "Active" : "Inactive");
   els.body.appendChild(prof);
+  // My rewards (SOPs 12.48-12.52): your own Pops balance, tier,
+  // badges, award history, the catalog with a Redeem button, a
+  // shout-out form, and the leaderboard (everyone visible). Your own
+  // record only -- nothing here names another employee's balance.
+  // Managers holding rewards.award also get a Give Pops form here.
+  els.body.appendChild(renderErpHrMyRewardsSection());
   // PTO (parallel subsystem; defensive: section says so when absent).
   var pto = hrMeSection("Time off (PTO)");
   if (!me.pto_available) {
