@@ -235,21 +235,28 @@ button { font-family: inherit; }
       .erp-chip[data-status="Reversed"] { background: #fecaca; }
       .erp-detail-meta { display: flex; gap: 8px 20px; flex-wrap: wrap; margin: 10px 0 18px; font-size: 14px; }
       .erp-detail-meta span { background: var(--surface); border: 1px solid var(--line); padding: 4px 10px; }
-      /* Job-description document: main column + right-hand sidebar. */
-      .erp-job-posting { display: grid; grid-template-columns: minmax(0, 1fr) 260px; gap: 24px; align-items: start; margin-top: 12px; }
-      .erp-job-posting-main h2 { margin-top: 0; }
+      /* Job-description document: main column + right-hand sidebar.
+         Nov 30, 2026: no boxes — the sections read as plain headings
+         + text, like the role detail view. The title + Position sit
+         in a full-width header row, so the Details heading in the
+         sidebar lines up with the Description heading in the main
+         column (both are the first heading of the same grid row). */
+      .erp-job-posting { display: grid; grid-template-columns: minmax(0, 1fr) 260px; column-gap: 24px; align-items: start; margin-top: 12px; }
+      .erp-job-posting-head { grid-column: 1 / -1; }
+      .erp-job-posting-head h2 { margin-top: 0; }
       .erp-job-posting-position { font-size: 16px; color: var(--muted); margin: 0 0 18px; }
-      .erp-job-posting-box { border: 1px solid var(--line); background: var(--surface); padding: 14px 16px; margin: 0 0 16px; }
-      .erp-job-posting-box h3 { margin: 0 0 8px; }
+      .erp-job-posting-box { border: 0; background: none; padding: 0; margin: 0; }
+      .erp-job-posting-box h3 { margin: 26px 0 6px; font-size: 18px; }
+      .erp-job-posting-main > .erp-job-posting-box:first-child h3 { margin-top: 0; }
       .erp-job-posting-box p { margin: 0; white-space: pre-line; }
-      .erp-job-posting-side { border: 1px solid var(--line); background: var(--surface); padding: 14px 16px; }
-      .erp-job-posting-side h3 { margin: 0 0 10px; }
+      .erp-job-posting-side { border: 0; background: none; padding: 0; }
+      .erp-job-posting-side h3 { margin: 0 0 10px; font-size: 18px; }
       .erp-job-posting-fact { margin: 0 0 12px; }
       .erp-job-posting-fact:last-child { margin-bottom: 0; }
       .erp-job-posting-fact span { display: block; }
       .erp-job-posting-fact span:first-child { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
       @media (max-width: 700px) { .erp-job-posting { grid-template-columns: 1fr; } }
-      @media print { .erp-job-posting { grid-template-columns: minmax(0, 1fr) 260px; } }
+      @media print { .erp-job-posting { grid-template-columns: minmax(0, 1fr) 200px; } }
       .erp-form-inline { align-items: flex-end; }
       .erp-recipe-lines { width: 100%; display: flex; flex-direction: column; gap: 8px; margin: 6px 0; }
       .erp-recipe-line-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
@@ -39967,11 +39974,16 @@ function erpHrRoleFormFields(role) {
   };
 }
 /* The job-description document: the finished role as a big-company
-   online job posting — main column with the title + Position and the
-   four section boxes, in the Nov 30, 2026 order: Description, Job
-   duties and functions, What's in it for you, What you bring to the
-   table — and a right-hand sidebar carrying salary
-   range, category, shift, employment type, and reports to. The four
+   online job posting — a full-width header row with the title +
+   Position, then the main column with the four sections and a
+   right-hand sidebar carrying salary range, category, shift,
+   employment type, and reports to. The sections are plain headings
+   + text, like the role detail view (Nov 30, 2026: no boxes), in
+   the Nov 30, 2026 order: Description, Job duties and functions,
+   What's in it for you, What you bring to the table. Because the
+   header spans both columns, the sidebar's Details heading lines
+   up with the Description heading — both are the first heading of
+   the same grid row. The four
    sections are rich text (Dec 1, 2026): each renders through
    erpSetRichHtml, so bold, size, lists, and links show as
    formatting — the value is sanitized on save and again on every
@@ -39990,17 +40002,20 @@ function erpHrRolePostingEl(role) {
   var r = role || {};
   var posting = document.createElement("div");
   posting.className = "erp-job-posting";
-  var main = document.createElement("div");
-  main.className = "erp-job-posting-main";
+  var head = document.createElement("div");
+  head.className = "erp-job-posting-head";
   var h2 = document.createElement("h2");
   h2.textContent = r.title || "";
-  main.appendChild(h2);
+  head.appendChild(h2);
   if (r.position) {
     var pos = document.createElement("p");
     pos.className = "erp-job-posting-position";
     pos.textContent = r.position;
-    main.appendChild(pos);
+    head.appendChild(pos);
   }
+  posting.appendChild(head);
+  var main = document.createElement("div");
+  main.className = "erp-job-posting-main";
   [["Description", r.description], ["Job duties and functions", r.job_duties],
    ["What's in it for you", r.whats_in_it_for_you],
    ["What you bring to the table", r.what_you_bring]].forEach(function (sec) {
@@ -40062,8 +40077,13 @@ function erpShowPrintRolePosting(role) {
      the @page size/margins cannot leak into any other print (the
      label path injects its own A6 @page the same way), and
      replaceChildren() in the hide path removes this style along
-     with the rest of the print view. Screen rendering is untouched:
-     the boxes stay on screen. */
+     with the rest of the print view. The printout mirrors the
+     posting view on screen: the same two-column layout (main
+     sections + Details panel on the right, Details heading lined
+     up with Description), the same plain headings + text with no
+     boxes — the sidebar is NOT flattened into a strip at the
+     bottom. This style only applies in print; the screen posting
+     view has no boxes by its own stylesheet. */
   var printStyle = document.createElement("style");
   printStyle.id = "erpRolePostingPrintStyle";
   printStyle.textContent =
@@ -40072,19 +40092,19 @@ function erpShowPrintRolePosting(role) {
     "body.erp-printing{background:#fff;}" +
     "body.erp-printing #erpPrintView{padding-top:0;background:#fff;}" +
     "#erpPrintView .erp-print-bar{display:none !important;}" +
-    "#erpPrintView .erp-job-posting{display:block;margin:0;}" +
-    "#erpPrintView .erp-job-posting-main h2{font-size:14pt;line-height:1.15;margin:0 0 2pt;}" +
+    "#erpPrintView .erp-job-posting{display:grid;grid-template-columns:minmax(0,1fr) 200px;column-gap:18px;margin:0;}" +
+    "#erpPrintView .erp-job-posting-head{grid-column:1 / -1;}" +
+    "#erpPrintView .erp-job-posting-head h2{font-size:14pt;line-height:1.15;margin:0 0 2pt;}" +
     "#erpPrintView .erp-job-posting-position{font-size:9.5pt;line-height:1.2;margin:0 0 6pt;}" +
-    "#erpPrintView .erp-job-posting-box{border:0;background:none;box-shadow:none;padding:0;margin:0 0 4pt;}" +
+    "#erpPrintView .erp-job-posting-box{border:0;background:none;box-shadow:none;padding:0;margin:0 0 3pt;}" +
     "#erpPrintView .erp-job-posting-box h3{font-size:10pt;line-height:1.15;margin:0 0 1pt;}" +
     "#erpPrintView .erp-job-posting-box p{font-size:9pt;line-height:1.25;margin:0;}" +
     "#erpPrintView .erp-job-posting-box ul,#erpPrintView .erp-job-posting-box ol{margin:0 0 0 14pt;padding:0;}" +
-    "#erpPrintView .erp-job-posting-box li{font-size:9pt;line-height:1.2;margin:0;}" +
-    "#erpPrintView .erp-job-posting-side{border:0;background:none;padding:0;margin:5pt 0 0;font-size:9pt;line-height:1.25;}" +
-    "#erpPrintView .erp-job-posting-side h3{display:none;}" +
-    "#erpPrintView .erp-job-posting-fact{display:inline-block;margin:0 14pt 2pt 0;}" +
-    "#erpPrintView .erp-job-posting-fact span{display:inline;}" +
-    "#erpPrintView .erp-job-posting-fact span:first-child::after{content:\": \";}" +
+    "#erpPrintView .erp-job-posting-box li{font-size:9pt;line-height:1.15;margin:0;}" +
+    "#erpPrintView .erp-job-posting-side{border:0;background:none;box-shadow:none;padding:0;margin:0;font-size:9pt;line-height:1.25;}" +
+    "#erpPrintView .erp-job-posting-side h3{font-size:10pt;line-height:1.15;margin:0 0 2pt;}" +
+    "#erpPrintView .erp-job-posting-fact{margin:0 0 4pt;}" +
+    "#erpPrintView .erp-job-posting-fact span{display:block;}" +
     "}";
   view.appendChild(printStyle);
   var bar = document.createElement("div");
