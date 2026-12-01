@@ -95004,41 +95004,65 @@ def _erp_case_label_zpl(data):
     the approved no-barcode v2 ZPL (4x6in at 203 dpi: ^PW812 ^LL1218),
     text only, no barcode — the case GTIN-14 returns only if a
     distributor requires it, and the bag UPC must never go on the case.
-    Centered lines use an estimated 0.35 x font size per character (the
-    v2 file's own centering); a live ZT420 test print is still owed."""
-    def cx(text, size):
-        return max(0, int((812 - len(text) * size * 0.35) / 2))
+    Centered all-caps lines are sized AND centered at 0.58 x font size
+    per character — the proven factor from the static label set
+    (build_case_labels_all_flavors.py, Labelary-verified Dec 1: real
+    ZPL font-0 caps run ~0.50-0.56 x size, so the old 0.35 estimate
+    clipped the wordmark and flavor off the right edge; the downloaded
+    B-1001 ZPL put the wordmark's end at ~844 dots > 812). The
+    mixed-case footer centers at 0.42 (fit-checked at 0.45). The flavor
+    size is the largest even size whose 0.58-factor width fits 732 dots
+    (40-dot margins), capped at 110, floored at 36 — same tiering as
+    the static set (62 for a 20-char flavor, 110 for short ones)."""
+    def cx_caps(text, size):
+        return max(0, int((812 - len(text) * 0.58 * size) / 2))
+
+    def flavor_size(name):
+        if not name:
+            return 110
+        size = min(110, int(732 / (len(name) * 0.58)) // 2 * 2)
+        return max(36, size)
 
     def row(lines, y, label, value):
         v = _erp_zpl_field(value) if (value or "").strip() else "________"
         txt = "%s: %s" % (label, v)
         size = 56
-        while len(txt) * size * 0.35 > 700 and size > 32:
+        # Left-anchored at x=96: shrink until the 0.58-factor width fits
+        # the 716 dots to the right edge (96 + width <= 812). The floor
+        # is 16, not 32: row values are mixed case (a long customer name
+        # is really ~0.42 x size, but the 0.58 caps estimate is the safe
+        # bound for caps/digit rows), so a 47-char customer name must be
+        # allowed to shrink past 32 or its tail clips off the edge —
+        # proven on the Dec 1 Labelary render, where the floor-32
+        # version printed "Keeps G" and cut the rest.
+        while len(txt) * size * 0.58 > 716 and size > 16:
             size -= 8
         lines.append("^FO96,%d^A0N,%d,%d^FD%s^FS" % (y, size, size, txt))
 
     blocks = []
     for lab in data["labels"]:
         flavor = _erp_zpl_field((data["recipe_name"] or "").upper())
-        fsize = 110 if len(flavor) <= 14 else (90 if len(flavor) <= 18 else 72)
+        fsize = flavor_size(flavor)
+        footer = "6290 McLeod Dr Ste 120, Las Vegas, NV 89120"
         lines = ["^XA", "^PW812", "^LL1218"]
         lines.append("^FO%d,40^A0N,90,90^FDPOP-A-LICIOUS^FS"
-                     % cx("POP-A-LICIOUS", 90))
+                     % cx_caps("POP-A-LICIOUS", 90))
         lines.append("^FO%d,150^A0N,%d,%d^FD%s^FS"
-                     % (cx(flavor, fsize), fsize, fsize, flavor))
+                     % (cx_caps(flavor, fsize), fsize, fsize, flavor))
         lines.append("^FO%d,280^A0N,80,80^FDQTY: %d BAGS^FS"
-                     % (cx("QTY: %d BAGS" % data["case_qty_bags"], 80),
+                     % (cx_caps("QTY: %d BAGS" % data["case_qty_bags"], 80),
                         data["case_qty_bags"]))
         if data.get("net_wt_line_zpl"):
             nw = _erp_zpl_field(data["net_wt_line_zpl"])
-            lines.append("^FO%d,370^A0N,40,40^FD%s^FS" % (cx(nw, 40), nw))
+            lines.append("^FO%d,370^A0N,40,40^FD%s^FS" % (cx_caps(nw, 40), nw))
         row(lines, 480, "LOT", data["lot_code"])
         row(lines, 570, "PACKED", data["packed_display"])
         row(lines, 660, "BEST BY", data["best_by_display"])
         row(lines, 750, "ORDER", lab["order_number"])
         row(lines, 840, "CUSTOMER", lab["customer_name"])
-        lines.append("^FO116,950^A0N,32,32^FD6290 McLeod Dr Ste 120,"
-                     " Las Vegas, NV 89120^FS")
+        lines.append("^FO%d,950^A0N,32,32^FD%s^FS"
+                     % (max(0, int((812 - len(footer) * 0.42 * 32) / 2)),
+                        footer))
         lines.append("^XZ")
         blocks.append("\n".join(lines))
     return "\n".join(blocks) + "\n"
