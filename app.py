@@ -606,6 +606,7 @@ _ERP_GRANTABLE_PERMS = (
     "newsletter.read", "newsletter.write",
     "support.read", "support.write",
     "loyalty.read", "loyalty.write",
+    "rewards.read", "rewards.award", "rewards.manage",
     "it.read",
 )
 # What staff could do before per-staff grants existed. Existing staff rows
@@ -8940,6 +8941,232 @@ def init_db():
                 " kernels, active, created_by, created_at, updated_by, updated_at)"
                 " VALUES (?, ?, ?, 1, '', ?, '', ?)",
                 (_rkey, _rlabel, _rkernels, _seed_now, _seed_now))
+    # Employee rewards (Dept 12, SOPs 12.48-12.52, Dec 1, 2026): the
+    # popcorn-themed recognition system. Currency "Pops" (NOT Kernels --
+    # Kernels is customer loyalty and staff already hold a Kernel
+    # balance). One ladder for everyone, all levels, all departments.
+    # Balances are computed from the ledger on read, never stored;
+    # Pops never expire and tiers never downgrade (user decision Dec 1).
+    # Program definitions (tiers, catalog, rules, badges, settings)
+    # are NOT in _ERP_RESET_TABLES -- like erp_loyalty_tiers, a wipe
+    # must never erase admin-entered program definitions. People data
+    # (ledger, redemptions, employee badges) follows the other HR
+    # records and survives a wipe too (see the asserts below).
+    conn.executescript("""
+        CREATE TABLE IF NOT EXISTS erp_rewards_ledger (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            employee_id INTEGER NOT NULL,
+            pops INTEGER NOT NULL,
+            source_type TEXT NOT NULL,
+            source_key TEXT NOT NULL DEFAULT '',
+            ref_id TEXT NOT NULL DEFAULT '',
+            note TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'approved',
+            awarded_by INTEGER,
+            created_by TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_erp_rewards_ledger_employee
+            ON erp_rewards_ledger (employee_id);
+        CREATE INDEX IF NOT EXISTS idx_erp_rewards_ledger_source
+            ON erp_rewards_ledger (source_key, ref_id);
+        CREATE TABLE IF NOT EXISTS erp_rewards_tiers (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            min_lifetime_pops INTEGER NOT NULL,
+            perks TEXT NOT NULL DEFAULT '',
+            active INTEGER NOT NULL DEFAULT 1,
+            created_by TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_by TEXT NOT NULL DEFAULT '',
+            updated_at TEXT NOT NULL DEFAULT ''
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS uidx_erp_rewards_tiers_name
+            ON erp_rewards_tiers (name COLLATE NOCASE);
+        CREATE TABLE IF NOT EXISTS erp_rewards_catalog (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            reward_key TEXT NOT NULL,
+            label TEXT NOT NULL,
+            pops INTEGER NOT NULL,
+            kind TEXT NOT NULL,
+            amount_cents INTEGER NOT NULL DEFAULT 0,
+            active INTEGER NOT NULL DEFAULT 1,
+            created_by TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_by TEXT NOT NULL DEFAULT '',
+            updated_at TEXT NOT NULL DEFAULT ''
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS uidx_erp_rewards_catalog_key
+            ON erp_rewards_catalog (reward_key);
+        CREATE TABLE IF NOT EXISTS erp_rewards_earning_rules (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            action_key TEXT NOT NULL,
+            label TEXT NOT NULL,
+            pops INTEGER NOT NULL,
+            scope_role_id INTEGER,
+            scope_site TEXT NOT NULL DEFAULT '',
+            scope_department TEXT NOT NULL DEFAULT '',
+            requires_approval INTEGER NOT NULL DEFAULT 0,
+            active INTEGER NOT NULL DEFAULT 1,
+            created_by TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_by TEXT NOT NULL DEFAULT '',
+            updated_at TEXT NOT NULL DEFAULT ''
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS uidx_erp_rewards_rules_key
+            ON erp_rewards_earning_rules (action_key);
+        CREATE TABLE IF NOT EXISTS erp_rewards_badges (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            badge_key TEXT NOT NULL,
+            name TEXT NOT NULL,
+            description TEXT NOT NULL DEFAULT '',
+            criterion TEXT NOT NULL DEFAULT '',
+            active INTEGER NOT NULL DEFAULT 1,
+            created_by TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_by TEXT NOT NULL DEFAULT '',
+            updated_at TEXT NOT NULL DEFAULT ''
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS uidx_erp_rewards_badges_key
+            ON erp_rewards_badges (badge_key);
+        CREATE TABLE IF NOT EXISTS erp_rewards_employee_badges (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            employee_id INTEGER NOT NULL,
+            badge_id INTEGER NOT NULL,
+            awarded_at TEXT NOT NULL,
+            UNIQUE (employee_id, badge_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_erp_rewards_emp_badges_employee
+            ON erp_rewards_employee_badges (employee_id);
+        CREATE TABLE IF NOT EXISTS erp_rewards_redemptions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            employee_id INTEGER NOT NULL,
+            reward_key TEXT NOT NULL,
+            pops_spent INTEGER NOT NULL,
+            amount_cents INTEGER NOT NULL DEFAULT 0,
+            status TEXT NOT NULL DEFAULT 'requested',
+            claim_code TEXT NOT NULL DEFAULT '',
+            gift_card_choice TEXT NOT NULL DEFAULT '',
+            fulfilled_by TEXT NOT NULL DEFAULT '',
+            fulfilled_at TEXT NOT NULL DEFAULT '',
+            note TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_erp_rewards_redemptions_employee
+            ON erp_rewards_redemptions (employee_id);
+        -- Program settings (one row per key). The gift-card monthly
+        -- cap lives here because no in-design table can hold a
+        -- program-level value: the catalog is per-reward, tiers are
+        -- thresholds, rules are earning actions. Same single-purpose
+        -- settings-table pattern as erp_sms_config and
+        -- erp_mkt_referral_settings.
+        CREATE TABLE IF NOT EXISTS erp_rewards_settings (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL,
+            updated_by TEXT NOT NULL DEFAULT '',
+            updated_at TEXT NOT NULL DEFAULT ''
+        );
+    """)
+    # Seed the rewards program (runs only when each table is empty, so
+    # an admin's later edits are never overwritten). Tiers, catalog,
+    # earning rules and badges come from the approved design (§4-§7);
+    # the gift-card monthly cap is $50 face value (user decision Dec 1:
+    # company-funded Pop-A-Licious gift cards, Fudgetopia LLC).
+    _rw_now = datetime.now(timezone.utc).isoformat()
+    if conn.execute("SELECT COUNT(*) AS c FROM erp_rewards_tiers").fetchone()["c"] == 0:
+        for _tname, _tmin, _tperks in (
+                ("Fresh Pop", 0, "Access to the catalog; first-Pop badge"),
+                ("Buttered Up", 100, "Name in the monthly newsletter shout-out; pick-your-shift redemption unlocked"),
+                ("Fully Popped", 250, "Merch redemption unlocked; birthday bag on the house"),
+                ("Golden Batch", 500, "$25 gift-card redemption unlocked; extra-time-off redemption unlocked; invite to a menu-tasting"),
+                ("Kettle Master", 1000, "\"Kettle Master\" title on the leaderboard and My HR; first pick on holiday shifts; lunch with a founder; annual feature in the newsletter")):
+            conn.execute(
+                "INSERT INTO erp_rewards_tiers (name, min_lifetime_pops,"
+                " perks, active, created_by, created_at, updated_by, updated_at)"
+                " VALUES (?, ?, ?, 1, '', ?, '', ?)",
+                (_tname, _tmin, _tperks, _rw_now, _rw_now))
+    if conn.execute("SELECT COUNT(*) AS c FROM erp_rewards_catalog").fetchone()["c"] == 0:
+        for _rkey, _rlabel, _rpops, _rkind, _ramt in (
+                ("free_bag", "Free single bag", 50, "popcorn", 0),
+                ("free_bag_friend", "Free bag for a friend / family member", 75, "popcorn", 0),
+                ("free_3pack", "Free 3-pack", 120, "popcorn", 0),
+                ("free_6pack", "Free 6-pack", 225, "popcorn", 0),
+                ("merch_tee", "Pop-A-Licious merch — tee", 300, "merch", 0),
+                ("merch_mug", "Pop-A-Licious merch — mug", 350, "merch", 0),
+                ("merch_tumbler", "Pop-A-Licious merch — tumbler", 500, "merch", 0),
+                ("giftcard_10", "$10 gift card of your choice", 150, "giftcard", 1000),
+                ("giftcard_25", "$25 gift card of your choice", 300, "giftcard", 2500),
+                ("pick_shift", "Pick your shift (one week)", 100, "shift", 0),
+                ("timeoff_half", "Extra time off — half day", 400, "timeoff", 0),
+                ("timeoff_full", "Extra time off — full day", 750, "timeoff", 0),
+                ("menu_tasting", "Menu-tasting invite", 500, "experience", 0)):
+            conn.execute(
+                "INSERT INTO erp_rewards_catalog (reward_key, label, pops,"
+                " kind, amount_cents, active, created_by, created_at,"
+                " updated_by, updated_at) VALUES (?, ?, ?, ?, ?, 1, '', ?, '', ?)",
+                (_rkey, _rlabel, _rpops, _rkind, _ramt, _rw_now, _rw_now))
+    if conn.execute("SELECT COUNT(*) AS c FROM erp_rewards_earning_rules").fetchone()["c"] == 0:
+        for _akey, _alabel, _apops, _adept in (
+                ("training_course", "Training course complete", 25, ""),
+                ("learning_path", "Full learning path complete", 50, ""),
+                ("peer_shoutout", "Peer shout-out received", 10, ""),
+                ("manager_spotlight", "Manager spotlight", 25, ""),
+                ("work_anniversary", "Work anniversary", 25, ""),
+                ("goal_met", "Structured goal met", 50, ""),
+                ("dream_team", "Dream Team achievement", 100, ""),
+                ("perfect_attendance", "Perfect attendance (month)", 25, ""),
+                ("customer_praise", "Customer praise", 15, "store"),
+                ("great_shift", "Great shift", 20, "store"),
+                ("service_recovery", "Service recovery done right", 20, "store"),
+                ("clean_audit", "Clean audit / mystery-shop pass", 30, "store"),
+                ("zero_defect_batch", "Zero-defect batch", 20, "production"),
+                ("recipe_suggestion", "Recipe suggestion adopted", 50, "production"),
+                ("clean_sanitation", "Clean sanitation audit", 25, "production"),
+                ("waste_reduction", "Waste-reduction idea adopted", 30, "production"),
+                ("perfect_count", "Perfect count", 25, "warehouse"),
+                ("safety_catch", "Safety catch", 30, "warehouse"),
+                ("delivery_streak", "On-time store-delivery streak (a week)", 20, "warehouse"),
+                ("process_improvement", "Process improvement adopted", 50, "corporate"),
+                ("cross_team_help", "Cross-team help", 15, "corporate"),
+                ("solo_event", "Solo event success", 30, "event"),
+                ("event_praise", "Customer praise at an event", 15, "event"),
+                ("event_setup", "Event setup with zero issues", 20, "event"),
+                ("driver_streak", "On-time streak (a month)", 30, "drivers"),
+                ("delivery_praise", "Customer praise on a delivery", 15, "drivers"),
+                ("clean_vehicle", "Clean vehicle inspection", 15, "drivers"),
+                ("team_milestone", "Team milestone hit", 50, "management"),
+                ("mentoring", "Mentoring — a mentee completes a learning path", 40, "management"),
+                ("coverage_save", "Shift-coverage save", 25, "management")):
+            conn.execute(
+                "INSERT INTO erp_rewards_earning_rules (action_key, label,"
+                " pops, scope_role_id, scope_site, scope_department,"
+                " requires_approval, active, created_by, created_at,"
+                " updated_by, updated_at)"
+                " VALUES (?, ?, ?, NULL, '', ?, 0, 1, '', ?, '', ?)",
+                (_akey, _alabel, _apops, _adept, _rw_now, _rw_now))
+    if conn.execute("SELECT COUNT(*) AS c FROM erp_rewards_badges").fetchone()["c"] == 0:
+        for _bkey, _bname, _bdesc, _bcrit in (
+                ("first_pop", "First Pop", "Welcome aboard", "first award of any kind"),
+                ("golden_pop", "Golden Pop", "Reached the top of the ladder", "reached Golden Batch tier"),
+                ("butter_boss", "Butter Boss", "The person everyone wants on their team", "10 peer shout-outs received"),
+                ("pop_star", "Pop Star", "Customers notice you", "5 customer praises"),
+                ("clean_kettle", "Clean Kettle", "Quality you can set a watch by", "5 zero-defect batches, or 2 clean audits"),
+                ("path_finder", "Path Finder", "Finished what you started", "completed a full learning path"),
+                ("safety_pop", "Safety Pop", "Caught it before it caught us", "a safety catch"),
+                ("mentor_pop", "Mentor Pop", "Growing the next person", "mentored someone to a learning-path completion"),
+                ("event_solo", "Event Solo", "Ran the whole show alone", "a solo-event success"),
+                ("dream_teamer", "Dream Teamer", "The Dream Team standard", "mastered every associate position, travels, opens stores, trains new staff")):
+            conn.execute(
+                "INSERT INTO erp_rewards_badges (badge_key, name, description,"
+                " criterion, active, created_by, created_at, updated_by, updated_at)"
+                " VALUES (?, ?, ?, ?, 1, '', ?, '', ?)",
+                (_bkey, _bname, _bdesc, _bcrit, _rw_now, _rw_now))
+    if not conn.execute("SELECT 1 FROM erp_rewards_settings"
+                        " WHERE key = 'giftcard_monthly_cap_cents'").fetchone():
+        conn.execute(
+            "INSERT INTO erp_rewards_settings (key, value, updated_by, updated_at)"
+            " VALUES ('giftcard_monthly_cap_cents', '5000', '', ?)",
+            (_rw_now,))
     # Migration: sent_by on ticket replies (who sent a reply email, Dept 8
     # item 1). Fresh DBs get it from the CREATE TABLE above.
     _mkt_reply_cols = [r[1] for r in conn.execute(
@@ -13535,6 +13762,16 @@ def _maybe_credit_staff_occasions(conn, staff_id):
             if not exists:
                 _credit_staff_kernels(conn, staff_id, 10, "anniversary", ref=ref)
                 credited.append(f"{years}-year anniversary")
+    # Employee rewards (SOP 12.49): the same login also awards
+    # anniversary Pops (25 per year of service) to the linked HR
+    # employee record, once per year. Staff who rarely log in and
+    # founders (admin logins, no staff row) are covered by the admin
+    # anniversary sweep (POST /api/erp/rewards/anniversary-run).
+    emp = conn.execute(
+        "SELECT id FROM erp_hr_employees WHERE staff_id = ?",
+        (staff_id,)).fetchone()
+    if emp:
+        _rewards_auto_anniversary(conn, emp["id"], "")
     return credited
 
 @app.get("/api/loyalty/staff/is-staff")
@@ -13871,6 +14108,407 @@ def _do_staff_self_redeem(staff_id, reward_type, gift_card_choice=""):
     conn.close()
     return 200, dict(ok=True, label=tier["label"], balance=balance,
                      kind=kind, **detail)
+
+
+# ---------------- Employee rewards (Dept 12, SOPs 12.48-12.52) ----------------
+# Popcorn-themed recognition: currency "Pops", one ladder for everyone.
+# Balances are computed from the ledger on read, never stored; Pops never
+# expire and tiers never downgrade (user decision Dec 1, 2026). Peer
+# shout-outs auto-post (no approval, user decision Dec 1); the ledger
+# status column exists for a future approval flip but is 'approved' on
+# every v1 row. The ledger is append-only: corrections are reversing
+# rows, never edits or deletes.
+
+_REWARDS_AWARD_SOURCES = ("manager", "peer", "auto", "admin")
+
+
+def _rewards_settings_get(conn, key, default=""):
+    row = conn.execute("SELECT value FROM erp_rewards_settings WHERE key = ?",
+                       (key,)).fetchone()
+    return row["value"] if row else default
+
+
+def _rewards_settings_set(conn, key, value, actor):
+    now = datetime.now(timezone.utc).isoformat()
+    conn.execute(
+        "INSERT INTO erp_rewards_settings (key, value, updated_by, updated_at)"
+        " VALUES (?, ?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value,"
+        " updated_by = excluded.updated_by, updated_at = excluded.updated_at",
+        (key, str(value), actor or "", now))
+
+
+def _rewards_giftcard_cap_cents(conn):
+    try:
+        return int(_rewards_settings_get(
+            conn, "giftcard_monthly_cap_cents", "5000"))
+    except ValueError:
+        return 5000
+
+
+def _rewards_tiers(conn):
+    """Active reward tiers, lowest threshold first. The table is the one
+    source of truth; a threshold change re-tiers staff on next read
+    because the tier is computed, never stored."""
+    rows = conn.execute(
+        "SELECT * FROM erp_rewards_tiers WHERE active = 1"
+        " ORDER BY min_lifetime_pops ASC, id ASC").fetchall()
+    return [dict(r) for r in rows]
+
+
+def _rewards_tier_row(conn, lifetime, tiers=None):
+    """The tier row a lifetime total sits in: the highest active tier
+    whose threshold the lifetime reaches. Falls back to the lowest tier
+    when the lifetime is below every threshold (the base tier at 0),
+    and to the seeded Fresh Pop ladder when the table is empty (never
+    expected after init_db seeds it -- defensive only)."""
+    if tiers is None:
+        tiers = _rewards_tiers(conn)
+    if not tiers:
+        return {"id": 0, "name": "Fresh Pop", "min_lifetime_pops": 0,
+                "perks": ""}
+    picked = tiers[0]
+    for t in tiers:
+        if lifetime >= int(t["min_lifetime_pops"]):
+            picked = t
+    return picked
+
+
+def _rewards_tier(conn, lifetime):
+    return _rewards_tier_row(conn, lifetime)["name"]
+
+
+def _rewards_balance(conn, employee_id):
+    """Spendable Pops: every approved ledger row counts. Redemptions
+    are negative approved rows; a cancelled redemption is undone by a
+    reversing row, never by editing the original."""
+    row = conn.execute(
+        "SELECT COALESCE(SUM(pops), 0) AS bal FROM erp_rewards_ledger"
+        " WHERE employee_id = ? AND status = 'approved'",
+        (employee_id,)).fetchone()
+    return int(row["bal"])
+
+
+def _rewards_lifetime(conn, employee_id):
+    """Lifetime Pops drive the tier (computed on every read, never
+    stored). Positive award rows count; redemptions do NOT lower it
+    (spending Pops keeps the tier); redemption reversals do NOT raise
+    it (returning spent Pops is not new recognition)."""
+    row = conn.execute(
+        "SELECT COALESCE(SUM(pops), 0) AS tot FROM erp_rewards_ledger"
+        " WHERE employee_id = ? AND status = 'approved' AND pops > 0"
+        " AND source_type IN ('manager', 'peer', 'auto', 'admin')",
+        (employee_id,)).fetchone()
+    return int(row["tot"])
+
+
+def _rewards_catalog(conn):
+    rows = conn.execute(
+        "SELECT * FROM erp_rewards_catalog WHERE active = 1"
+        " ORDER BY pops ASC, id ASC").fetchall()
+    return [dict(r) for r in rows]
+
+
+def _rewards_catalog_all(conn):
+    rows = conn.execute(
+        "SELECT * FROM erp_rewards_catalog ORDER BY pops ASC, id ASC").fetchall()
+    return [dict(r) for r in rows]
+
+
+def _rewards_earning_rules(conn):
+    rows = conn.execute(
+        "SELECT * FROM erp_rewards_earning_rules WHERE active = 1"
+        " ORDER BY label ASC").fetchall()
+    return [dict(r) for r in rows]
+
+
+def _rewards_rule(conn, action_key):
+    row = conn.execute(
+        "SELECT * FROM erp_rewards_earning_rules WHERE action_key = ?",
+        (action_key,)).fetchone()
+    return dict(row) if row else None
+
+
+def _rewards_badges(conn):
+    rows = conn.execute(
+        "SELECT * FROM erp_rewards_badges WHERE active = 1 ORDER BY id ASC").fetchall()
+    return [dict(r) for r in rows]
+
+
+def _rewards_employee_row(conn, employee_id):
+    row = conn.execute(
+        "SELECT id, name, email, role, department, role_id, work_site,"
+        " hire_date, active FROM erp_hr_employees WHERE id = ?",
+        (employee_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def _rewards_rule_scope_ok(conn, rule, employee):
+    """Scope check for a manager award. Role scoping is strict (the
+    employee must hold the rule's role). Department/site scoping is
+    loose on purpose: departments are free text, so a rule is refused
+    only when the employee's value is set AND differs; a blank value
+    never blocks (SOP 12.48)."""
+    if rule.get("scope_role_id"):
+        if not employee.get("role_id") or int(employee["role_id"]) != int(rule["scope_role_id"]):
+            return False, "this action is for a different job role"
+    dept = (rule.get("scope_department") or "").strip().lower()
+    if dept:
+        edept = (employee.get("department") or "").strip().lower()
+        if edept and edept != dept:
+            return False, "this action is for the %s department" % rule["scope_department"]
+    site = (rule.get("scope_site") or "").strip().lower()
+    if site:
+        esite = (employee.get("work_site") or "").strip().lower()
+        if esite and esite != site:
+            return False, "this action is for the %s site" % rule["scope_site"]
+    return True, ""
+
+
+def _rewards_has_ledger_row(conn, employee_id, source_key, ref_id):
+    return conn.execute(
+        "SELECT 1 FROM erp_rewards_ledger WHERE employee_id = ?"
+        " AND source_key = ? AND ref_id = ? AND status = 'approved'",
+        (employee_id, source_key, ref_id)).fetchone() is not None
+
+
+def _rewards_award(conn, employee_id, pops, source_type, source_key,
+                   ref_id="", note="", awarded_by=None, actor=""):
+    """Post one ledger row and check badges. Never commits -- the caller
+    owns the transaction. Returns the ledger row id."""
+    now = datetime.now(timezone.utc).isoformat()
+    cur = conn.execute(
+        "INSERT INTO erp_rewards_ledger (employee_id, pops, source_type,"
+        " source_key, ref_id, note, status, awarded_by, created_by, created_at)"
+        " VALUES (?, ?, ?, ?, ?, ?, 'approved', ?, ?, ?)",
+        (employee_id, int(pops), source_type, source_key, ref_id or "",
+         (note or "")[:500], awarded_by, actor or "", now))
+    _erp_staff_audit(conn, actor, "rewards.awarded", "rewards_ledger",
+                     cur.lastrowid,
+                     "%d Pops to employee %d (%s)"
+                     % (int(pops), employee_id, source_key))
+    _rewards_check_badges(conn, employee_id, actor)
+    return cur.lastrowid
+
+
+def _rewards_check_badges(conn, employee_id, actor=""):
+    """Auto-award every badge whose criterion the employee now meets.
+    Badges are display-only and never awarded by hand -- the system
+    posts them the moment they are earned (SOP 12.50)."""
+    have = {r["badge_id"] for r in conn.execute(
+        "SELECT badge_id FROM erp_rewards_employee_badges WHERE employee_id = ?",
+        (employee_id,)).fetchall()}
+    badges = {b["badge_key"]: b for b in _rewards_badges(conn)}
+    if not badges:
+        return []
+    counts = {}
+    for src in ("peer",):
+        counts[src] = conn.execute(
+            "SELECT COUNT(*) AS c FROM erp_rewards_ledger WHERE employee_id = ?"
+            " AND status = 'approved' AND source_type = ?",
+            (employee_id, src)).fetchone()["c"]
+    key_counts = {}
+    for k in ("customer_praise", "event_praise", "delivery_praise",
+              "zero_defect_batch", "clean_audit", "clean_sanitation",
+              "learning_path", "safety_catch", "mentoring", "solo_event",
+              "dream_team"):
+        key_counts[k] = conn.execute(
+            "SELECT COUNT(*) AS c FROM erp_rewards_ledger WHERE employee_id = ?"
+            " AND status = 'approved' AND source_key = ?",
+            (employee_id, k)).fetchone()["c"]
+    lifetime = _rewards_lifetime(conn, employee_id)
+    earned = []
+    tests = {
+        "first_pop": _rewards_lifetime(conn, employee_id) > 0
+                       or _rewards_balance(conn, employee_id) != 0,
+        "butter_boss": counts.get("peer", 0) >= 10,
+        "pop_star": (key_counts["customer_praise"] + key_counts["event_praise"]
+                     + key_counts["delivery_praise"]) >= 5,
+        "clean_kettle": (key_counts["zero_defect_batch"] >= 5
+                         or (key_counts["clean_audit"]
+                             + key_counts["clean_sanitation"]) >= 2),
+        "path_finder": key_counts["learning_path"] >= 1,
+        "safety_pop": key_counts["safety_catch"] >= 1,
+        "mentor_pop": key_counts["mentoring"] >= 1,
+        "event_solo": key_counts["solo_event"] >= 1,
+        "golden_pop": lifetime >= 500,
+        "dream_teamer": key_counts["dream_team"] >= 1,
+    }
+    now = datetime.now(timezone.utc).isoformat()
+    for key, met in tests.items():
+        b = badges.get(key)
+        if not b or not met or int(b["id"]) in have:
+            continue
+        conn.execute(
+            "INSERT OR IGNORE INTO erp_rewards_employee_badges"
+            " (employee_id, badge_id, awarded_at) VALUES (?, ?, ?)",
+            (employee_id, b["id"], now))
+        _erp_staff_audit(conn, actor, "rewards.badge_awarded",
+                         "rewards_badge", b["id"],
+                         "%s badge to employee %d" % (b["name"], employee_id))
+        earned.append(b["name"])
+    return earned
+
+
+def _rewards_auto_training(conn, employee_id, course_id, actor=""):
+    """Automatic Pops for a recorded training completion, plus the
+    learning-path bonus when the completion finishes a path. Called
+    from hr_training_completion_create, inside its transaction.
+    Idempotent: a (source_key, ref) pair posts once, so re-recording
+    the same completion never double-awards."""
+    rule = _rewards_rule(conn, "training_course")
+    if rule and rule["active"]:
+        ref = "course:%d" % int(course_id)
+        if not _rewards_has_ledger_row(conn, employee_id, "training_course", ref):
+            _rewards_award(conn, employee_id, int(rule["pops"]), "auto",
+                           "training_course", ref,
+                           "Training course complete", None, actor)
+    _rewards_path_completion_check(conn, employee_id, actor)
+
+
+def _rewards_path_completion_check(conn, employee_id, actor=""):
+    """Award the path bonus (50 Pops + Path Finder badge) for every
+    learning path whose required steps this employee has now completed.
+    Idempotent per path."""
+    rule = _rewards_rule(conn, "learning_path")
+    if not rule or not rule["active"]:
+        return
+    done = {r["course_id"] for r in conn.execute(
+        "SELECT course_id FROM erp_hr_training_completions WHERE employee_id = ?",
+        (employee_id,)).fetchall()}
+    for path in conn.execute("SELECT id FROM erp_hr_learning_paths").fetchall():
+        steps = conn.execute(
+            "SELECT course_id FROM erp_hr_learning_path_steps"
+            " WHERE path_id = ? AND required = 1",
+            (path["id"],)).fetchall()
+        required = {s["course_id"] for s in steps if s["course_id"]}
+        if not required or not required.issubset(done):
+            continue
+        ref = "path:%d" % int(path["id"])
+        if not _rewards_has_ledger_row(conn, employee_id, "learning_path", ref):
+            _rewards_award(conn, employee_id, int(rule["pops"]), "auto",
+                           "learning_path", ref,
+                           "Learning path complete", None, actor)
+
+
+def _rewards_auto_goal(conn, goal_id, employee_id, actor=""):
+    """Automatic Pops when a structured goal moves to 'met'. Called
+    from hr_goal_status, inside its transaction. Idempotent per goal."""
+    rule = _rewards_rule(conn, "goal_met")
+    if not rule or not rule["active"]:
+        return
+    ref = "goal:%d" % int(goal_id)
+    if not _rewards_has_ledger_row(conn, employee_id, "goal_met", ref):
+        _rewards_award(conn, employee_id, int(rule["pops"]), "auto",
+                       "goal_met", ref, "Structured goal met", None, actor)
+
+
+def _rewards_auto_anniversary(conn, employee_id, actor=""):
+    """Automatic Pops for a work anniversary, 25 per year of service,
+    once per year. Called from the staff-login occasions hook (same
+    pattern as the anniversary Kernels) and from the admin anniversary
+    sweep, inside the caller's transaction. Idempotent per year."""
+    emp = _rewards_employee_row(conn, employee_id)
+    if not emp or not (emp.get("hire_date") or "").strip():
+        return
+    m = re.match(r"^(\d{4})-(\d{2})-(\d{2})$", emp["hire_date"].strip())
+    if not m:
+        return
+    hire = datetime(int(m.group(1)), int(m.group(2)), int(m.group(3))).date()
+    today = datetime.now(timezone.utc).date()
+    years = today.year - hire.year - (
+        (today.month, today.day) < (hire.month, hire.day))
+    if years < 1 or (today.month, today.day) < (hire.month, hire.day):
+        return
+    rule = _rewards_rule(conn, "work_anniversary")
+    if not rule or not rule["active"]:
+        return
+    ref = "%d-%dyr" % (today.year, years)
+    if not _rewards_has_ledger_row(conn, employee_id, "work_anniversary", ref):
+        _rewards_award(conn, employee_id, int(rule["pops"]), "auto",
+                       "work_anniversary", ref,
+                       "%d-year work anniversary" % years, None, actor)
+
+
+def _rewards_giftcard_spent_cents(conn, year=None, month=None):
+    """Face value of gift-card redemptions (requested + fulfilled, not
+    cancelled) in a calendar month. The monthly cap is enforced on
+    this number."""
+    today = datetime.now(timezone.utc)
+    ym = "%04d-%02d" % (year or today.year, month or today.month)
+    row = conn.execute(
+        "SELECT COALESCE(SUM(r.amount_cents), 0) AS tot"
+        " FROM erp_rewards_redemptions r"
+        " JOIN erp_rewards_catalog c ON c.reward_key = r.reward_key"
+        " WHERE c.kind = 'giftcard' AND r.status IN ('requested', 'fulfilled')"
+        " AND substr(r.created_at, 1, 7) = ?",
+        (ym,)).fetchone()
+    return int(row["tot"])
+
+
+def _rewards_employee_summary(conn, employee_id):
+    """One employee's rewards picture: balance, lifetime, tier, progress
+    to the next tier, badges, recent awards. Computed on read, never stored."""
+    emp = _rewards_employee_row(conn, employee_id)
+    if not emp:
+        return None
+    balance = _rewards_balance(conn, employee_id)
+    lifetime = _rewards_lifetime(conn, employee_id)
+    tiers = _rewards_tiers(conn)
+    tier = _rewards_tier_row(conn, lifetime, tiers)
+    nxt = None
+    for t in tiers:
+        if int(t["min_lifetime_pops"]) > lifetime:
+            nxt = t
+            break
+    if nxt:
+        span = int(nxt["min_lifetime_pops"]) - int(tier["min_lifetime_pops"])
+        progress = ((lifetime - int(tier["min_lifetime_pops"])) / span
+                    if span > 0 else 1.0)
+    else:
+        progress = 1.0
+    badges = conn.execute(
+        "SELECT b.badge_key, b.name, b.description, eb.awarded_at"
+        " FROM erp_rewards_employee_badges eb"
+        " JOIN erp_rewards_badges b ON b.id = eb.badge_id"
+        " WHERE eb.employee_id = ? ORDER BY eb.awarded_at ASC",
+        (employee_id,)).fetchall()
+    recent = conn.execute(
+        "SELECT * FROM erp_rewards_ledger WHERE employee_id = ?"
+        " AND status = 'approved' ORDER BY id DESC LIMIT 20",
+        (employee_id,)).fetchall()
+    return {
+        "employee": emp, "balance": balance, "lifetime": lifetime,
+        "tier": dict(tier),
+        "next_tier": dict(nxt) if nxt else None,
+        "progress_to_next_tier": round(progress, 4),
+        "badges": [dict(b) for b in badges],
+        "recent_awards": [dict(r) for r in recent],
+    }
+
+
+def _rewards_leaderboard(conn, limit=50):
+    """Everyone visible, ranked by lifetime Pops (user decision Dec 1).
+    Active employees only. No pay, salary, or bonus data anywhere in
+    this result -- the ledger holds recognition only."""
+    rows = conn.execute(
+        "SELECT id, name, email, role, department, work_site"
+        " FROM erp_hr_employees WHERE active = 1 ORDER BY name ASC").fetchall()
+    tiers = _rewards_tiers(conn)
+    out = []
+    for r in rows:
+        lifetime = _rewards_lifetime(conn, r["id"])
+        balance = _rewards_balance(conn, r["id"])
+        tier = _rewards_tier_row(conn, lifetime, tiers)
+        nbadges = conn.execute(
+            "SELECT COUNT(*) AS c FROM erp_rewards_employee_badges"
+            " WHERE employee_id = ?", (r["id"],)).fetchone()["c"]
+        out.append({"employee_id": r["id"], "name": r["name"],
+                    "role": r["role"], "department": r["department"],
+                    "work_site": r["work_site"], "lifetime": lifetime,
+                    "balance": balance, "tier": tier["name"],
+                    "badges": int(nbadges)})
+    out.sort(key=lambda x: (-x["lifetime"], (x["name"] or "").lower()))
+    return out[:max(1, min(int(limit or 50), 200))]
 
 
 @app.post("/api/loyalty/staff/redeem-self")
@@ -25771,6 +26409,1035 @@ def erp_loyalty_reward_delete(reward_id):
     return jsonify(ok=True, deleted=reward_id)
 
 
+# ---------------- Employee rewards API (Dept 12, SOPs 12.48-12.52) ----------------
+# Currency "Pops". Balances and tiers are computed from the ledger on
+# read, never stored. Peer shout-outs auto-post (user decision Dec 1);
+# no approval flow exists in v1. Gift cards are Pop-A-Licious gift
+# cards from the company's own gift-card system, company-funded
+# (Fudgetopia LLC), capped at $50 face value per calendar month
+# (admin-adjustable in erp_rewards_settings). Redemptions are requests,
+# never automatic payouts: popcorn/merch/gift cards are claimed in
+# person with a code; time off and shift picks become requests a
+# manager fulfills. No pay, salary, or bonus data is ever returned
+# from a rewards endpoint -- the ledger holds recognition only.
+
+def _rewards_int_field(data, name, minimum, maximum=None, default=None):
+    if name not in data or data.get(name) is None:
+        if default is not None:
+            return default, None
+        return None, "%s is required" % name
+    try:
+        v = int(data.get(name))
+    except (TypeError, ValueError):
+        return None, "%s must be a whole number" % name
+    if v < minimum or (maximum is not None and v > maximum):
+        if maximum is None:
+            return None, "%s must be %d or more" % (name, minimum)
+        return None, "%s must be from %d to %d" % (name, minimum, maximum)
+    return v, None
+
+
+def _rewards_active_field(data):
+    if "active" not in data:
+        return 1, None
+    v = data.get("active")
+    if v in (0, 1, True, False, "0", "1"):
+        return (1 if v in (1, True, "1") else 0), None
+    return None, "active must be 0 or 1"
+
+
+def _rewards_tier_thresholds_ok(conn, exclude_id, min_pops):
+    rows = conn.execute(
+        "SELECT min_lifetime_pops FROM erp_rewards_tiers"
+        " WHERE active = 1 AND id != ?",
+        (exclude_id or -1,)).fetchall()
+    return all(int(r["min_lifetime_pops"]) != int(min_pops) for r in rows)
+
+
+def _rewards_tier_has_base(conn, exclude_id, min_pops):
+    if int(min_pops) == 0:
+        return True
+    rows = conn.execute(
+        "SELECT min_lifetime_pops FROM erp_rewards_tiers"
+        " WHERE active = 1 AND id != ?",
+        (exclude_id or -1,)).fetchall()
+    return any(int(r["min_lifetime_pops"]) == 0 for r in rows)
+
+
+def _rewards_tier_member_counts(conn):
+    """Employees per tier id, computed live from lifetime Pops (same
+    rule as _rewards_tier_row). Used by the tier list and the delete guard."""
+    tiers = _rewards_tiers(conn)
+    counts = {int(t["id"]): 0 for t in tiers}
+    if not tiers:
+        return counts
+    for r in conn.execute(
+            "SELECT id FROM erp_hr_employees WHERE active = 1").fetchall():
+        t = _rewards_tier_row(conn, _rewards_lifetime(conn, r["id"]), tiers)
+        counts[int(t["id"])] = counts.get(int(t["id"]), 0) + 1
+    return counts
+
+
+def _rewards_caller_employee(conn):
+    """The caller's own HR employee row, resolved server-side (staff
+    login -> staff_id, admin -> email). Never trust an employee id
+    from a payload or URL for a self-service call."""
+    return _hr_resolve_caller_employee(conn)
+
+
+@app.get("/api/erp/rewards/overview")
+def erp_rewards_overview():
+    """Admin/manager console data. Admins see every employee's balance
+    and the pending redemptions; a manager holding rewards.read or
+    rewards.award sees the same console (the award form needs the
+    employee list and the rules). Plain staff never call this -- My HR
+    uses /api/erp/rewards/me, which needs no grant."""
+    actor, err = _erp_check_perm("rewards.read")
+    if err:
+        actor, err = _erp_check_perm("rewards.award")
+        if err:
+            return err
+    conn = db()
+    role = _erp_role()
+    me = None
+    if role == "staff":
+        emp = _rewards_caller_employee(conn)
+        if emp:
+            me = _rewards_employee_summary(conn, emp["id"])
+    employees = None
+    pending = None
+    if role == "admin":
+        employees = []
+        for r in conn.execute(
+                "SELECT id FROM erp_hr_employees WHERE active = 1"
+                " ORDER BY name ASC").fetchall():
+            s = _rewards_employee_summary(conn, r["id"])
+            employees.append({"employee_id": s["employee"]["id"],
+                              "name": s["employee"]["name"],
+                              "role": s["employee"]["role"],
+                              "department": s["employee"]["department"],
+                              "work_site": s["employee"]["work_site"],
+                              "balance": s["balance"],
+                              "lifetime": s["lifetime"],
+                              "tier": s["tier"]["name"],
+                              "badges": len(s["badges"])})
+        pending = conn.execute(
+            "SELECT r.*, e.name AS employee_name FROM erp_rewards_redemptions r"
+            " LEFT JOIN erp_hr_employees e ON e.id = r.employee_id"
+            " WHERE r.status = 'requested' ORDER BY r.id ASC").fetchall()
+        pending = [dict(p) for p in pending]
+    cap = _rewards_giftcard_cap_cents(conn)
+    spent = _rewards_giftcard_spent_cents(conn)
+    out = {
+        "me": me,
+        "leaderboard": _rewards_leaderboard(conn),
+        "tiers": _rewards_tiers(conn),
+        "catalog": _rewards_catalog_all(conn),
+        "earning_rules": _rewards_earning_rules(conn),
+        "badges": _rewards_badges(conn),
+        "employees": employees,
+        "pending_redemptions": pending,
+        "giftcard_monthly_cap_cents": cap,
+        "giftcard_spent_this_month_cents": spent,
+    }
+    conn.close()
+    return jsonify(out)
+
+
+@app.get("/api/erp/rewards/me")
+def erp_rewards_me():
+    """The caller's own rewards picture for My HR: balance, tier and
+    progress, badges, award history, my redemptions, the catalog, the
+    leaderboard. Never names another employee. Gated by _require_erp()
+    like /api/erp/hr/me -- every employee sees their own Pops without
+    a grant; the perm gates the admin console and Poppy, not self-service."""
+    _, err = _require_erp()
+    if err:
+        return err
+    conn = db()
+    emp = _rewards_caller_employee(conn)
+    if not emp:
+        conn.close()
+        return jsonify(error="no HR record is linked to your login"), 404
+    summary = _rewards_employee_summary(conn, emp["id"])
+    mine = conn.execute(
+        "SELECT * FROM erp_rewards_redemptions WHERE employee_id = ?"
+        " ORDER BY id DESC LIMIT 20", (emp["id"],)).fetchall()
+    out = dict(summary)
+    out["redemptions"] = [dict(r) for r in mine]
+    out["catalog"] = _rewards_catalog(conn)
+    out["tiers"] = _rewards_tiers(conn)
+    out["leaderboard"] = _rewards_leaderboard(conn, 20)
+    out["giftcard_monthly_cap_cents"] = _rewards_giftcard_cap_cents(conn)
+    out["giftcard_spent_this_month_cents"] = _rewards_giftcard_spent_cents(conn)
+    conn.close()
+    return jsonify(out)
+
+
+@app.get("/api/erp/rewards/leaderboard")
+def erp_rewards_leaderboard_api():
+    """Everyone visible, ranked by lifetime Pops (user decision Dec 1).
+    Any ERP user -- the board is shared, not gated by a grant."""
+    _, err = _require_erp()
+    if err:
+        return err
+    conn = db()
+    out = _rewards_leaderboard(conn)
+    conn.close()
+    return jsonify(leaderboard=out, count=len(out))
+
+
+@app.post("/api/erp/rewards/award")
+def erp_rewards_award():
+    """Manager award: a manager (rewards.award) or admin awards Pops
+    to an employee for one earning action. Posts immediately; the
+    amount comes from the earning rule, never from the request."""
+    actor, err = _erp_check_perm("rewards.award")
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    conn = db()
+    try:
+        employee_id = int(data.get("employee_id"))
+    except (TypeError, ValueError):
+        conn.close()
+        return jsonify(error="employee_id must be an employee id"), 400
+    emp = _rewards_employee_row(conn, employee_id)
+    if not emp:
+        conn.close()
+        return jsonify(error="employee not found"), 404
+    if not emp["active"]:
+        conn.close()
+        return jsonify(error="employee is inactive"), 400
+    action_key = (data.get("action_key") or "").strip()
+    rule = _rewards_rule(conn, action_key) if action_key else None
+    if not rule or not rule["active"]:
+        conn.close()
+        return jsonify(error="unknown or inactive earning action"), 400
+    ok, why = _rewards_rule_scope_ok(conn, rule, emp)
+    if not ok:
+        conn.close()
+        return jsonify(error=why), 400
+    note = (data.get("note") or "").strip()
+    if len(note) > 500:
+        conn.close()
+        return jsonify(error="note must be 500 characters or fewer"), 400
+    caller = _rewards_caller_employee(conn)
+    _rewards_award(conn, employee_id, int(rule["pops"]), "manager",
+                   action_key, "", note,
+                   caller["id"] if caller else None, actor)
+    summary = _rewards_employee_summary(conn, employee_id)
+    conn.commit()
+    conn.close()
+    return jsonify(ok=True, awarded=int(rule["pops"]), balance=summary["balance"],
+                   lifetime=summary["lifetime"], tier=summary["tier"]["name"]), 201
+
+
+@app.post("/api/erp/rewards/shout-out")
+def erp_rewards_shout_out():
+    """Peer shout-out: any staff member gives a peer 10 Pops with a
+    reason. Auto-posts immediately (user decision Dec 1 -- no manager
+    approval). Never to yourself. Any ERP user -- shouting out a peer
+    needs no grant."""
+    actor, err = _require_erp()
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    conn = db()
+    caller = _rewards_caller_employee(conn)
+    if not caller:
+        conn.close()
+        return jsonify(error="no HR record is linked to your login"), 404
+    try:
+        to_id = int(data.get("to_employee_id"))
+    except (TypeError, ValueError):
+        conn.close()
+        return jsonify(error="to_employee_id must be an employee id"), 400
+    if to_id == caller["id"]:
+        conn.close()
+        return jsonify(error="you cannot give yourself a shout-out"), 400
+    emp = _rewards_employee_row(conn, to_id)
+    if not emp:
+        conn.close()
+        return jsonify(error="employee not found"), 404
+    if not emp["active"]:
+        conn.close()
+        return jsonify(error="employee is inactive"), 400
+    note = (data.get("note") or "").strip()
+    if not note:
+        conn.close()
+        return jsonify(error="a reason is required"), 400
+    if len(note) > 500:
+        conn.close()
+        return jsonify(error="note must be 500 characters or fewer"), 400
+    rule = _rewards_rule(conn, "peer_shoutout")
+    if not rule or not rule["active"]:
+        conn.close()
+        return jsonify(error="peer shout-outs are not enabled"), 400
+    _rewards_award(conn, to_id, int(rule["pops"]), "peer", "peer_shoutout",
+                   "", note, caller["id"], actor)
+    summary = _rewards_employee_summary(conn, to_id)
+    conn.commit()
+    conn.close()
+    return jsonify(ok=True, awarded=int(rule["pops"]), to=emp["name"],
+                   balance=summary["balance"]), 201
+
+
+@app.post("/api/erp/rewards/adjust")
+def erp_rewards_adjust():
+    """Admin correction: a signed Pops adjustment with a required
+    reason. Negative rows claw back an error; the ledger stays
+    append-only -- nothing is edited or deleted."""
+    actor, err = _erp_check_perm("rewards.manage")
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    conn = db()
+    try:
+        employee_id = int(data.get("employee_id"))
+    except (TypeError, ValueError):
+        conn.close()
+        return jsonify(error="employee_id must be an employee id"), 400
+    emp = _rewards_employee_row(conn, employee_id)
+    if not emp:
+        conn.close()
+        return jsonify(error="employee not found"), 404
+    pops, e = _rewards_int_field(data, "pops", -10000, 10000)
+    if e:
+        conn.close()
+        return jsonify(error=e), 400
+    if pops == 0:
+        conn.close()
+        return jsonify(error="pops must not be zero"), 400
+    reason = (data.get("reason") or "").strip()
+    if not reason:
+        conn.close()
+        return jsonify(error="a reason is required"), 400
+    if len(reason) > 500:
+        conn.close()
+        return jsonify(error="reason must be 500 characters or fewer"), 400
+    _rewards_award(conn, employee_id, pops, "admin", "admin_adjustment",
+                   "", reason, None, actor)
+    summary = _rewards_employee_summary(conn, employee_id)
+    conn.commit()
+    conn.close()
+    return jsonify(ok=True, adjusted=pops, balance=summary["balance"]), 201
+
+
+@app.post("/api/erp/rewards/redeem")
+def erp_rewards_redeem():
+    """Redeem Pops from the catalog. The redemption is a request, never
+    an automatic payout: popcorn mints a store-checkout reward code,
+    merch and gift cards mint a claim code shown to DJ/Matt, time off
+    and shift picks become requests a manager fulfills. Gift cards are
+    Pop-A-Licious gift cards, company-funded, capped at $50 face value
+    per calendar month across all staff. Self-service: any employee
+    redeems their own Pops, no grant needed (like /me and shout-out)."""
+    actor, err = _require_erp()
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    conn = db()
+    emp = _rewards_caller_employee(conn)
+    if not emp:
+        conn.close()
+        return jsonify(error="no HR record is linked to your login"), 404
+    reward_key = (data.get("reward_key") or "").strip()
+    row = conn.execute(
+        "SELECT * FROM erp_rewards_catalog WHERE reward_key = ?",
+        (reward_key,)).fetchone()
+    if not row or not row["active"]:
+        conn.close()
+        return jsonify(error="unknown or inactive reward"), 400
+    reward = dict(row)
+    balance = _rewards_balance(conn, emp["id"])
+    if balance < int(reward["pops"]):
+        conn.close()
+        return jsonify(error="not enough Pops (have %d, need %d)"
+                       % (balance, int(reward["pops"]))), 402
+    choice = (data.get("gift_card_choice") or "").strip()[:80]
+    if reward["kind"] == "giftcard":
+        if not choice:
+            conn.close()
+            return jsonify(error="please choose which gift card you want"), 400
+        # Visa prepaid cards start at $25 and DoorDash digital cards
+        # start at $15 -- neither is available for the $10 reward
+        # (same limits as the staff-Kernel gift cards).
+        if int(reward["amount_cents"]) < 2500 and "visa" in choice.lower():
+            conn.close()
+            return jsonify(error="Visa prepaid cards start at $25 -- please pick"
+                           " another gift card for the $10 reward"), 400
+        if int(reward["amount_cents"]) < 1500 and "doordash" in choice.lower():
+            conn.close()
+            return jsonify(error="DoorDash gift cards start at $15 -- please pick"
+                           " another gift card for the $10 reward"), 400
+        cap = _rewards_giftcard_cap_cents(conn)
+        spent = _rewards_giftcard_spent_cents(conn)
+        if spent + int(reward["amount_cents"]) > cap:
+            conn.close()
+            return jsonify(error="the gift-card budget for this month is used up"
+                           " ($%.2f of $%.2f already requested)"
+                           % (spent / 100.0, cap / 100.0)), 409
+    now = datetime.now(timezone.utc).isoformat()
+    kind = reward["kind"]
+    if kind == "giftcard":
+        code = "GC-" + secrets.token_hex(3).upper()
+    elif kind == "merch":
+        code = "MERCH-" + secrets.token_hex(3).upper()
+    elif kind == "popcorn":
+        code = _new_reward_code()
+    else:
+        code = ""
+    cur = conn.execute(
+        "INSERT INTO erp_rewards_redemptions (employee_id, reward_key,"
+        " pops_spent, amount_cents, status, claim_code, gift_card_choice,"
+        " note, created_at) VALUES (?, ?, ?, ?, 'requested', ?, ?, ?, ?)",
+        (emp["id"], reward_key, int(reward["pops"]),
+         int(reward["amount_cents"]), code, choice,
+         (data.get("note") or "").strip()[:500], now))
+    rid = cur.lastrowid
+    _rewards_award(conn, emp["id"], -int(reward["pops"]), "redemption",
+                   reward_key, str(rid), "Redeemed: %s" % reward["label"],
+                   None, actor)
+    if kind == "popcorn":
+        # The code works in the store checkout like a customer reward.
+        # free_bag_friend is still one free bag at the till. The
+        # loyalty_rewards row is stamped with the caller's staff login
+        # (0 when there is none -- the column is NOT NULL DEFAULT 0,
+        # so NULL is never written).
+        ctype = {"free_bag": "free_bag", "free_bag_friend": "free_bag",
+                 "free_3pack": "free_3pack", "free_6pack": "free_6pack"}.get(
+                     reward_key, "free_bag")
+        _, _redeem_staff_id = _erp_loyalty_actor_staff_id(conn)
+        conn.execute(
+            "INSERT INTO loyalty_rewards (user_id, reward_type, code,"
+            " kernels_spent, created_at, staff_id)"
+            " VALUES (0, ?, ?, ?, ?, ?)",
+            (ctype, code, int(reward["pops"]), now,
+             int(_redeem_staff_id or 0)))
+    _erp_staff_audit(conn, actor, "rewards.redeemed", "rewards_redemption",
+                     rid, "%s for employee %d (%d Pops)"
+                     % (reward_key, emp["id"], int(reward["pops"])))
+    conn.commit()
+    new_balance = _rewards_balance(conn, emp["id"])
+    conn.close()
+    detail = {"ok": True, "redemption_id": rid, "label": reward["label"],
+              "balance": new_balance, "kind": kind}
+    if code:
+        detail["claim_code"] = code
+        if kind == "giftcard":
+            detail["note"] = ("Show this claim code to DJ or Matt to receive your"
+                              " %s -- %s." % (reward["label"], choice))
+        elif kind == "merch":
+            detail["note"] = ("Show this claim code to DJ or Matt to pick your"
+                              " merch item.")
+        else:
+            detail["note"] = "Use this code in the store checkout discount field."
+    else:
+        detail["note"] = ("Requested -- a manager fulfills it. Time off is"
+                          " approved under the usual HR-09 rules; it never"
+                          " posts automatically.")
+    return jsonify(**detail), 201
+
+
+@app.post("/api/erp/rewards/redemptions/<int:redemption_id>/fulfill")
+def erp_rewards_redemption_fulfill(redemption_id):
+    """Admin marks a redemption fulfilled (the item / gift card / time
+    off was handed over or approved). Requested only."""
+    actor, err = _erp_check_perm("rewards.manage")
+    if err:
+        return err
+    conn = db()
+    row = conn.execute("SELECT * FROM erp_rewards_redemptions WHERE id = ?",
+                       (redemption_id,)).fetchone()
+    if not row:
+        conn.close()
+        return jsonify(error="redemption not found"), 404
+    if row["status"] != "requested":
+        conn.close()
+        return jsonify(error="redemption is %s, not requested" % row["status"]), 400
+    now = datetime.now(timezone.utc).isoformat()
+    conn.execute("UPDATE erp_rewards_redemptions SET status = 'fulfilled',"
+                 " fulfilled_by = ?, fulfilled_at = ? WHERE id = ?",
+                 (actor, now, redemption_id))
+    _erp_staff_audit(conn, actor, "rewards.fulfilled", "rewards_redemption",
+                     redemption_id, row["reward_key"])
+    conn.commit()
+    conn.close()
+    return jsonify(ok=True)
+
+
+@app.post("/api/erp/rewards/redemptions/<int:redemption_id>/cancel")
+def erp_rewards_redemption_cancel(redemption_id):
+    """Cancel a requested redemption: the Pops come back as a reversing
+    ledger row (the original debit is never edited). The owner or an
+    admin may cancel. Self-service: any employee may cancel their own
+    redemption, no grant needed (like /me and shout-out)."""
+    actor, err = _require_erp()
+    if err:
+        return err
+    conn = db()
+    row = conn.execute("SELECT * FROM erp_rewards_redemptions WHERE id = ?",
+                       (redemption_id,)).fetchone()
+    if not row:
+        conn.close()
+        return jsonify(error="redemption not found"), 404
+    if row["status"] != "requested":
+        conn.close()
+        return jsonify(error="redemption is %s, not requested" % row["status"]), 400
+    role = _erp_role()
+    if role != "admin":
+        emp = _rewards_caller_employee(conn)
+        if not emp or int(emp["id"]) != int(row["employee_id"]):
+            conn.close()
+            return jsonify(error="you can only cancel your own redemption"), 403
+    now = datetime.now(timezone.utc).isoformat()
+    conn.execute("UPDATE erp_rewards_redemptions SET status = 'cancelled'"
+                 " WHERE id = ?", (redemption_id,))
+    _rewards_award(conn, int(row["employee_id"]), int(row["pops_spent"]),
+                   "redemption_reversal", row["reward_key"], str(redemption_id),
+                   "Redemption cancelled: %s" % row["reward_key"], None, actor)
+    _erp_staff_audit(conn, actor, "rewards.cancelled", "rewards_redemption",
+                     redemption_id, row["reward_key"])
+    conn.commit()
+    conn.close()
+    return jsonify(ok=True)
+
+
+@app.post("/api/erp/rewards/anniversary-run")
+def erp_rewards_anniversary_run():
+    """Admin sweep: award work-anniversary Pops to every active
+    employee whose anniversary falls due. The staff-login hook covers
+    staff who sign in; this sweep covers founders (admin logins, no
+    staff row) and anyone who rarely logs in. Idempotent per year."""
+    actor, err = _erp_check_perm("rewards.manage")
+    if err:
+        return err
+    conn = db()
+    awarded = 0
+    for r in conn.execute(
+            "SELECT id FROM erp_hr_employees WHERE active = 1").fetchall():
+        before = _rewards_balance(conn, r["id"])
+        _rewards_auto_anniversary(conn, r["id"], actor)
+        if _rewards_balance(conn, r["id"]) != before:
+            awarded += 1
+    conn.commit()
+    conn.close()
+    return jsonify(ok=True, awarded=awarded)
+
+
+# --- Rewards program admin: tiers ---
+
+@app.get("/api/erp/rewards/tiers")
+def erp_rewards_tiers_api():
+    # Program definitions are public inside the ERP -- every employee
+    # reads the tiers in My HR. Writes need rewards.manage.
+    _, err = _require_erp()
+    if err:
+        return err
+    conn = db()
+    rows = conn.execute(
+        "SELECT * FROM erp_rewards_tiers ORDER BY min_lifetime_pops ASC, id ASC").fetchall()
+    counts = _rewards_tier_member_counts(conn)
+    conn.close()
+    return jsonify(tiers=[dict(r, member_count=counts.get(int(r["id"]), 0))
+                          for r in rows], count=len(rows))
+
+
+@app.post("/api/erp/rewards/tiers")
+def erp_rewards_tier_create():
+    actor, err = _erp_check_perm("rewards.manage")
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    name = data.get("name") or ""
+    if not isinstance(name, str) or not name.strip():
+        return jsonify(error="name is required"), 400
+    name = name.strip()
+    min_pops, e = _rewards_int_field(data, "min_lifetime_pops", 0)
+    if e:
+        return jsonify(error=e), 400
+    perks = (data.get("perks") or "").strip()
+    if len(perks) > 1000:
+        return jsonify(error="perks must be 1000 characters or fewer"), 400
+    active, e = _rewards_active_field(data)
+    if e:
+        return jsonify(error=e), 400
+    conn = db()
+    if conn.execute("SELECT id FROM erp_rewards_tiers WHERE lower(name) = lower(?)",
+                    (name,)).fetchone():
+        conn.close()
+        return jsonify(error="a tier with that name already exists"), 409
+    if not _rewards_tier_thresholds_ok(conn, None, min_pops):
+        conn.close()
+        return jsonify(error="tier thresholds must be strictly increasing"), 400
+    if not _rewards_tier_has_base(conn, None, min_pops):
+        conn.close()
+        return jsonify(error="at least one tier must start at 0 Pops"), 400
+    now = datetime.now(timezone.utc).isoformat()
+    try:
+        cur = conn.execute(
+            "INSERT INTO erp_rewards_tiers (name, min_lifetime_pops, perks,"
+            " active, created_by, created_at, updated_by, updated_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (name, min_pops, perks, active, actor, now, actor, now))
+    except sqlite3.IntegrityError:
+        conn.close()
+        return jsonify(error="a tier with that name already exists"), 409
+    tid = cur.lastrowid
+    _erp_staff_audit(conn, actor, "rewards.tier_created", "rewards_tier",
+                     tid, name)
+    conn.commit()
+    conn.close()
+    return jsonify(ok=True, tier_id=tid), 201
+
+
+@app.post("/api/erp/rewards/tiers/<int:tier_id>/update")
+def erp_rewards_tier_update(tier_id):
+    actor, err = _erp_check_perm("rewards.manage")
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    conn = db()
+    row = conn.execute("SELECT * FROM erp_rewards_tiers WHERE id = ?",
+                       (tier_id,)).fetchone()
+    if not row:
+        conn.close()
+        return jsonify(error="tier not found"), 404
+    name = row["name"]
+    if "name" in data:
+        name = data.get("name") or ""
+        if not isinstance(name, str) or not name.strip():
+            conn.close()
+            return jsonify(error="name is required"), 400
+        name = name.strip()
+        if conn.execute("SELECT id FROM erp_rewards_tiers"
+                        " WHERE lower(name) = lower(?) AND id != ?",
+                        (name, tier_id)).fetchone():
+            conn.close()
+            return jsonify(error="a tier with that name already exists"), 409
+    min_pops = int(row["min_lifetime_pops"])
+    if "min_lifetime_pops" in data:
+        min_pops, e = _rewards_int_field(data, "min_lifetime_pops", 0)
+        if e:
+            conn.close()
+            return jsonify(error=e), 400
+    perks = row["perks"]
+    if "perks" in data:
+        perks = (data.get("perks") or "").strip()
+        if len(perks) > 1000:
+            conn.close()
+            return jsonify(error="perks must be 1000 characters or fewer"), 400
+    active = int(row["active"])
+    if "active" in data:
+        active, e = _rewards_active_field(data)
+        if e:
+            conn.close()
+            return jsonify(error=e), 400
+    if not _rewards_tier_thresholds_ok(conn, tier_id, min_pops):
+        conn.close()
+        return jsonify(error="tier thresholds must be strictly increasing"), 400
+    if not _rewards_tier_has_base(conn, tier_id, min_pops):
+        conn.close()
+        return jsonify(error="at least one tier must start at 0 Pops"), 400
+    now = datetime.now(timezone.utc).isoformat()
+    conn.execute("UPDATE erp_rewards_tiers SET name = ?, min_lifetime_pops = ?,"
+                 " perks = ?, active = ?, updated_by = ?, updated_at = ?"
+                 " WHERE id = ?",
+                 (name, min_pops, perks, active, actor, now, tier_id))
+    _erp_staff_audit(conn, actor, "rewards.tier_updated", "rewards_tier",
+                     tier_id, name)
+    conn.commit()
+    conn.close()
+    return jsonify(ok=True)
+
+
+@app.delete("/api/erp/rewards/tiers/<int:tier_id>")
+def erp_rewards_tier_delete(tier_id):
+    actor, err = _erp_check_perm("rewards.manage")
+    if err:
+        return err
+    conn = db()
+    row = conn.execute("SELECT * FROM erp_rewards_tiers WHERE id = ?",
+                       (tier_id,)).fetchone()
+    if not row:
+        conn.close()
+        return jsonify(error="tier not found"), 404
+    if int(row["min_lifetime_pops"]) == 0:
+        conn.close()
+        return jsonify(error="the base tier at 0 Pops cannot be deleted"), 409
+    counts = _rewards_tier_member_counts(conn)
+    if counts.get(int(row["id"]), 0):
+        conn.close()
+        return jsonify(error="tier has members in it -- move them out with"
+                       " a threshold change first"), 409
+    conn.execute("DELETE FROM erp_rewards_tiers WHERE id = ?", (tier_id,))
+    _erp_staff_audit(conn, actor, "rewards.tier_deleted", "rewards_tier",
+                     tier_id, row["name"])
+    conn.commit()
+    conn.close()
+    return jsonify(ok=True, deleted=tier_id)
+
+
+# --- Rewards program admin: catalog ---
+
+_REWARDS_CATALOG_KINDS = ("popcorn", "merch", "giftcard", "timeoff",
+                          "shift", "experience")
+
+
+def _rewards_catalog_key_ok(key):
+    return bool(re.match(r"^[a-z0-9_]{2,64}$", key or ""))
+
+
+@app.get("/api/erp/rewards/catalog")
+def erp_rewards_catalog_api():
+    # Same as tiers: the catalog is read by every employee in My HR.
+    _, err = _require_erp()
+    if err:
+        return err
+    conn = db()
+    rows = _rewards_catalog_all(conn)
+    conn.close()
+    return jsonify(rewards=rows, count=len(rows))
+
+
+@app.post("/api/erp/rewards/catalog")
+def erp_rewards_catalog_create():
+    actor, err = _erp_check_perm("rewards.manage")
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    key = (data.get("reward_key") or "").strip()
+    if not _rewards_catalog_key_ok(key):
+        return jsonify(error="reward_key must be 2-64 lowercase letters,"
+                       " digits or underscores"), 400
+    label = data.get("label") or ""
+    if not isinstance(label, str) or not label.strip():
+        return jsonify(error="label is required"), 400
+    label = label.strip()
+    pops, e = _rewards_int_field(data, "pops", 1)
+    if e:
+        return jsonify(error=e), 400
+    kind = (data.get("kind") or "").strip()
+    if kind not in _REWARDS_CATALOG_KINDS:
+        return jsonify(error="kind must be one of: %s"
+                       % ", ".join(_REWARDS_CATALOG_KINDS)), 400
+    amount, e = _rewards_int_field(data, "amount_cents", 0, None, 0)
+    if e:
+        return jsonify(error=e), 400
+    if kind == "giftcard" and amount <= 0:
+        return jsonify(error="a gift-card reward needs its face value"
+                       " in amount_cents"), 400
+    active, e = _rewards_active_field(data)
+    if e:
+        return jsonify(error=e), 400
+    conn = db()
+    if conn.execute("SELECT id FROM erp_rewards_catalog WHERE reward_key = ?",
+                    (key,)).fetchone():
+        conn.close()
+        return jsonify(error="a reward with that key already exists"), 409
+    now = datetime.now(timezone.utc).isoformat()
+    try:
+        cur = conn.execute(
+            "INSERT INTO erp_rewards_catalog (reward_key, label, pops, kind,"
+            " amount_cents, active, created_by, created_at, updated_by, updated_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (key, label, pops, kind, amount, active, actor, now, actor, now))
+    except sqlite3.IntegrityError:
+        conn.close()
+        return jsonify(error="a reward with that key already exists"), 409
+    rid = cur.lastrowid
+    _erp_staff_audit(conn, actor, "rewards.catalog_created",
+                     "rewards_catalog", rid, key)
+    conn.commit()
+    conn.close()
+    return jsonify(ok=True, reward_id=rid), 201
+
+
+@app.post("/api/erp/rewards/catalog/<int:reward_id>/update")
+def erp_rewards_catalog_update(reward_id):
+    actor, err = _erp_check_perm("rewards.manage")
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    conn = db()
+    row = conn.execute("SELECT * FROM erp_rewards_catalog WHERE id = ?",
+                       (reward_id,)).fetchone()
+    if not row:
+        conn.close()
+        return jsonify(error="reward not found"), 404
+    # reward_key is the join key stamped on redemption rows -- it is
+    # never renamed. Label, cost, kind, face value and active are the
+    # editable fields.
+    if "reward_key" in data and (data.get("reward_key") or "").strip() != row["reward_key"]:
+        conn.close()
+        return jsonify(error="reward_key cannot be changed"), 400
+    label = row["label"]
+    if "label" in data:
+        label = data.get("label") or ""
+        if not isinstance(label, str) or not label.strip():
+            conn.close()
+            return jsonify(error="label is required"), 400
+        label = label.strip()
+    pops = int(row["pops"])
+    if "pops" in data:
+        pops, e = _rewards_int_field(data, "pops", 1)
+        if e:
+            conn.close()
+            return jsonify(error=e), 400
+    kind = row["kind"]
+    if "kind" in data:
+        kind = (data.get("kind") or "").strip()
+        if kind not in _REWARDS_CATALOG_KINDS:
+            conn.close()
+            return jsonify(error="kind must be one of: %s"
+                           % ", ".join(_REWARDS_CATALOG_KINDS)), 400
+    amount = int(row["amount_cents"])
+    if "amount_cents" in data:
+        amount, e = _rewards_int_field(data, "amount_cents", 0)
+        if e:
+            conn.close()
+            return jsonify(error=e), 400
+    if kind == "giftcard" and amount <= 0:
+        conn.close()
+        return jsonify(error="a gift-card reward needs its face value"
+                       " in amount_cents"), 400
+    active = int(row["active"])
+    if "active" in data:
+        active, e = _rewards_active_field(data)
+        if e:
+            conn.close()
+            return jsonify(error=e), 400
+    now = datetime.now(timezone.utc).isoformat()
+    conn.execute("UPDATE erp_rewards_catalog SET label = ?, pops = ?,"
+                 " kind = ?, amount_cents = ?, active = ?, updated_by = ?,"
+                 " updated_at = ? WHERE id = ?",
+                 (label, pops, kind, amount, active, actor, now, reward_id))
+    _erp_staff_audit(conn, actor, "rewards.catalog_updated",
+                     "rewards_catalog", reward_id, row["reward_key"])
+    conn.commit()
+    conn.close()
+    return jsonify(ok=True)
+
+
+@app.delete("/api/erp/rewards/catalog/<int:reward_id>")
+def erp_rewards_catalog_delete(reward_id):
+    actor, err = _erp_check_perm("rewards.manage")
+    if err:
+        return err
+    conn = db()
+    row = conn.execute("SELECT * FROM erp_rewards_catalog WHERE id = ?",
+                       (reward_id,)).fetchone()
+    if not row:
+        conn.close()
+        return jsonify(error="reward not found"), 404
+    if conn.execute("SELECT 1 FROM erp_rewards_redemptions"
+                    " WHERE reward_key = ? LIMIT 1",
+                    (row["reward_key"],)).fetchone():
+        conn.close()
+        return jsonify(error="reward has redemptions -- deactivate it"
+                       " instead of deleting it"), 409
+    conn.execute("DELETE FROM erp_rewards_catalog WHERE id = ?", (reward_id,))
+    _erp_staff_audit(conn, actor, "rewards.catalog_deleted",
+                     "rewards_catalog", reward_id, row["reward_key"])
+    conn.commit()
+    conn.close()
+    return jsonify(ok=True, deleted=reward_id)
+
+
+# --- Rewards program admin: earning rules, badges, settings ---
+
+@app.get("/api/erp/rewards/earning-rules")
+def erp_rewards_earning_rules_api():
+    # Same as tiers: the earning rules are read by every employee.
+    _, err = _require_erp()
+    if err:
+        return err
+    conn = db()
+    rows = conn.execute(
+        "SELECT * FROM erp_rewards_earning_rules ORDER BY label ASC").fetchall()
+    conn.close()
+    return jsonify(rules=[dict(r) for r in rows], count=len(rows))
+
+
+@app.post("/api/erp/rewards/earning-rules")
+def erp_rewards_earning_rule_create():
+    actor, err = _erp_check_perm("rewards.manage")
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    key = (data.get("action_key") or "").strip()
+    if not _rewards_catalog_key_ok(key):
+        return jsonify(error="action_key must be 2-64 lowercase letters,"
+                       " digits or underscores"), 400
+    label = data.get("label") or ""
+    if not isinstance(label, str) or not label.strip():
+        return jsonify(error="label is required"), 400
+    label = label.strip()
+    pops, e = _rewards_int_field(data, "pops", 1)
+    if e:
+        return jsonify(error=e), 400
+    active, e = _rewards_active_field(data)
+    if e:
+        return jsonify(error=e), 400
+    conn = db()
+    role_id = None
+    if data.get("scope_role_id") not in (None, "", 0):
+        try:
+            role_id = int(data.get("scope_role_id"))
+        except (TypeError, ValueError):
+            conn.close()
+            return jsonify(error="scope_role_id must be a job role id"), 400
+        if not conn.execute("SELECT id FROM erp_hr_roles WHERE id = ?",
+                            (role_id,)).fetchone():
+            conn.close()
+            return jsonify(error="job role not found"), 404
+    site = (data.get("scope_site") or "").strip()
+    if site not in ("", "store", "corporate", "warehouse"):
+        conn.close()
+        return jsonify(error="scope_site must be store, corporate or warehouse"), 400
+    dept = (data.get("scope_department") or "").strip()[:80]
+    if conn.execute("SELECT id FROM erp_rewards_earning_rules WHERE action_key = ?",
+                    (key,)).fetchone():
+        conn.close()
+        return jsonify(error="an earning rule with that key already exists"), 409
+    now = datetime.now(timezone.utc).isoformat()
+    try:
+        cur = conn.execute(
+            "INSERT INTO erp_rewards_earning_rules (action_key, label, pops,"
+            " scope_role_id, scope_site, scope_department, requires_approval,"
+            " active, created_by, created_at, updated_by, updated_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)",
+            (key, label, pops, role_id, site, dept, active, actor, now,
+             actor, now))
+    except sqlite3.IntegrityError:
+        conn.close()
+        return jsonify(error="an earning rule with that key already exists"), 409
+    rid = cur.lastrowid
+    _erp_staff_audit(conn, actor, "rewards.rule_created",
+                     "rewards_earning_rule", rid, key)
+    conn.commit()
+    conn.close()
+    return jsonify(ok=True, rule_id=rid), 201
+
+
+@app.post("/api/erp/rewards/earning-rules/<int:rule_id>/update")
+def erp_rewards_earning_rule_update(rule_id):
+    actor, err = _erp_check_perm("rewards.manage")
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    conn = db()
+    row = conn.execute("SELECT * FROM erp_rewards_earning_rules WHERE id = ?",
+                       (rule_id,)).fetchone()
+    if not row:
+        conn.close()
+        return jsonify(error="earning rule not found"), 404
+    if "action_key" in data and (data.get("action_key") or "").strip() != row["action_key"]:
+        conn.close()
+        return jsonify(error="action_key cannot be changed"), 400
+    label = row["label"]
+    if "label" in data:
+        label = data.get("label") or ""
+        if not isinstance(label, str) or not label.strip():
+            conn.close()
+            return jsonify(error="label is required"), 400
+        label = label.strip()
+    pops = int(row["pops"])
+    if "pops" in data:
+        pops, e = _rewards_int_field(data, "pops", 1)
+        if e:
+            conn.close()
+            return jsonify(error=e), 400
+    role_id = row["scope_role_id"]
+    if "scope_role_id" in data:
+        if data.get("scope_role_id") in (None, "", 0):
+            role_id = None
+        else:
+            try:
+                role_id = int(data.get("scope_role_id"))
+            except (TypeError, ValueError):
+                conn.close()
+                return jsonify(error="scope_role_id must be a job role id"), 400
+            if not conn.execute("SELECT id FROM erp_hr_roles WHERE id = ?",
+                                (role_id,)).fetchone():
+                conn.close()
+                return jsonify(error="job role not found"), 404
+    site = row["scope_site"]
+    if "scope_site" in data:
+        site = (data.get("scope_site") or "").strip()
+        if site not in ("", "store", "corporate", "warehouse"):
+            conn.close()
+            return jsonify(error="scope_site must be store, corporate or warehouse"), 400
+    dept = row["scope_department"]
+    if "scope_department" in data:
+        dept = (data.get("scope_department") or "").strip()[:80]
+    active = int(row["active"])
+    if "active" in data:
+        active, e = _rewards_active_field(data)
+        if e:
+            conn.close()
+            return jsonify(error=e), 400
+    now = datetime.now(timezone.utc).isoformat()
+    conn.execute("UPDATE erp_rewards_earning_rules SET label = ?, pops = ?,"
+                 " scope_role_id = ?, scope_site = ?, scope_department = ?,"
+                 " active = ?, updated_by = ?, updated_at = ? WHERE id = ?",
+                 (label, pops, role_id, site, dept, active, actor, now, rule_id))
+    _erp_staff_audit(conn, actor, "rewards.rule_updated",
+                     "rewards_earning_rule", rule_id, row["action_key"])
+    conn.commit()
+    conn.close()
+    return jsonify(ok=True)
+
+
+@app.get("/api/erp/rewards/badges")
+def erp_rewards_badges_api():
+    # Same as tiers: the badge list is read by every employee.
+    _, err = _require_erp()
+    if err:
+        return err
+    conn = db()
+    rows = conn.execute(
+        "SELECT * FROM erp_rewards_badges ORDER BY id ASC").fetchall()
+    conn.close()
+    return jsonify(badges=[dict(r) for r in rows], count=len(rows))
+
+
+@app.get("/api/erp/rewards/settings")
+def erp_rewards_settings_api():
+    # The cap is read by every employee (My HR shows it next to the
+    # gift-card rewards); changing it needs rewards.manage.
+    _, err = _require_erp()
+    if err:
+        return err
+    conn = db()
+    out = {"giftcard_monthly_cap_cents": _rewards_giftcard_cap_cents(conn)}
+    conn.close()
+    return jsonify(out)
+
+
+@app.post("/api/erp/rewards/settings")
+def erp_rewards_settings_update():
+    """Admin adjusts the gift-card monthly cap (face value, cents)."""
+    actor, err = _erp_check_perm("rewards.manage")
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    if "giftcard_monthly_cap_cents" not in data:
+        return jsonify(error="giftcard_monthly_cap_cents is required"), 400
+    cap, e = _rewards_int_field(data, "giftcard_monthly_cap_cents", 0, 1000000)
+    if e:
+        return jsonify(error=e), 400
+    conn = db()
+    _rewards_settings_set(conn, "giftcard_monthly_cap_cents", cap, actor)
+    _erp_staff_audit(conn, actor, "rewards.settings_updated",
+                     "rewards_settings", 0,
+                     "giftcard_monthly_cap_cents=%d" % cap)
+    conn.commit()
+    conn.close()
+    return jsonify(ok=True, giftcard_monthly_cap_cents=cap)
+
+
 # ---------- Tier downgrade / Kernel expiry rules (Dept 8, SOP 8.32) ----------
 # Wave 3 section 4.2 item 12 (Nov 25, 2026): the mechanism behind
 # "dropping a member a tier after inactivity, or expiring Kernels".
@@ -34071,6 +35738,12 @@ def hr_training_completion_create():
                      "hr_training_completion", row["id"],
                      "recorded %s for employee %d"
                      % (course["title"] or "", employee_id))
+    # Employee rewards (SOP 12.49): recording a completion auto-awards
+    # Pops for the course, plus the path bonus when it finishes a
+    # learning path. Idempotent per course/path -- re-recording never
+    # double-awards. Inside this transaction, so a failed award rolls
+    # the completion back with it.
+    _rewards_auto_training(conn, employee_id, course["id"], actor)
     conn.commit()
     conn.close()
     return jsonify(completion=out), 201
@@ -37607,6 +39280,11 @@ def hr_goal_status(goal_id):
     conn.execute("UPDATE erp_hr_goals SET status = ?, updated_by = ?,"
                  " updated_at = ? WHERE id = ?",
                  (status, actor, now, goal_id))
+    # Employee rewards (SOP 12.49): a goal moving to 'met' auto-awards
+    # Pops. Idempotent per goal -- flipping a goal away and back never
+    # double-awards.
+    if status == "met" and row["status"] != "met":
+        _rewards_auto_goal(conn, goal_id, row["employee_id"], actor)
     _erp_staff_audit(conn, actor, "hr.goal_status_changed", "hr_goal",
                      goal_id, "goal #%d status %s -> %s"
                      % (goal_id, row["status"], status))
@@ -98370,6 +100048,86 @@ def _poppy_section_forms(conn, ctx, words):
     return found
 
 
+def _poppy_section_rewards_balance(conn, ctx, words):
+    """Employee rewards balances. Staff see only their own balance and
+    tier; admins see every employee's. Haystack is name, role,
+    department and tier -- never pay, salary, or bonus data, which the
+    rewards tables do not hold at all."""
+    found = []
+    if ctx["role"] == "staff":
+        if ctx["mine_id"] is None:
+            return found
+        emps = [r for r in conn.execute(
+            "SELECT id, name, role, department, work_site"
+            " FROM erp_hr_employees WHERE id = ?",
+            (ctx["mine_id"],)).fetchall()]
+    else:
+        emps = conn.execute(
+            "SELECT id, name, role, department, work_site"
+            " FROM erp_hr_employees WHERE active = 1"
+            " ORDER BY name ASC").fetchall()
+    for r in emps:
+        row = dict(r)
+        lifetime = _rewards_lifetime(conn, row["id"])
+        balance = _rewards_balance(conn, row["id"])
+        tier = _rewards_tier(conn, lifetime)
+        hay = [row["name"], row["role"], row["department"], tier, "pops",
+               "rewards"]
+        if not _erp_search_match(hay, words):
+            continue
+        found.append((_erp_search_rank(row["name"] or "", tier, words),
+                      -row["id"],
+                      {"type": "rewards-balance", "id": row["id"],
+                       "title": "%s — %s" % (row["name"] or "—", tier),
+                       "subtitle": "%d Pops · %d lifetime · %s"
+                                   % (balance, lifetime,
+                                      row["department"] or ""),
+                       "route": "#/hr",
+                       "open": {"postMap": {"key": "rewardsBalancePostMap",
+                                            "value": row["id"]}}}))
+    return found
+
+
+def _poppy_section_rewards_awards(conn, ctx, words):
+    """Employee rewards award history. Staff see only their own rows;
+    admins see every row with the employee's name. Haystack is the
+    earning action, the note and the employee name."""
+    found = []
+    if ctx["role"] == "staff":
+        if ctx["mine_id"] is None:
+            return found
+        q = ("SELECT l.*, e.name AS employee_name FROM erp_rewards_ledger l"
+             " LEFT JOIN erp_hr_employees e ON e.id = l.employee_id"
+             " WHERE l.employee_id = ? AND l.status = 'approved'"
+             " ORDER BY l.id DESC")
+        rows = conn.execute(q, (ctx["mine_id"],)).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT l.*, e.name AS employee_name FROM erp_rewards_ledger l"
+            " LEFT JOIN erp_hr_employees e ON e.id = l.employee_id"
+            " WHERE l.status = 'approved' ORDER BY l.id DESC").fetchall()
+    for r in rows:
+        row = dict(r)
+        hay = [row["source_key"], row["note"], row["employee_name"],
+               row["source_type"], "pops"]
+        if not _erp_search_match(hay, words):
+            continue
+        found.append((_erp_search_rank(row["source_key"] or "",
+                                      row["employee_name"] or "", words),
+                      -row["id"],
+                      {"type": "rewards-award", "id": row["id"],
+                       "title": "%s%+d Pops — %s"
+                                % (row["employee_name"] or "—",
+                                   int(row["pops"]), row["source_key"]),
+                       "subtitle": "%s · %s"
+                                   % (row["source_type"],
+                                      (row["created_at"] or "")[:10]),
+                       "route": "#/hr",
+                       "open": {"postMap": {"key": "rewardsAwardPostMap",
+                                            "value": row["id"]}}}))
+    return found
+
+
 def _poppy_v1_orders(conn, ctx, words):
     """One of the 9 original Poppy sections, moved verbatim onto
     the registry (Nov 27, 2026 expansion). Behaviour unchanged."""
@@ -100257,6 +102015,14 @@ POPPY_SECTIONS = [
      "primary": "label", "title": "{label} — {street}",
      "subtitle": "{city}, {state} {zip} · {account_name}",
      "route": "#/accounts", "postmap": "wholesaleAddressPostMap"},
+    # --- Employee rewards (Dept 12, SOPs 12.48-12.52) ---
+    # Own-records rule: staff find only their own balance, awards and
+    # badges; managers/admins find the team. Never pay, salary, or
+    # bonus data -- the ledger holds recognition only.
+    {"key": "rewards-balance", "label": "Rewards balances",
+     "gate": "rewards.read", "fn": _poppy_section_rewards_balance},
+    {"key": "rewards-award", "label": "Rewards awards",
+     "gate": "rewards.read", "fn": _poppy_section_rewards_awards},
 ]
 
 
@@ -100312,7 +102078,7 @@ POPPY_SEARCHABLE = {
     'erp_hr_commissions': ['commission'],
     'erp_hr_comp_reviews': ['comp-cycle'],
     'erp_hr_documents': ['hr-document'],
-    'erp_hr_employees': ['employee'],
+    'erp_hr_employees': ['employee', 'rewards-balance'],
     'erp_hr_enrollment_windows': ['enrollment-window'],
     'erp_hr_events': ['hr-event'],
     'erp_hr_form_submissions': ['hr-form-submission'],
@@ -100402,6 +102168,10 @@ POPPY_SEARCHABLE = {
     'erp_reorder_rules': ['reorder-rule'],
     'erp_report_schedules': ['report-schedule'],
     'erp_reports_esg_metrics': ['esg-metric'],
+    'erp_rewards_badges': ['rewards-balance'],
+    'erp_rewards_employee_badges': ['rewards-balance'],
+    'erp_rewards_ledger': ['rewards-balance', 'rewards-award'],
+    'erp_rewards_tiers': ['rewards-balance'],
     'erp_rfqs': ['rfq'],
     'erp_sales_prospects': ['prospect'],
     'erp_sales_quotes': ['sales-quote'],
@@ -100581,6 +102351,10 @@ POPPY_EXCLUDED = {
     'erp_reports_esg_values': 'value rows of an ESG metric',
     'erp_retention_policies': 'config rows',
     'erp_retention_runs': 'audit/log rows, not a findable record',
+    'erp_rewards_catalog': 'program-definition rows; the catalog is managed, not searched',
+    'erp_rewards_earning_rules': 'program-definition rows; earning values are managed, not searched',
+    'erp_rewards_redemptions': 'admin-only request records; staff see their own in My rewards, never via Poppy',
+    'erp_rewards_settings': 'singleton program setting (the gift-card cap), not searchable',
     'erp_rfq_lines': 'line rows of an RFQ',
     'erp_rfq_quotes': 'quote rows of an RFQ',
     'erp_rfq_vendors': 'vendor rows of an RFQ',
@@ -102821,6 +104595,28 @@ assert "erp_hr_learning_paths" not in _ERP_RESET_TABLES, \
     "erp_hr_learning_paths must survive the reset (learning paths)"
 assert "erp_hr_learning_path_steps" not in _ERP_RESET_TABLES, \
     "erp_hr_learning_path_steps must survive the reset (learning paths)"
+# Employee rewards (SOPs 12.48-12.52): the ledger, redemptions and
+# employee badges are people records like the training completions
+# they sit beside -- a wipe must never erase who earned what. The
+# program definitions (tiers, catalog, earning rules, badges,
+# settings) are admin-entered like the loyalty tiers -- a wipe must
+# never erase them either.
+assert "erp_rewards_ledger" not in _ERP_RESET_TABLES, \
+    "erp_rewards_ledger must survive the reset (employee rewards)"
+assert "erp_rewards_redemptions" not in _ERP_RESET_TABLES, \
+    "erp_rewards_redemptions must survive the reset (employee rewards)"
+assert "erp_rewards_employee_badges" not in _ERP_RESET_TABLES, \
+    "erp_rewards_employee_badges must survive the reset (employee rewards)"
+assert "erp_rewards_tiers" not in _ERP_RESET_TABLES, \
+    "erp_rewards_tiers must survive the reset (employee rewards)"
+assert "erp_rewards_catalog" not in _ERP_RESET_TABLES, \
+    "erp_rewards_catalog must survive the reset (employee rewards)"
+assert "erp_rewards_earning_rules" not in _ERP_RESET_TABLES, \
+    "erp_rewards_earning_rules must survive the reset (employee rewards)"
+assert "erp_rewards_badges" not in _ERP_RESET_TABLES, \
+    "erp_rewards_badges must survive the reset (employee rewards)"
+assert "erp_rewards_settings" not in _ERP_RESET_TABLES, \
+    "erp_rewards_settings must survive the reset (employee rewards)"
 # Benefits administration (SOP 12.23): plans, eligibility rules
 # and enrollment windows are people records like the hiring
 # applicants -- a wipe must never erase them.
