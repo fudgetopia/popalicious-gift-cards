@@ -20365,10 +20365,27 @@ function renderErpBatchDetail(body) {
         var revBtn = document.createElement("button");
         revBtn.type = "button";
         revBtn.textContent = "Reverse batch";
+        // Two-tap confirm, same pattern as the job-role delete: the
+        // first tap arms the button and says what will happen; the
+        // second tap runs. No browser confirm dialog — it
+        // auto-dismisses, which would read as a cancel.
+        var revArmed = false, revTimer = null;
         revBtn.addEventListener("click", function () {
-          if (window.confirm("Reverse batch " + b.batch_number + "? Stock will be put back.")) {
-            erpBatchAction(b.id, "reverse", null, "Reversing…");
+          if (!revArmed) {
+            revArmed = true;
+            revBtn.textContent = "Tap again to confirm reverse";
+            revBtn.classList.add("erp-danger-armed");
+            setAdminDetailStatus("Reverse batch " + b.batch_number + "? Stock will be put back. Tap again to confirm, or wait 3 seconds.");
+            revTimer = setTimeout(function () {
+              revArmed = false;
+              revBtn.textContent = "Reverse batch";
+              revBtn.classList.remove("erp-danger-armed");
+            }, 3000);
+            return;
           }
+          clearTimeout(revTimer);
+          revBtn.disabled = true;
+          erpBatchAction(b.id, "reverse", null, "Reversing…");
         });
         actions.appendChild(revBtn);
       }
@@ -32213,11 +32230,30 @@ function renderMktNewsletter(body) {
       }, !erpIsAdmin()));
     }
     if (current.status === "approved" && mktCanNewsWrite()) {
-      row.appendChild(mktBtn("Send now", function () {
+      // Two-tap confirm, same pattern as the job-role delete: the
+      // first tap arms the button and says what will happen; the
+      // second tap runs. No browser confirm dialog — it
+      // auto-dismisses, which would read as a cancel.
+      var sendArmed = false, sendTimer = null;
+      var sendBtn = mktBtn("Send now", function () {
         if (!erpIsAdmin()) { setAdminDetailStatus("Only Matt or DJ can send an issue.", true); return; }
-        if (!window.confirm("Send the " + current.issue_month + " newsletter to " + (current.segment_name ? "segment " + current.segment_name : "the full audience") + "?")) return;
-        erpPost("/api/erp/marketing/newsletters/" + current.id + "/send", current.segment_id ? { segment_id: current.segment_id } : {}).then(loadErpMarketingDetail).catch(function (e) { setAdminDetailStatus(e.message, true); });
-      }, !erpIsAdmin()));
+        if (!sendArmed) {
+          sendArmed = true;
+          sendBtn.textContent = "Tap again to confirm send";
+          sendBtn.classList.add("erp-danger-armed");
+          setAdminDetailStatus("Send the " + current.issue_month + " newsletter to " + (current.segment_name ? "segment " + current.segment_name : "the full audience") + "? Tap again to confirm, or wait 3 seconds.");
+          sendTimer = setTimeout(function () {
+            sendArmed = false;
+            sendBtn.textContent = "Send now";
+            sendBtn.classList.remove("erp-danger-armed");
+          }, 3000);
+          return;
+        }
+        clearTimeout(sendTimer);
+        sendBtn.disabled = true;
+        erpPost("/api/erp/marketing/newsletters/" + current.id + "/send", current.segment_id ? { segment_id: current.segment_id } : {}).then(loadErpMarketingDetail).catch(function (e) { sendBtn.disabled = false; sendArmed = false; sendBtn.textContent = "Send now"; sendBtn.classList.remove("erp-danger-armed"); setAdminDetailStatus(e.message, true); });
+      }, !erpIsAdmin());
+      row.appendChild(sendBtn);
       if (current.scheduled_at) {
         row.appendChild(mktBtn("Cancel schedule", function () {
           if (!erpIsAdmin()) { setAdminDetailStatus("Only Matt or DJ can cancel a scheduled send.", true); return; }
