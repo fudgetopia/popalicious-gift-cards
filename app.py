@@ -3536,6 +3536,10 @@ def init_db():
             decided_at TEXT, payroll_received_by TEXT,
             payroll_date_received TEXT, payroll_first_deposit_date TEXT,
             linked_safety_incident_id INTEGER,
+            office_vendor TEXT NOT NULL DEFAULT '',
+            office_date_requested TEXT NOT NULL DEFAULT '',
+            office_report_reference TEXT NOT NULL DEFAULT '',
+            linked_background_check_id INTEGER,
             data_json TEXT NOT NULL DEFAULT '{}',
             current_version INTEGER NOT NULL DEFAULT 0,
             submitted_at TEXT, ever_submitted INTEGER NOT NULL DEFAULT 0,
@@ -6685,11 +6689,14 @@ def init_db():
         CREATE INDEX IF NOT EXISTS idx_erp_prod_lines ON erp_order_production_lines (order_id);
         """
     )
-    # Digital HR Forms (SOPs 12.40-12.46): seed the form definitions
-    # (idempotent). The instructions are the verbatim packet text,
-    # so the seed can never drift from the packet. A definition is
-    # only inserted when its code is absent; a later version bump is
-    # a code change, not a seed change.
+    # Digital HR Forms (SOPs 12.40-12.46, 12.53-12.56): seed the form
+    # definitions (idempotent). The instructions are the verbatim
+    # packet text, so the seed can never drift from the packet. A
+    # definition is only inserted when its code is absent; when the
+    # code def's version is newer than the stored row (HR-08 v2:
+    # the HR-13 checklist line), the stored instructions + fields
+    # refresh -- submissions pin the version they were filled
+    # against, so old submissions keep their meaning.
     for _d in HR_FORM_DEFS:
         conn.execute(
             "INSERT OR IGNORE INTO erp_hr_form_defs (code, title,"
@@ -6698,6 +6705,36 @@ def init_db():
             (_d["code"], _d["title"], _d["version"], _d["starter"],
              _d["instructions"], json.dumps(_d["fields"]),
              json.dumps(_d["terminal"])))
+    for _d in HR_FORM_DEFS:
+        _stored = conn.execute(
+            "SELECT version FROM erp_hr_form_defs WHERE code = ?",
+            (_d["code"],)).fetchone()
+        if _stored and _stored["version"] < _d["version"]:
+            conn.execute(
+                "UPDATE erp_hr_form_defs SET title = ?, version = ?,"
+                " instructions = ?, fields_json = ?, terminal_json = ?"
+                " WHERE code = ?",
+                (_d["title"], _d["version"], _d["instructions"],
+                 json.dumps(_d["fields"]), json.dumps(_d["terminal"]),
+                 _d["code"]))
+    # HR-13 office-use columns (SOP 12.53): guarded ALTERs for
+    # databases created before this build.
+    _fs_cols = [r["name"] for r in conn.execute(
+        "PRAGMA table_info(erp_hr_form_submissions)").fetchall()]
+    if "office_vendor" not in _fs_cols:
+        conn.execute("ALTER TABLE erp_hr_form_submissions"
+                     " ADD COLUMN office_vendor TEXT NOT NULL DEFAULT ''")
+    if "office_date_requested" not in _fs_cols:
+        conn.execute("ALTER TABLE erp_hr_form_submissions"
+                     " ADD COLUMN office_date_requested TEXT"
+                     " NOT NULL DEFAULT ''")
+    if "office_report_reference" not in _fs_cols:
+        conn.execute("ALTER TABLE erp_hr_form_submissions"
+                     " ADD COLUMN office_report_reference TEXT"
+                     " NOT NULL DEFAULT ''")
+    if "linked_background_check_id" not in _fs_cols:
+        conn.execute("ALTER TABLE erp_hr_form_submissions"
+                     " ADD COLUMN linked_background_check_id INTEGER")
     # Learning paths + catalog (SOP 12.28): category + content link
     # on courses (guarded ALTERs, same pattern as the employee
     # scope columns). Existing courses get category_id NULL (shown
@@ -9527,11 +9564,11 @@ HR_FORM_DEFS = [
     {
         "code": "HR-08",
         "title": "New-Hire Filing Checklist",
-        "version": 1,
+        "version": 2,
         "starter": "admin",
         "terminal": ["complete"],
-        "instructions": 'Form HR-08 - Employer use\nNew-Hire Filing Checklist\n\nEmployee name: ______\nStart date: ______\nPosition: ______\n☐ HR-01 Employment Application - signed | Date done: ______ | Initials: ______\n☐ HR-02 Offer Letter - signed by employee and company | Date done: ______ | Initials: ______\n☐ Form I-9 - Section 1 by day 1, Section 2 within 3 business days (HR-03 tracking page attached) | Date done: ______ | Initials: ______\n☐ Form W-4 - signed and sent to payroll | Date done: ______ | Initials: ______\n☐ Nevada new-hire report filed (within 20 days of hire date) | Date done: ______ | Initials: ______\n☐ HR-04 Employee Information Sheet - completed | Date done: ______ | Initials: ______\n☐ HR-05 Direct Deposit Authorization + voided check (or check issued) | Date done: ______ | Initials: ______\n☐ HR-06 Confidentiality Agreement - signed | Date done: ______ | Initials: ______\n☐ Handbook issued; signed acknowledgment received / ERP Policies acknowledgment recorded | Date done: ______ | Initials: ______\n☐ Food handler card - copy on file, expiration noted (all food-handling roles) | Date done: ______ | Initials: ______\n☐ HR-07 Driving Authorization + license and insurance copies (driving roles only) | Date done: ______ | Initials: ______\n☐ ERP account created; onboarding checklist started; training paths assigned | Date done: ______ | Initials: ______\nFile complete - manager signature: ______\nDate: ______\n',
-        "fields": [{'key': 'employee_name', 'label': 'Employee name', 'type': 'text', 'required': True}, {'key': 'start_date', 'label': 'Start date', 'type': 'date', 'required': True}, {'key': 'position', 'label': 'Position', 'type': 'text', 'required': True}, {'key': 'item_01_application_signed', 'label': 'HR-01 Employment Application - signed', 'type': 'checkitem', 'required': True, 'detail_label': 'Date done', 'detail_type': 'date'}, {'key': 'item_02_offer_letter_signed', 'label': 'HR-02 Offer Letter - signed by employee and company', 'type': 'checkitem', 'required': True, 'detail_label': 'Date done', 'detail_type': 'date'}, {'key': 'item_03_i9', 'label': 'Form I-9 - Section 1 by day 1, Section 2 within 3 business days (HR-03 tracking page attached)', 'type': 'checkitem', 'required': True, 'detail_label': 'Date done', 'detail_type': 'date'}, {'key': 'item_04_w4', 'label': 'Form W-4 - signed and sent to payroll', 'type': 'checkitem', 'required': True, 'detail_label': 'Date done', 'detail_type': 'date'}, {'key': 'item_05_nv_new_hire_report', 'label': 'Nevada new-hire report filed (within 20 days of hire date)', 'type': 'checkitem', 'required': True, 'detail_label': 'Date done', 'detail_type': 'date'}, {'key': 'item_06_info_sheet', 'label': 'HR-04 Employee Information Sheet - completed', 'type': 'checkitem', 'required': True, 'detail_label': 'Date done', 'detail_type': 'date'}, {'key': 'item_07_direct_deposit', 'label': 'HR-05 Direct Deposit Authorization + voided check (or check issued)', 'type': 'checkitem', 'required': True, 'detail_label': 'Date done', 'detail_type': 'date'}, {'key': 'item_08_confidentiality', 'label': 'HR-06 Confidentiality Agreement - signed', 'type': 'checkitem', 'required': True, 'detail_label': 'Date done', 'detail_type': 'date'}, {'key': 'item_09_handbook_issued', 'label': 'Handbook issued; signed acknowledgment received / ERP Policies acknowledgment recorded', 'type': 'checkitem', 'required': True, 'detail_label': 'Date done', 'detail_type': 'date'}, {'key': 'item_10_food_handler_card', 'label': 'Food handler card - copy on file, expiration noted (all food-handling roles)', 'type': 'checkitem', 'required': True, 'detail_label': 'Date done', 'detail_type': 'date'}, {'key': 'item_11_driving', 'label': 'HR-07 Driving Authorization + license and insurance copies (driving roles only)', 'type': 'checkitem', 'required': False, 'detail_label': 'Date done', 'detail_type': 'date'}, {'key': 'item_12_erp_account', 'label': 'ERP account created; onboarding checklist started; training paths assigned', 'type': 'checkitem', 'required': True, 'detail_label': 'Date done', 'detail_type': 'date'}, {'key': 'manager_signature', 'label': 'File complete - manager signature', 'type': 'signature', 'required': False}],
+        "instructions": 'Form HR-08 - Employer use\nNew-Hire Filing Checklist\n\nEmployee name: ______\nStart date: ______\nPosition: ______\n☐ HR-01 Employment Application - signed | Date done: ______ | Initials: ______\n☐ HR-02 Offer Letter - signed by employee and company | Date done: ______ | Initials: ______\n☐ Form I-9 - Section 1 by day 1, Section 2 within 3 business days (HR-03 tracking page attached) | Date done: ______ | Initials: ______\n☐ Form W-4 - signed and sent to payroll | Date done: ______ | Initials: ______\n☐ Nevada new-hire report filed (within 20 days of hire date) | Date done: ______ | Initials: ______\n☐ HR-04 Employee Information Sheet - completed | Date done: ______ | Initials: ______\n☐ HR-05 Direct Deposit Authorization + voided check (or check issued) | Date done: ______ | Initials: ______\n☐ HR-06 Confidentiality Agreement - signed | Date done: ______ | Initials: ______\n☐ Handbook issued; signed acknowledgment received / ERP Policies acknowledgment recorded | Date done: ______ | Initials: ______\n☐ Food handler card - copy on file, expiration noted (all food-handling roles) | Date done: ______ | Initials: ______\n☐ HR-07 Driving Authorization + license and insurance copies (driving roles only) | Date done: ______ | Initials: ______\n☐ ERP account created; onboarding checklist started; training paths assigned | Date done: ______ | Initials: ______\n☐ HR-13 Background-Check Authorization — signed | Date done: ______ | Initials: ______\nFile complete - manager signature: ______\nDate: ______\n',
+        "fields": [{'key': 'employee_name', 'label': 'Employee name', 'type': 'text', 'required': True}, {'key': 'start_date', 'label': 'Start date', 'type': 'date', 'required': True}, {'key': 'position', 'label': 'Position', 'type': 'text', 'required': True}, {'key': 'item_01_application_signed', 'label': 'HR-01 Employment Application - signed', 'type': 'checkitem', 'required': True, 'detail_label': 'Date done', 'detail_type': 'date'}, {'key': 'item_02_offer_letter_signed', 'label': 'HR-02 Offer Letter - signed by employee and company', 'type': 'checkitem', 'required': True, 'detail_label': 'Date done', 'detail_type': 'date'}, {'key': 'item_03_i9', 'label': 'Form I-9 - Section 1 by day 1, Section 2 within 3 business days (HR-03 tracking page attached)', 'type': 'checkitem', 'required': True, 'detail_label': 'Date done', 'detail_type': 'date'}, {'key': 'item_04_w4', 'label': 'Form W-4 - signed and sent to payroll', 'type': 'checkitem', 'required': True, 'detail_label': 'Date done', 'detail_type': 'date'}, {'key': 'item_05_nv_new_hire_report', 'label': 'Nevada new-hire report filed (within 20 days of hire date)', 'type': 'checkitem', 'required': True, 'detail_label': 'Date done', 'detail_type': 'date'}, {'key': 'item_06_info_sheet', 'label': 'HR-04 Employee Information Sheet - completed', 'type': 'checkitem', 'required': True, 'detail_label': 'Date done', 'detail_type': 'date'}, {'key': 'item_07_direct_deposit', 'label': 'HR-05 Direct Deposit Authorization + voided check (or check issued)', 'type': 'checkitem', 'required': True, 'detail_label': 'Date done', 'detail_type': 'date'}, {'key': 'item_08_confidentiality', 'label': 'HR-06 Confidentiality Agreement - signed', 'type': 'checkitem', 'required': True, 'detail_label': 'Date done', 'detail_type': 'date'}, {'key': 'item_09_handbook_issued', 'label': 'Handbook issued; signed acknowledgment received / ERP Policies acknowledgment recorded', 'type': 'checkitem', 'required': True, 'detail_label': 'Date done', 'detail_type': 'date'}, {'key': 'item_10_food_handler_card', 'label': 'Food handler card - copy on file, expiration noted (all food-handling roles)', 'type': 'checkitem', 'required': True, 'detail_label': 'Date done', 'detail_type': 'date'}, {'key': 'item_11_driving', 'label': 'HR-07 Driving Authorization + license and insurance copies (driving roles only)', 'type': 'checkitem', 'required': False, 'detail_label': 'Date done', 'detail_type': 'date'}, {'key': 'item_12_erp_account', 'label': 'ERP account created; onboarding checklist started; training paths assigned', 'type': 'checkitem', 'required': True, 'detail_label': 'Date done', 'detail_type': 'date'}, {'key': 'manager_signature', 'label': 'File complete - manager signature', 'type': 'signature', 'required': False}, {'key': 'item_13_background_check', 'label': 'HR-13 Background-Check Authorization — signed', 'type': 'checkitem', 'required': True, 'detail_label': 'Date done', 'detail_type': 'date'}],
     },
     {
         "code": "HR-09",
@@ -9568,6 +9605,42 @@ HR_FORM_DEFS = [
         "terminal": ["complete"],
         "instructions": 'Form HR-12 - Employer use\nSeparation Checklist\n\nThe ERP offboarding checklist runs the workflow; this signed sheet is the paper record for final pay and property return.\n\nEmployee name: ______\nPosition: ______\nLast day worked: ______\nSeparation type: resignation / termination / layoff / other: ______\nRehire eligible? Y / N: ______\nReason for separation: ______\nFinal pay\n\n☐ Final hours confirmed from timecards in the ERP | Date / amount: ______ | Initials: ______\n☐ Final paycheck amount and date issued (follow Nevada final-pay timing for the separation type) | Date / amount: ______ | Initials: ______\n☐ Accrued PTO handled per the Employee Handbook and ERP balance | Date / amount: ______ | Initials: ______\n☐ Direct deposit authorization closed after final deposit | Date / amount: ______ | Initials: ______\nProperty returned\n\n☐ Keys and access cards / fobs | Returned / N/A: ______ | Initials: ______\n☐ Uniforms and name badge | Returned / N/A: ______ | Initials: ______\n☐ Company devices, tools, and documents (including any recipe material) | Returned / N/A: ______ | Initials: ______\n☐ ERP and system access removed; passwords changed where shared | Returned / N/A: ______ | Initials: ______\nEmployee signature - property returned and final pay received / arranged: ______\nDate: ______\nManager signature: ______\nDate: ______\n',
         "fields": [{'key': 'employee_name', 'label': 'Employee name', 'type': 'text', 'required': True}, {'key': 'position', 'label': 'Position', 'type': 'text', 'required': True}, {'key': 'last_day_worked', 'label': 'Last day worked', 'type': 'date', 'required': True}, {'key': 'separation_type', 'label': 'Separation type', 'type': 'select', 'required': True, 'options': ['resignation', 'termination', 'layoff', 'other']}, {'key': 'rehire_eligible', 'label': 'Rehire eligible?', 'type': 'select', 'required': True, 'options': ['Y', 'N']}, {'key': 'reason_for_separation', 'label': 'Reason for separation', 'type': 'longtext', 'required': True}, {'key': 'pay_hours_confirmed', 'label': 'Final hours confirmed from timecards in the ERP', 'type': 'checkitem', 'required': True, 'detail_label': 'Date / amount', 'detail_type': 'text'}, {'key': 'pay_final_paycheck', 'label': 'Final paycheck amount and date issued (follow Nevada final-pay timing for the separation type)', 'type': 'checkitem', 'required': True, 'detail_label': 'Date / amount', 'detail_type': 'text'}, {'key': 'pay_pto_handled', 'label': 'Accrued PTO handled per the Employee Handbook and ERP balance', 'type': 'checkitem', 'required': True, 'detail_label': 'Date / amount', 'detail_type': 'text'}, {'key': 'pay_direct_deposit_closed', 'label': 'Direct deposit authorization closed after final deposit', 'type': 'checkitem', 'required': True, 'detail_label': 'Date / amount', 'detail_type': 'text'}, {'key': 'prop_keys', 'label': 'Keys and access cards / fobs', 'type': 'checkitem', 'required': True, 'detail_label': 'Returned / N/A', 'detail_type': 'text'}, {'key': 'prop_uniforms', 'label': 'Uniforms and name badge', 'type': 'checkitem', 'required': True, 'detail_label': 'Returned / N/A', 'detail_type': 'text'}, {'key': 'prop_devices', 'label': 'Company devices, tools, and documents (including any recipe material)', 'type': 'checkitem', 'required': True, 'detail_label': 'Returned / N/A', 'detail_type': 'text'}, {'key': 'prop_access_removed', 'label': 'ERP and system access removed; passwords changed where shared', 'type': 'checkitem', 'required': True, 'detail_label': 'Returned / N/A', 'detail_type': 'text'}, {'key': 'employee_signature', 'label': 'Employee signature', 'type': 'signature', 'required': False}, {'key': 'manager_signature', 'label': 'Manager signature', 'type': 'signature', 'required': False}],
+    },
+    {
+        "code": 'HR-13',
+        "title": 'Background-Check Authorization',
+        "version": 1,
+        "starter": 'admin',
+        "terminal": ['signed'],
+        "instructions": 'Form HR-13\nBackground-Check Authorization\n\nThis form is only the authorization for a background check. It does not contain any other employment terms.\n\nPop-A-Licious will obtain a consumer report about me for employment purposes. Federal law requires my written authorization before the company obtains that report.\n\nEmployee name (print): ______\nPosition: ______\nDate of birth: ______\nI authorize Pop-A-Licious to obtain a consumer report about me for employment purposes, and I authorize the company to share my information with the background-check vendor as needed to run the check.\n\nEmployee signature: ______\nDate: ______\nFor office use\n\nBackground-check vendor: ______\nDate check requested: ______\nReport reference: ______\n',
+        "fields": [{'key': 'employee_name', 'label': 'Employee name (print)', 'type': 'text', 'required': True}, {'key': 'position', 'label': 'Position', 'type': 'text', 'required': True}, {'key': 'date_of_birth', 'label': 'Date of birth', 'type': 'date', 'required': True}, {'key': 'employee_signature', 'label': 'Employee signature', 'type': 'signature', 'required': False}, {'key': 'vendor', 'label': 'Background-check vendor', 'type': 'text', 'required': False, 'stage': 'office'}, {'key': 'date_requested', 'label': 'Date check requested', 'type': 'date', 'required': False, 'stage': 'office'}, {'key': 'report_reference', 'label': 'Report reference', 'type': 'text', 'required': False, 'stage': 'office'}, {'key': 'linked_background_check_id', 'label': 'Linked background-check register row (optional)', 'type': 'number', 'required': False, 'stage': 'office'}],
+    },
+    {
+        "code": 'HR-14',
+        "title": 'Pay-Rate Change Notice',
+        "version": 1,
+        "starter": 'admin',
+        "terminal": ['acknowledged'],
+        "instructions": 'Form HR-14\nPay-Rate Change Notice\n\nOne per pay change. The signed copy goes in the personnel file; the employee keeps a copy. This notice records the new rate — it does not change any other term of employment.\n\nEmployee name: ______\nPosition: ______\nDepartment: ______\nCurrent pay rate ($ per hour): ______\nNew pay rate ($ per hour): ______\nEffective date: ______\nReason for the change\n\n☐ Raise ☐ Promotion ☐ Role change ☐ Other: ______\n\nNotes: ______\n______\nEmployee acknowledgement\n\nI have been told my new pay rate above and the date it takes effect. I understand the new rate applies from the effective date shown.\n\nEmployee signature: ______\nDate: ______\nManager signature: ______\nDate: ______\n',
+        "fields": [{'key': 'employee_name', 'label': 'Employee name', 'type': 'text', 'required': True}, {'key': 'position', 'label': 'Position', 'type': 'text', 'required': True}, {'key': 'department', 'label': 'Department', 'type': 'text', 'required': True}, {'key': 'current_rate_cents', 'label': 'Current pay rate ($ per hour)', 'type': 'money', 'required': True}, {'key': 'new_rate_cents', 'label': 'New pay rate ($ per hour)', 'type': 'money', 'required': True}, {'key': 'effective_date', 'label': 'Effective date', 'type': 'date', 'required': True}, {'key': 'reason', 'label': 'Reason for the change', 'type': 'select', 'required': True, 'options': ['raise', 'promotion', 'role change', 'other']}, {'key': 'notes', 'label': 'Notes', 'type': 'longtext', 'required': False}, {'key': 'employee_signature', 'label': 'Employee signature', 'type': 'signature', 'required': False}, {'key': 'manager_signature', 'label': 'Manager signature', 'type': 'signature', 'required': False}],
+    },
+    {
+        "code": 'HR-15',
+        "title": 'Performance Improvement Plan',
+        "version": 1,
+        "starter": 'admin',
+        "terminal": ['decided'],
+        "instructions": "Form HR-15\nPerformance Improvement Plan\n\nFor a performance problem — not misconduct. Discipline for rule-breaking is Form HR-11. Complete one plan per issue, discuss it with the employee in private, and file the signed copy in the personnel file.\n\nEmployee name: ______\nPosition: ______\nDepartment: ______\nManager: ______\nPlan start date: ______\nReview date: ______\nThe performance gap — what is not meeting the standard, and the standard involved\n\n______\n______\nGoals — what must improve, how it will be measured, and by when\n\nGoal 1: ______\nHow it will be measured: ______\nDue date: ______\n\nGoal 2: ______\nHow it will be measured: ______\nDue date: ______\n\nGoal 3: ______\nHow it will be measured: ______\nDue date: ______\n\nSupport the company will provide — training, coaching, or other help\n\n______\nCheck-in dates: ______\nReview\n\nAt the review date, the manager records whether each goal was met.\n\n☐ Goals met — the plan ends\n☐ Goals partly met — the plan is extended to: ______\n☐ Goals not met — next step: ______\n\nIf the goals are not met by the review date, the manager decides the next step, which may include extending the plan, changing the role, or ending employment. That decision is recorded here and discussed with the employee.\n\nEmployee comments (optional)\n\n______\nThe employee's signature confirms this plan was discussed with them. It does not by itself mean the employee agrees with it. If the employee declines to sign, the manager notes that below and has a witness initial.\n\nEmployee signature: ______\nManager signature: ______\nDate: ______\n☐ Employee declined to sign - witness initials: __________\nReview outcome recorded by: ______\nDate: ______\n",
+        "fields": [{'key': 'employee_name', 'label': 'Employee name', 'type': 'text', 'required': True}, {'key': 'position', 'label': 'Position', 'type': 'text', 'required': True}, {'key': 'department', 'label': 'Department', 'type': 'text', 'required': True}, {'key': 'manager', 'label': 'Manager', 'type': 'text', 'required': True}, {'key': 'plan_start_date', 'label': 'Plan start date', 'type': 'date', 'required': True}, {'key': 'review_date', 'label': 'Review date', 'type': 'date', 'required': True}, {'key': 'gap', 'label': 'The performance gap — what is not meeting the standard, and the standard involved', 'type': 'longtext', 'required': True}, {'key': 'goal_1', 'label': 'Goal 1', 'type': 'longtext', 'required': False}, {'key': 'measure_1', 'label': 'Goal 1 — how it will be measured', 'type': 'longtext', 'required': False}, {'key': 'due_1', 'label': 'Goal 1 — due date', 'type': 'date', 'required': False}, {'key': 'goal_2', 'label': 'Goal 2', 'type': 'longtext', 'required': False}, {'key': 'measure_2', 'label': 'Goal 2 — how it will be measured', 'type': 'longtext', 'required': False}, {'key': 'due_2', 'label': 'Goal 2 — due date', 'type': 'date', 'required': False}, {'key': 'goal_3', 'label': 'Goal 3', 'type': 'longtext', 'required': False}, {'key': 'measure_3', 'label': 'Goal 3 — how it will be measured', 'type': 'longtext', 'required': False}, {'key': 'due_3', 'label': 'Goal 3 — due date', 'type': 'date', 'required': False}, {'key': 'support', 'label': 'Support the company will provide — training, coaching, or other help', 'type': 'longtext', 'required': True}, {'key': 'check_in_dates', 'label': 'Check-in dates', 'type': 'date_list', 'required': True}, {'key': 'outcome', 'label': 'Review outcome', 'type': 'select', 'required': False, 'stage': 'review', 'options': ['goals met', 'partly met', 'not met']}, {'key': 'extended_to', 'label': 'Plan extended to', 'type': 'date', 'required': False, 'stage': 'review'}, {'key': 'next_step', 'label': 'Next step', 'type': 'longtext', 'required': False, 'stage': 'review'}, {'key': 'employee_comments', 'label': 'Employee comments (optional)', 'type': 'longtext', 'required': False}, {'key': 'employee_signature', 'label': 'Employee signature', 'type': 'signature', 'required': False}, {'key': 'manager_signature', 'label': 'Manager signature', 'type': 'signature', 'required': False}, {'key': 'declined_to_sign', 'label': 'Employee declined to sign', 'type': 'checkbox', 'required': False}, {'key': 'witness_initials', 'label': 'Witness initials', 'type': 'text', 'required': False}],
+    },
+    {
+        "code": 'HR-16',
+        "title": 'Exit Interview',
+        "version": 1,
+        "starter": 'admin',
+        "terminal": ['complete'],
+        "instructions": 'Form HR-16\nExit Interview\n\nComplete at separation, before the last day when possible. The answers help Pop-A-Licious understand why people leave and what to improve. Rehire eligibility is recorded on Form HR-12, not here.\n\nEmployee name: ______\nPosition: ______\nDepartment: ______\nLast day worked: ______\nInterviewer: ______\nInterview date: ______\nWhat is your main reason for leaving?\n\n______\n______\nWhat worked well here — what should we keep doing?\n\n______\n______\nWhat could we improve — what would you change?\n\n______\n______\nHow was your manager and the support you received?\n\n______\n______\nDid you get the training and tools you needed to do your job?\n\n______\n______\nWould you return to Pop-A-Licious in the future? Y / N: ______\nWould you recommend Pop-A-Licious as a place to work? Y / N: ______\nAnything else you would like us to know?\n\n______\nInterviewer notes\n\n______\nEmployee signature: ______\nDate: ______\nInterviewer signature: ______\nDate: ______\n☐ Employee declined the interview\n',
+        "fields": [{'key': 'employee_name', 'label': 'Employee name', 'type': 'text', 'required': True}, {'key': 'position', 'label': 'Position', 'type': 'text', 'required': True}, {'key': 'department', 'label': 'Department', 'type': 'text', 'required': True}, {'key': 'last_day_worked', 'label': 'Last day worked', 'type': 'date', 'required': True}, {'key': 'interviewer', 'label': 'Interviewer', 'type': 'text', 'required': True}, {'key': 'interview_date', 'label': 'Interview date', 'type': 'date', 'required': True}, {'key': 'reason_leaving', 'label': 'What is your main reason for leaving?', 'type': 'longtext', 'required': False}, {'key': 'what_worked', 'label': 'What worked well here — what should we keep doing?', 'type': 'longtext', 'required': False}, {'key': 'what_improve', 'label': 'What could we improve — what would you change?', 'type': 'longtext', 'required': False}, {'key': 'manager_support', 'label': 'How was your manager and the support you received?', 'type': 'longtext', 'required': False}, {'key': 'training_tools', 'label': 'Did you get the training and tools you needed to do your job?', 'type': 'longtext', 'required': False}, {'key': 'would_return', 'label': 'Would you return to Pop-A-Licious in the future?', 'type': 'select', 'required': False, 'options': ['Y', 'N']}, {'key': 'would_recommend', 'label': 'Would you recommend Pop-A-Licious as a place to work?', 'type': 'select', 'required': False, 'options': ['Y', 'N']}, {'key': 'anything_else', 'label': 'Anything else you would like us to know?', 'type': 'longtext', 'required': False}, {'key': 'interviewer_notes', 'label': 'Interviewer notes', 'type': 'longtext', 'required': False}, {'key': 'employee_signature', 'label': 'Employee signature', 'type': 'signature', 'required': False}, {'key': 'interviewer_signature', 'label': 'Interviewer signature', 'type': 'signature', 'required': False}, {'key': 'declined_interview', 'label': 'Employee declined the interview', 'type': 'checkbox', 'required': False}],
     },
 ]
 
@@ -43394,7 +43467,7 @@ HR_FORM_STATUSES = ("draft", "submitted", "in_review", "sent",
                     "candidate_signed", "approved",
                     "approved_with_changes", "denied", "countersigned",
                     "signed", "verified", "reviewed", "complete",
-                    "declined")
+                    "declined", "acknowledged", "decided")
 # Forms a staff member may start themselves (admin may start any).
 HR_FORM_STAFF_STARTABLE = ("HR-04", "HR-05", "HR-06", "HR-07",
                            "HR-09", "HR-10")
@@ -43402,7 +43475,8 @@ HR_FORM_STAFF_STARTABLE = ("HR-04", "HR-05", "HR-06", "HR-07",
 # (staff-only forms + HR-08/HR-11/HR-12 admin forms). HR-02 is the
 # only form whose subject is a candidate, not an employee.
 HR_FORM_EMPLOYEE_FORMS = ("HR-03", "HR-04", "HR-05", "HR-06", "HR-07",
-                          "HR-08", "HR-09", "HR-10", "HR-11", "HR-12")
+                          "HR-08", "HR-09", "HR-10", "HR-11", "HR-12",
+                          "HR-13", "HR-14", "HR-15", "HR-16")
 # Department values that mark a role as food-handling by default
 # (user decision 6): Production, Event, Store.
 HR_FORM_FOOD_HANDLING_DEPARTMENTS = ("production", "event", "store")
@@ -43413,7 +43487,8 @@ _HR_FORM_SUBMIT_NEXT = {
     "HR-03": "complete", "HR-04": "signed", "HR-05": "in_review",
     "HR-06": "in_review", "HR-07": "in_review", "HR-08": "complete",
     "HR-09": "in_review", "HR-10": "in_review", "HR-11": "in_review",
-    "HR-12": "in_review",
+    "HR-12": "in_review", "HR-13": "in_review", "HR-14": "in_review",
+    "HR-15": "in_review", "HR-16": "in_review",
 }
 # Roles that may sign a form at submit time, by form code.
 # ("employee" = the staff member the form is about; "manager" =
@@ -43423,7 +43498,8 @@ _HR_FORM_SUBMIT_SIGNERS = {
     "HR-06": ("employee",), "HR-07": ("employee",),
     "HR-08": ("manager",), "HR-09": ("employee",),
     "HR-10": ("employee",), "HR-11": ("manager",),
-    "HR-12": ("manager",),
+    "HR-12": ("manager",), "HR-14": ("manager",),
+    "HR-15": ("manager",), "HR-16": ("interviewer",),
 }
 # Roles the /sign endpoint accepts, by form code.
 _HR_FORM_SIGN_ROLES = {
@@ -43432,6 +43508,9 @@ _HR_FORM_SIGN_ROLES = {
     "HR-07": ("employee", "manager"), "HR-09": ("employee",),
     "HR-10": ("employee", "supervisor"),
     "HR-11": ("employee", "manager"), "HR-12": ("employee", "manager"),
+    "HR-13": ("employee",), "HR-14": ("employee", "manager"),
+    "HR-15": ("employee", "manager"),
+    "HR-16": ("employee", "interviewer"),
 }
 # Roles that may be recorded by paper-sign, by form code (the
 # person signed on paper; an admin records the fact). The
@@ -43442,7 +43521,9 @@ _HR_FORM_PAPER_SIGN_ROLES = {
     "HR-05": ("employee",), "HR-06": ("employee",),
     "HR-07": ("employee",), "HR-09": ("employee",),
     "HR-10": ("employee",), "HR-11": ("employee",),
-    "HR-12": ("employee",),
+    "HR-12": ("employee",), "HR-13": ("employee",),
+    "HR-14": ("employee",), "HR-15": ("employee",),
+    "HR-16": ("employee",),
 }
 # The full text of each signature. The typed name is the employee
 # or manager typing their own name; the admin never types a name
@@ -43460,6 +43541,14 @@ _HR_FORM_SIGNATURE_TEXTS = {
     "HR-11": ("Employee signature means: I have discussed this"
               " corrective action with my manager. It does not mean"
               " I agree with the decision."),
+    "HR-13": ("By signing, I authorize Pop-A-Licious to obtain a"
+              " consumer report about me for employment purposes."),
+    "HR-14": ("By signing, I acknowledge I have been told my new"
+              " pay rate and the date it takes effect. It does not"
+              " change any other term of my employment."),
+    "HR-15": ("Employee signature means: I have discussed this"
+              " performance improvement plan with my manager. It"
+              " does not mean I agree with it."),
 }
 _HR_FORM_DATA_MAX = 5000
 
@@ -43685,6 +43774,24 @@ def _hr_form_validate_data(form_code, data, partial=False,
             if f["required"] and not partial and not value:
                 return None, "%s is required" % f["label"]
             clean[key] = list(value)
+        elif typ == "date_list":
+            # Repeatable date rows (HR-15 check-in dates): a list of
+            # YYYY-MM-DD strings, non-empty when required.
+            if not isinstance(value, list) or not all(
+                    isinstance(v, str) for v in value):
+                return None, "%s must be a list of dates" % f["label"]
+            dates = []
+            for v in value:
+                d = _hr_form_valid_date(v)
+                if d is None:
+                    return None, ("%s must be dates (YYYY-MM-DD)"
+                                  % f["label"])
+                dates.append(d.isoformat())
+            if len(dates) > 20:
+                return None, "%s has too many dates" % f["label"]
+            if f["required"] and not partial and not dates:
+                return None, "%s is required" % f["label"]
+            clean[key] = dates
         elif typ == "checkitem":
             if not isinstance(value, dict):
                 return None, "%s must be an object" % f["label"]
@@ -43839,6 +43946,50 @@ def _hr_form_cross_check(form_code, clean):
                     return "Witness %d needs a phone number" % n
                 if not saw:
                     return "Witness %d needs what they saw" % n
+    if form_code == "HR-13":
+        dob = _hr_form_valid_date(clean.get("date_of_birth") or "")
+        if dob and dob >= date.today():
+            return "Date of birth must be in the past"
+    if form_code == "HR-14":
+        cur = clean.get("current_rate_cents")
+        new = clean.get("new_rate_cents")
+        if cur is not None and cur <= 0:
+            return "Current pay rate must be greater than zero"
+        if new is not None and new <= 0:
+            return "New pay rate must be greater than zero"
+    if form_code == "HR-15":
+        start = _hr_form_valid_date(clean.get("plan_start_date") or "")
+        review = _hr_form_valid_date(clean.get("review_date") or "")
+        if start and review and review <= start:
+            return "Review date must be after the plan start date"
+        goals = [clean.get("goal_%d" % n) or ""
+                 for n in (1, 2, 3)]
+        if not any(g.strip() for g in goals):
+            return "At least one goal is required"
+        for n in (1, 2, 3):
+            goal = (clean.get("goal_%d" % n) or "").strip()
+            measure = (clean.get("measure_%d" % n) or "").strip()
+            due = clean.get("due_%d" % n)
+            if goal and (not measure or not due):
+                return ("Goal %d needs how it will be measured and a"
+                        " due date" % n)
+            if not goal and (measure or due):
+                return ("Goal %d is required when a measure or due"
+                        " date is given" % n)
+    if form_code == "HR-16":
+        # The answer fields are required only while the interview
+        # is happening (HR-09 reason pattern): a declined interview
+        # has no answers to give.
+        if not clean.get("declined_interview"):
+            for key in ("reason_leaving", "what_worked",
+                        "what_improve", "manager_support",
+                        "training_tools", "would_return",
+                        "would_recommend", "interviewer_notes"):
+                if not (clean.get(key) or ""):
+                    label = [f["label"] for f in
+                             _hr_form_fields("HR-16")
+                             if f["key"] == key][0]
+                    return "%s is required" % label
     return None
 
 
@@ -43911,7 +44062,7 @@ def _hr_form_mask_stored(form_code, stored):
                 out[key] = "****" + value[-4:]
             elif value:
                 out[key] = "****"
-    if form_code == "HR-04":
+    if form_code in ("HR-04", "HR-13"):
         out.pop("date_of_birth", None)
     return out
 
@@ -43987,6 +44138,10 @@ def _hr_form_prefill_create(conn, code, employee, incoming,
         out["position"] = pos
     if actor_name and "manager_issuing" in keys and "manager_issuing" not in out:
         out["manager_issuing"] = actor_name
+    if actor_name and "manager" in keys and "manager" not in out:
+        out["manager"] = actor_name
+    if actor_name and "interviewer" in keys and "interviewer" not in out:
+        out["interviewer"] = actor_name
     if (code == "HR-04" and "handles_food" in keys
             and "handles_food" not in out
             and dept.lower() in HR_FORM_FOOD_HANDLING_DEPARTMENTS):
@@ -44039,10 +44194,18 @@ def _hr_form_next_action(sub):
             return "Needs supervisor review"
         if code in ("HR-11", "HR-12"):
             return "Needs signatures"
+        if code == "HR-13":
+            return "Needs employee signature"
+        if code == "HR-14":
+            return "Needs employee acknowledgement"
+        if code == "HR-15":
+            return "Needs employee signature, then review"
+        if code == "HR-16":
+            return "Needs interview"
         return "Needs review"
     if status in ("approved", "approved_with_changes", "denied",
                   "countersigned", "signed", "verified", "reviewed",
-                  "complete"):
+                  "complete", "acknowledged", "decided"):
         return status.replace("_", " ").capitalize()
     if status == "declined":
         return "Candidate declined"
@@ -44148,6 +44311,27 @@ def _hr_form_detail_payload(conn, sub, viewer):
                 for t in types]
         except Exception:
             out["pto_balances"] = []
+    if sub["form_code"] == "HR-13":
+        out["office_vendor"] = sub["office_vendor"] or ""
+        out["office_date_requested"] = sub["office_date_requested"] or ""
+        out["office_report_reference"] = \
+            sub["office_report_reference"] or ""
+        out["linked_background_check_id"] = \
+            sub["linked_background_check_id"]
+    if sub["form_code"] == "HR-14" and sub["employee_id"]:
+        emp = _hr_get_employee(conn, sub["employee_id"])
+        out["current_rate_cents"] = \
+            emp["hourly_rate_cents"] if emp else None
+    if sub["form_code"] == "HR-15":
+        # Check-in dates that have passed while the plan is still
+        # open: a prompt to check in, not a verdict.
+        plain = _hr_form_json_loads(sub["data_json"])
+        overdue = []
+        for v in (plain.get("check_in_dates") or []):
+            d = _hr_form_valid_date(v)
+            if d and sub["status"] == "in_review" and d < date.today():
+                overdue.append(d.isoformat())
+        out["check_in_dates_overdue"] = overdue
     return out
 
 
@@ -44180,6 +44364,69 @@ def _hr_form_record_signature(conn, submission_id, role, signer_type,
     return sig_id
 
 
+def _hr_form_declined_interview(conn, submission_id):
+    """True when the stored HR-16 data says the employee declined
+    the interview (so the form can complete without their
+    signature)."""
+    sub = _hr_form_get_submission(conn, submission_id)
+    if not sub:
+        return False
+    plain = _hr_form_json_loads(sub["data_json"])
+    return bool(plain.get("declined_interview"))
+
+
+def _hr_form_apply_rate_change(conn, sub, actor):
+    """HR-14: on the employee's acknowledgement, set the employee
+    record's hourly rate to the form's new rate. Never before
+    acknowledgement; never with the rate in an audit string."""
+    if not sub["employee_id"]:
+        return
+    plain = _hr_form_json_loads(sub["data_json"])
+    new_rate = plain.get("new_rate_cents")
+    if not isinstance(new_rate, int) or new_rate <= 0:
+        return
+    emp = _hr_get_employee(conn, sub["employee_id"])
+    if not emp:
+        return
+    conn.execute(
+        "UPDATE erp_hr_employees SET hourly_rate_cents = ?"
+        " WHERE id = ?",
+        (new_rate, sub["employee_id"]))
+    _erp_staff_audit(conn, actor, "hr.form_rate_updated",
+                     "hr_form_submission", sub["id"],
+                     "HR-14 acknowledged: pay rate updated for %s"
+                     % (sub["subject_name"] or ""))
+
+
+def _hr_form_close_exit_interview_item(conn, sub, actor):
+    """HR-16: on completion, check off the offboarding checklist
+    item 'Exit interview completed' for the same employee. One
+    offboarding record per employee ever; when none exists yet,
+    nothing is checked (the admin checks it by hand when
+    offboarding starts)."""
+    if not sub["employee_id"]:
+        return
+    off = conn.execute(
+        "SELECT * FROM erp_hr_offboarding WHERE employee_id = ?"
+        " ORDER BY id LIMIT 1", (sub["employee_id"],)).fetchone()
+    if not off:
+        return
+    item = conn.execute(
+        "SELECT * FROM erp_hr_offboarding_items"
+        " WHERE offboarding_id = ? AND label = ? AND done = 0",
+        (off["id"], "Exit interview completed")).fetchone()
+    if not item:
+        return
+    now = datetime.now(timezone.utc).isoformat()
+    conn.execute("UPDATE erp_hr_offboarding_items SET done = 1,"
+                 " done_by = ?, done_at = ? WHERE id = ?",
+                 (actor, now, item["id"]))
+    _erp_staff_audit(conn, actor, "hr.offboarding_item_checked",
+                     "hr_offboarding", off["id"],
+                     "checked off 'Exit interview completed'"
+                     " (HR-16 complete)")
+
+
 def _hr_form_maybe_complete(conn, sub, actor):
     """After a signature lands, move the form to its terminal
     state when the required set is complete. Returns the new
@@ -44206,6 +44453,18 @@ def _hr_form_maybe_complete(conn, sub, actor):
         if _hr_form_has_signature(conn, sub["id"], "employee") and \
                 _hr_form_has_signature(conn, sub["id"], "manager"):
             new_status = "complete"
+    elif code == "HR-13" and status == "in_review":
+        if _hr_form_has_signature(conn, sub["id"], "employee"):
+            new_status = "signed"
+    elif code == "HR-14" and status == "in_review":
+        if _hr_form_has_signature(conn, sub["id"], "employee") and \
+                _hr_form_has_signature(conn, sub["id"], "manager"):
+            new_status = "acknowledged"
+    elif code == "HR-16" and status == "in_review":
+        if _hr_form_has_signature(conn, sub["id"], "interviewer") and \
+                (_hr_form_has_signature(conn, sub["id"], "employee")
+                 or _hr_form_declined_interview(conn, sub["id"])):
+            new_status = "complete"
     elif code == "HR-02" and status == "candidate_signed":
         if _hr_form_has_signature(conn, sub["id"], "company"):
             new_status = "countersigned"
@@ -44217,6 +44476,13 @@ def _hr_form_maybe_complete(conn, sub, actor):
         _erp_staff_audit(conn, actor, "hr.form_completed",
                          "hr_form_submission", sub["id"],
                          "%s completed (%s)" % (code, new_status))
+        if code == "HR-14" and new_status == "acknowledged":
+            # User decision: acknowledgement updates the pay record
+            # to the new rate -- and not before. The audit row
+            # names the employee, never the rate.
+            _hr_form_apply_rate_change(conn, sub, actor)
+        if code == "HR-16" and new_status == "complete":
+            _hr_form_close_exit_interview_item(conn, sub, actor)
         return new_status
     return status
 
@@ -44565,6 +44831,14 @@ def _hr_form_do_submit(conn, sub, actor, body, member,
                      "%s submitted (version %d)" % (code, version))
     conn.commit()
     sub = _hr_form_get_submission(conn, sub["id"])
+    # A form whose submit signatures already complete it (an HR-16
+    # submitted as declined) completes here, not later. No existing
+    # form's completion branch can fire at submit time: HR-08/HR-03
+    # are already terminal via SUBMIT_NEXT, and every other form
+    # needs a second signature that cannot exist yet.
+    _hr_form_maybe_complete(conn, sub, actor)
+    conn.commit()
+    sub = _hr_form_get_submission(conn, sub["id"])
     return _hr_form_detail_payload(conn, sub, viewer), None
 
 
@@ -44818,6 +45092,15 @@ def _hr_form_do_sign(conn, sub, actor, body, member,
         if len(resp) > 10000:
             return None, ("employee response is too long", 400)
         resp = resp.strip()
+    comments = None
+    if code == "HR-15" and role == "employee" and \
+            body.get("employee_comments") is not None:
+        comments = body.get("employee_comments")
+        if not isinstance(comments, str):
+            return None, ("employee comments must be text", 400)
+        if len(comments) > 10000:
+            return None, ("employee comments are too long", 400)
+        comments = comments.strip()
     note = _HR_FORM_SIGNATURE_TEXTS.get(code, "")
     if title:
         note = (note + " Title: %s" % title) if note else \
@@ -44831,6 +45114,15 @@ def _hr_form_do_sign(conn, sub, actor, body, member,
         # frozen version snapshot taken at submit is never edited.
         stored = _hr_form_json_loads(sub["data_json"])
         stored["employee_response"] = resp
+        conn.execute(
+            "UPDATE erp_hr_form_submissions SET data_json = ?,"
+            " updated_at = ? WHERE id = ?",
+            (_hr_form_json_dumps(stored), _now_iso(), sub["id"]))
+    if comments is not None:
+        # Same pattern as HR-11: the employee's own comments at
+        # signing land on the live form now.
+        stored = _hr_form_json_loads(sub["data_json"])
+        stored["employee_comments"] = comments
         conn.execute(
             "UPDATE erp_hr_form_submissions SET data_json = ?,"
             " updated_at = ? WHERE id = ?",
@@ -44955,10 +45247,11 @@ def hr_forms_paper_sign(submission_id):
 
 @app.post("/api/erp/hr/forms/<int:submission_id>/decline-sign")
 def hr_forms_decline_sign(submission_id):
-    """Record that an employee declined to sign HR-11 (admin).
-    The witness initials are recorded; the refusal itself is the
-    record, and the form completes with the manager's signature
-    plus the witness."""
+    """Record that an employee declined to sign HR-11 or HR-15
+    (admin). The witness initials are recorded; the refusal itself
+    is the record, and the form completes with the manager's
+    signature plus the witness (HR-11) or waits for the review
+    decision (HR-15)."""
     actor, err = _require_erp_admin()
     if err:
         return err
@@ -44971,10 +45264,11 @@ def hr_forms_decline_sign(submission_id):
     if _hr_form_hidden_from_admin(sub):
         conn.close()
         return jsonify(error="form not found"), 404
-    if sub["form_code"] != "HR-11":
+    if sub["form_code"] not in ("HR-11", "HR-15"):
         conn.close()
         return jsonify(
-            error="only a disciplinary form records a declined"
+            error="only a disciplinary form or a performance"
+                  " improvement plan records a declined"
                   " signature"), 400
     if sub["status"] != "in_review":
         conn.close()
@@ -45012,11 +45306,16 @@ def hr_forms_decline_sign(submission_id):
 
 @app.post("/api/erp/hr/forms/<int:submission_id>/decide")
 def hr_forms_decide(submission_id):
-    """Decide a time-off request (admin, HR-09 only). The manager
-    signs the decision with their own typed name. Approval does
-    NOT post leave -- the manager still enters the leave in the
-    ERP after approving, exactly as the paper form says. The
-    balance shown at decision time is display only."""
+    """Decide a time-off request (HR-09) or record the review
+    outcome of a performance improvement plan (HR-15), admin only.
+    The manager signs the decision with their own typed name.
+    HR-09 approval does NOT post leave -- the manager still enters
+    the leave in the ERP after approving, exactly as the paper form
+    says. The balance shown at decision time is display only.
+    HR-15: partly met needs an extended date, not met needs a next
+    step, and the employee must have signed (or declined with a
+    witness) and the manager must have signed before the outcome
+    is recorded."""
     actor, err = _require_erp_admin()
     if err:
         return err
@@ -45029,30 +45328,72 @@ def hr_forms_decide(submission_id):
     if _hr_form_hidden_from_admin(sub):
         conn.close()
         return jsonify(error="form not found"), 404
-    if sub["form_code"] != "HR-09":
+    code = sub["form_code"]
+    if code not in ("HR-09", "HR-15"):
         conn.close()
-        return jsonify(error="only a time-off request is decided"
+        return jsonify(error="only a time-off request or a"
+                             " performance improvement plan is decided"
                              " here"), 400
     if sub["status"] != "in_review":
         conn.close()
         return jsonify(
-            error="only an in-review request can be decided"), 409
+            error="only an in-review form can be decided"), 409
     decision = (body.get("decision") or "").strip()
-    if decision not in ("approved", "approved_with_changes",
-                        "denied"):
-        conn.close()
-        return jsonify(
-            error="decision must be approved, approved_with_changes"
-                  " or denied"), 400
-    notes = (body.get("notes") or "").strip()
-    if decision in ("approved_with_changes", "denied") and not notes:
-        conn.close()
-        return jsonify(
-            error="notes are required for %s" % decision), 400
-    if len(notes) > 5000:
-        conn.close()
-        return jsonify(error="notes must be 5000 characters or"
-                             " fewer"), 400
+    notes = ""
+    extended_to = None
+    next_step = ""
+    if code == "HR-09":
+        if decision not in ("approved", "approved_with_changes",
+                            "denied"):
+            conn.close()
+            return jsonify(
+                error="decision must be approved, approved_with_changes"
+                      " or denied"), 400
+        notes = (body.get("notes") or "").strip()
+        if decision in ("approved_with_changes", "denied") and not notes:
+            conn.close()
+            return jsonify(
+                error="notes are required for %s" % decision), 400
+        if len(notes) > 5000:
+            conn.close()
+            return jsonify(error="notes must be 5000 characters or"
+                                 " fewer"), 400
+    else:
+        if decision not in ("goals_met", "partly_met", "not_met"):
+            conn.close()
+            return jsonify(
+                error="decision must be goals_met, partly_met or"
+                      " not_met"), 400
+        extended_to = _hr_form_valid_date(body.get("extended_to") or "")
+        if decision == "partly_met" and not extended_to:
+            conn.close()
+            return jsonify(
+                error="an extended date is required when goals are"
+                      " partly met"), 400
+        next_step = (body.get("next_step") or "").strip()
+        if decision == "not_met" and not next_step:
+            conn.close()
+            return jsonify(
+                error="a next step is required when goals are not"
+                      " met"), 400
+        if len(next_step) > 5000:
+            conn.close()
+            return jsonify(error="next step must be 5000 characters"
+                                 " or fewer"), 400
+        if not (_hr_form_has_signature(conn, submission_id, "employee")
+                or _hr_form_has_signature(conn, submission_id,
+                                          "witness")):
+            conn.close()
+            return jsonify(
+                error="the employee must sign (or decline with a"
+                      " witness) before the review outcome is"
+                      " recorded"), 400
+        if not _hr_form_has_signature(conn, submission_id, "manager"):
+            conn.close()
+            return jsonify(
+                error="the manager must sign the plan before the"
+                      " review outcome is recorded"), 400
+        notes = next_step
     typed = (body.get("typed_name") or "").strip()
     if not typed:
         conn.close()
@@ -45064,18 +45405,35 @@ def hr_forms_decide(submission_id):
         return jsonify(
             error="typed name must match your account name"), 400
     now = _now_iso()
+    new_status = "decided" if code == "HR-15" else decision
     conn.execute(
         "UPDATE erp_hr_form_submissions SET status = ?, decision = ?,"
         " decision_notes = ?, decided_by = ?, decided_at = ?,"
         " updated_at = ? WHERE id = ?",
-        (decision, decision, notes, actor, now, now, submission_id))
+        (new_status, decision, notes, actor, now, now, submission_id))
+    if code == "HR-15":
+        # The outcome lands on the live form (and the print view)
+        # now; the frozen version snapshot taken at submit is never
+        # edited (HR-11 employee_response pattern).
+        stored = _hr_form_json_loads(sub["data_json"])
+        stored["outcome"] = decision
+        if extended_to:
+            stored["extended_to"] = extended_to.isoformat()
+        stored["next_step"] = next_step
+        conn.execute(
+            "UPDATE erp_hr_form_submissions SET data_json = ?,"
+            " updated_at = ? WHERE id = ?",
+            (_hr_form_json_dumps(stored), now, submission_id))
+        sig_note = ("Performance improvement plan review outcome:"
+                    " %s" % decision)
+    else:
+        sig_note = "Time-off decision: %s" % decision
     _hr_form_record_signature(conn, submission_id, "manager", "admin",
                               member["name"], typed, "attestation",
-                              "Time-off decision: %s" % decision,
-                              actor=actor)
+                              sig_note, actor=actor)
     _erp_staff_audit(conn, actor, "hr.form_decided",
                      "hr_form_submission", submission_id,
-                     "HR-09 decided: %s" % decision)
+                     "%s decided: %s" % (code, decision))
     conn.commit()
     sub = _hr_form_get_submission(conn, submission_id)
     out = _hr_form_detail_payload(conn, sub, "admin")
@@ -45146,6 +45504,88 @@ def hr_forms_verify(submission_id):
     _erp_staff_audit(conn, actor, "hr.form_verified",
                      "hr_form_submission", submission_id,
                      "HR-05 verified by %s" % received_by)
+    conn.commit()
+    sub = _hr_form_get_submission(conn, submission_id)
+    out = _hr_form_detail_payload(conn, sub, "admin")
+    conn.close()
+    return jsonify(out)
+
+
+@app.post("/api/erp/hr/forms/<int:submission_id>/record-check")
+def hr_forms_record_check(submission_id):
+    """Record the office-use block of an HR-13 (admin only): the
+    background-check vendor, the date the check was requested, the
+    report reference, and the linked register row (by reference
+    only -- the ERP never creates a register row from an HR-13).
+    The form must be in review or signed; the office block is not
+    part of what the employee signs, so it can be recorded before
+    or after the employee signs."""
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    body = request.get_json(silent=True) or {}
+    conn = db()
+    sub = _hr_form_get_submission(conn, submission_id)
+    if not sub:
+        conn.close()
+        return jsonify(error="form not found"), 404
+    if _hr_form_hidden_from_admin(sub):
+        conn.close()
+        return jsonify(error="form not found"), 404
+    if sub["form_code"] != "HR-13":
+        conn.close()
+        return jsonify(
+            error="only a background-check authorization records"
+                  " a check here"), 400
+    if sub["status"] not in ("in_review", "signed"):
+        conn.close()
+        return jsonify(
+            error="only an in-review or signed authorization can"
+                  " record a check"), 409
+    vendor = (body.get("vendor") or "").strip()
+    if len(vendor) > 200:
+        conn.close()
+        return jsonify(
+            error="vendor must be 200 characters or fewer"), 400
+    date_requested = (body.get("date_requested") or "").strip()
+    if date_requested:
+        d = _hr_form_valid_date(date_requested)
+        if d is None:
+            conn.close()
+            return jsonify(
+                error="date_requested must be a date (YYYY-MM-DD)"), 400
+        date_requested = d.isoformat()
+    report_reference = (body.get("report_reference") or "").strip()
+    if len(report_reference) > 200:
+        conn.close()
+        return jsonify(
+            error="report_reference must be 200 characters or"
+                  " fewer"), 400
+    linked_id = body.get("linked_background_check_id")
+    if linked_id is not None:
+        try:
+            linked_id = int(linked_id)
+        except (TypeError, ValueError):
+            conn.close()
+            return jsonify(
+                error="linked_background_check_id must be a number"), 400
+        row = conn.execute(
+            "SELECT id FROM erp_hr_background_checks WHERE id = ?",
+            (linked_id,)).fetchone()
+        if not row:
+            conn.close()
+            return jsonify(error="background check not found"), 404
+    now = _now_iso()
+    conn.execute(
+        "UPDATE erp_hr_form_submissions SET office_vendor = ?,"
+        " office_date_requested = ?, office_report_reference = ?,"
+        " linked_background_check_id = ?, updated_at = ?"
+        " WHERE id = ?",
+        (vendor, date_requested, report_reference, linked_id, now,
+         submission_id))
+    _erp_staff_audit(conn, actor, "hr.form_check_recorded",
+                     "hr_form_submission", submission_id,
+                     "HR-13 background-check record updated")
     conn.commit()
     sub = _hr_form_get_submission(conn, submission_id)
     out = _hr_form_detail_payload(conn, sub, "admin")
@@ -108063,6 +108503,84 @@ def erp_wholesale_production(order_id):
     return jsonify(lines=lines, done=done, total=total)
 
 
+# Production board (Dec 1, 2026): one "what to make today" view for the
+# warehouse — every wholesale order in production, grouped and summed BY
+# FLAVOR, so three orders needing White Cheddar show as one total to pop.
+# Fulfillment is the authority on order status (it mirrors onto
+# erp_wholesale_orders.status); the mirror is the fallback when no
+# fulfillment row exists yet. No new tables.
+@app.get("/api/erp/production/board")
+def erp_production_board():
+    actor, err = _erp_check_perm("orders.write")
+    if err:
+        return err
+    conn = db()
+    orders = conn.execute(
+        "SELECT w.*, COALESCE(f.status, w.status, 'new') AS fstatus,"
+        " a.name AS customer_name FROM erp_wholesale_orders w"
+        " LEFT JOIN erp_order_fulfillment f ON f.order_source = 'wholesale'"
+        " AND f.order_id = w.id"
+        " LEFT JOIN erp_wholesale_accounts a ON a.id = w.account_id"
+        " WHERE COALESCE(f.status, w.status, 'new') = 'in_production'"
+        " ORDER BY w.id").fetchall()
+    today = date.today().isoformat()
+    groups = {}
+    total_bags = 0.0
+    done_bags = 0.0
+    if orders:
+        ph = ",".join("?" for _ in orders)
+        lines = conn.execute(
+            "SELECT * FROM erp_order_production_lines WHERE order_id IN (%s)"
+            " ORDER BY id" % ph, [o["id"] for o in orders]).fetchall()
+        for l in lines:
+            o = next((x for x in orders if x["id"] == l["order_id"]), None)
+            if not o:
+                continue
+            qty = float(l["qty_bags"] or 0)
+            total_bags += qty
+            if l["done"]:
+                done_bags += qty
+            g = groups.get(l["flavor_name"])
+            if not g:
+                g = {"flavor": l["flavor_name"], "bags_total": 0.0,
+                     "bags_done": 0.0, "bags_left": 0.0, "orders": 0,
+                     "earliest_due": "", "overdue": False, "lines": [],
+                     "_order_ids": set()}
+                groups[l["flavor_name"]] = g
+            g["bags_total"] += qty
+            if l["done"]:
+                g["bags_done"] += qty
+            g["_order_ids"].add(o["id"])
+            due = o["due_date"] or ""
+            if due and (not g["earliest_due"] or due < g["earliest_due"]):
+                g["earliest_due"] = due
+            g["lines"].append({
+                "id": l["id"], "order_id": o["id"],
+                "order_number": o["order_number"],
+                "customer": o["customer_name"] or "",
+                "due_date": due, "order_date": o["order_date"] or "",
+                "flavor_name": l["flavor_name"], "qty_bags": l["qty_bags"],
+                "done": bool(l["done"]), "done_by": l["done_by"] or "",
+                "done_at": l["done_at"] or ""})
+    out = []
+    for g in groups.values():
+        g["bags_left"] = g["bags_total"] - g["bags_done"]
+        g["orders"] = len(g["_order_ids"])
+        g["overdue"] = bool(g["earliest_due"] and g["earliest_due"] < today
+                            and g["bags_left"] > 0)
+        del g["_order_ids"]
+        out.append(g)
+    # Earliest due date first (undated last), then flavor name.
+    out.sort(key=lambda g: (g["earliest_due"] == "", g["earliest_due"],
+                            g["flavor"]))
+    conn.close()
+    return jsonify(groups=out, today=today, counts={
+        "orders": len(orders),
+        "flavors_open": sum(1 for g in out if g["bags_left"] > 0),
+        "bags_total": total_bags, "bags_done": done_bags,
+        "bags_left": total_bags - done_bags})
+
+
 @app.post("/api/erp/wholesale-orders/<int:order_id>/production/<int:line_id>/done")
 def erp_wholesale_production_done(order_id, line_id):
     actor, err = _erp_check_perm("orders.write")
@@ -108075,6 +108593,18 @@ def erp_wholesale_production_done(order_id, line_id):
     if not line:
         conn.close()
         return jsonify(error="production line not found"), 404
+    # Production board (Dec 1, 2026): a ticket is only live while its
+    # order is in production — once the order is ready, shipped, or
+    # cancelled the ticket is closed and the line cannot change either
+    # way (undoing a line on a ready order would un-ready it silently).
+    w = conn.execute("SELECT * FROM erp_wholesale_orders WHERE id = ?",
+                     (order_id,)).fetchone()
+    fulf = _erp_get_fulfillment(conn, "wholesale", order_id)
+    status = fulf["status"] if fulf else (w["status"] if w else "new")
+    if status != "in_production":
+        conn.close()
+        return jsonify(error="order %s is already %s - this ticket is closed"
+                       % (w["order_number"] if w else order_id, status)), 400
     done = 1 if data.get("done", True) else 0
     now = datetime.now(timezone.utc).isoformat()
     conn.execute("UPDATE erp_order_production_lines SET done = ?, done_by = ?,"
