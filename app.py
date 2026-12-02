@@ -935,6 +935,25 @@ def init_db():
             campaign_key TEXT,
             created_at TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS erp_stripe_webhook_deliveries (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            provider TEXT NOT NULL DEFAULT 'stripe',
+            event_id TEXT UNIQUE,
+            event_type TEXT NOT NULL DEFAULT '',
+            session_id TEXT NOT NULL DEFAULT '',
+            outcome TEXT NOT NULL DEFAULT 'received',
+            error TEXT NOT NULL DEFAULT '',
+            received_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        -- Inbound Stripe webhook audit log (Dec 2, 2026): the Laura Solis
+        -- $26 order was charged but never stored, so every delivery is
+        -- logged here (received / fulfilled / duplicate / error /
+        -- invalid_signature / ignored / reconciled). NOT the outbound
+        -- erp_webhook_deliveries log -- that name was already taken by
+        -- the ERP -> subscriber delivery log (different columns, opposite
+        -- direction). Like the other audit logs, NOT in
+        -- _ERP_RESET_TABLES: a wipe must never erase it.
         CREATE TABLE IF NOT EXISTS promo_redemptions (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             code TEXT NOT NULL,
@@ -9946,27 +9965,108 @@ def stripe_webhook():
     try:
         event = stripe.Webhook.construct_event(payload, sig, STRIPE_WEBHOOK_SECRET)
     except Exception:
+        # Best-effort: record what arrived even when the signature fails,
+        # so a secret mismatch (H1) is visible in the audit log instead
+        # of vanishing silently.
+        evt_id, evt_type, evt_sid = "", "", ""
+        try:
+            raw = json.loads(payload.decode("utf-8", "replace"))
+            evt_id = str(raw.get("id") or "")
+            evt_type = str(raw.get("type") or "")
+            obj = (raw.get("data") or {}).get("object") or {}
+            evt_sid = str(obj.get("id") or "")
+        except Exception:
+            pass
+        _log_webhook_delivery(evt_id, evt_type, evt_sid, "invalid_signature")
         return jsonify(error="invalid signature"), 400
 
-    if event["type"] == "checkout.session.completed":
+    event_type = event["type"]
+    try:
+        event_id = event["id"]
+    except Exception:
+        event_id = ""
+    if event_type == "checkout.session.completed":
         session = event["data"]["object"]
+        # stripe-python 16: a StripeObject is NOT a dict -- .get() raises
+        # AttributeError. Convert to plain dicts before fulfill_* (which
+        # use .get throughout). The pre-fix handler crashed here on every
+        # real signed delivery (500), even with a valid signature.
+        if hasattr(session, "to_dict_recursive"):
+            session = session.to_dict_recursive()
+        elif hasattr(session, "to_dict"):
+            session = session.to_dict()
         meta = session.get("metadata") or {}
+        session_id = session.get("id") or ""
         if session.get("payment_status") == "paid":
-            if meta.get("type") == "gift_card":
-                fulfill_gift_card(session, meta)
-            elif meta.get("type") == "order":
-                fulfill_order(session, meta)
+            _log_webhook_delivery(event_id, event_type, session_id, "received")
+            try:
+                if meta.get("type") == "gift_card":
+                    fulfill_gift_card(session, meta)
+                    _log_webhook_delivery(event_id, event_type, session_id, "fulfilled")
+                elif meta.get("type") == "order":
+                    created = fulfill_order(session, meta)
+                    _log_webhook_delivery(event_id, event_type, session_id,
+                                          "fulfilled" if created else "duplicate")
+                else:
+                    _log_webhook_delivery(event_id, event_type, session_id, "ignored")
+            except Exception as e:
+                _log_webhook_delivery(event_id, event_type, session_id, "error", str(e))
+                raise
+        else:
+            _log_webhook_delivery(event_id, event_type, session_id, "ignored")
+    else:
+        _log_webhook_delivery(event_id, event_type, "", "ignored")
 
     return jsonify(received=True)
 
+
+def _log_webhook_delivery(event_id, event_type, session_id, outcome, error=""):
+    """Best-effort audit row for an inbound Stripe webhook delivery.
+
+    Never raises: the audit log must never break fulfillment. Upserts by
+    event_id so a redelivery updates the same row (received -> fulfilled /
+    duplicate / error). Writes to erp_stripe_webhook_deliveries, NOT the
+    outbound erp_webhook_deliveries log (different columns, opposite
+    direction); that name was already taken.
+    """
+    try:
+        now = datetime.now(timezone.utc).isoformat()
+        conn = db()
+        try:
+            conn.execute(
+                "INSERT INTO erp_stripe_webhook_deliveries"
+                " (provider, event_id, event_type, session_id, outcome, error,"
+                " received_at, updated_at) VALUES ('stripe', ?, ?, ?, ?, ?, ?, ?)"
+                " ON CONFLICT(event_id) DO UPDATE SET event_type = excluded.event_type,"
+                " session_id = excluded.session_id, outcome = excluded.outcome,"
+                " error = excluded.error, updated_at = excluded.updated_at",
+                (event_id or "unknown", event_type or "", session_id or "",
+                 outcome, error or "", now, now),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception:
+        pass
+
 def fulfill_order(session, meta):
+    # Accept a raw Stripe object as well as a plain dict (the webhook
+    # converts first, but reconcile / direct callers may not).
+    if hasattr(session, "to_dict_recursive"):
+        session = session.to_dict_recursive()
+    elif hasattr(session, "to_dict"):
+        session = session.to_dict()
+    if hasattr(meta, "to_dict_recursive"):
+        meta = meta.to_dict_recursive()
+    elif hasattr(meta, "to_dict"):
+        meta = meta.to_dict()
     session_id = session["id"]
     conn = db()
     if conn.execute(
         "SELECT 1 FROM orders WHERE stripe_session_id = ?", (session_id,)
     ).fetchone():
         conn.close()
-        return  # already fulfilled (idempotent)
+        return False  # already fulfilled (idempotent)
 
     code = meta.get("gift_card_code", "")
     try:
@@ -9989,7 +10089,10 @@ def fulfill_order(session, meta):
     details = session.get("customer_details") or {}
     email = details.get("email") or session.get("customer_email") or ""
     name = details.get("name") or ""
-    amount_total = int(session.get("amount_total") or 0)
+    try:
+        amount_total = int(session.get("amount_total") or 0)
+    except (TypeError, ValueError):
+        amount_total = 0
     items_summary = meta.get("items_summary", "")
     promo = meta.get("promo_code", "")
     # Shipping address for the admin order view.
@@ -10000,7 +10103,7 @@ def fulfill_order(session, meta):
     rcode = meta.get("reward_code", "")
     # Campaign attribution (Dept 8, SOP 8.30): last-click on the stamped key
     # only. An invalid key is dropped -- the order is unattributed.
-    campaign_key = (meta.get("campaign_key") or "").strip()
+    campaign_key = str(meta.get("campaign_key") or "").strip()
     if campaign_key and not _mkt_campaign_key_ok(campaign_key):
         campaign_key = ""
 
@@ -10010,14 +10113,11 @@ def fulfill_order(session, meta):
             (promo, email, session_id, datetime.now(timezone.utc).isoformat()),
         )
 
-    # Email first: if sending fails we raise before committing, so Stripe
-    # retries the webhook and the whole fulfillment runs again cleanly.
-    if email:
-        send_email(
-            email,
-            "Your Pop-A-Licious order is confirmed!",
-            order_email_html(name, items_summary, amount_total, code, discount, promo),
-        )
+    # Confirmation email is sent AFTER the commit (see the end of this
+    # function): a mail failure must never lose the order row. Previously
+    # the email ran here, before the INSERT, and any Resend failure
+    # raised out of fulfill_order with no order stored (Dec 2, 2026:
+    # the Laura Solis $26 order was charged but never stored).
 
     now = datetime.now(timezone.utc).isoformat()
     # Shippo label: create from the Stripe shipping address (never blocks the
@@ -10033,19 +10133,25 @@ def fulfill_order(session, meta):
         total_qty = sum(q for q, _ in _erp_parse_summary_flavors(items_summary))
     ship = session.get("shipping_details") or {}
     ship_addr = ship.get("address") or {}
-    label_url, tracking_number, _rate_cents = _create_shippo_label(
-        _shippo_address_to(
-            name=ship.get("name") or name,
-            street1=ship_addr.get("line1", ""),
-            street2=ship_addr.get("line2", ""),
-            city=ship_addr.get("city", ""),
-            state=ship_addr.get("state", ""),
-            zip_code=ship_addr.get("postal_code", ""),
-            country=ship_addr.get("country", "US"),
-        ),
-        total_qty,
-        order_ref=session_id,
-    )
+    # Shippo label: never blocks the order -- _create_shippo_label
+    # itself never raises, and this guard covers _shippo_address_to too.
+    try:
+        label_url, tracking_number, _rate_cents = _create_shippo_label(
+            _shippo_address_to(
+                name=ship.get("name") or name,
+                street1=ship_addr.get("line1", ""),
+                street2=ship_addr.get("line2", ""),
+                city=ship_addr.get("city", ""),
+                state=ship_addr.get("state", ""),
+                zip_code=ship_addr.get("postal_code", ""),
+                country=ship_addr.get("country", "US"),
+            ),
+            total_qty,
+            order_ref=session_id,
+        )
+    except Exception as e:
+        print(f"[stripe] shippo label failed for order {session_id}: {e}", flush=True)
+        label_url, tracking_number, _rate_cents = None, None, None
     label_created_at = now if label_url else ""
     cur = conn.execute(
         """INSERT INTO orders
@@ -10082,7 +10188,15 @@ def fulfill_order(session, meta):
             "zip": ship_addr.get("postal_code", ""),
             "email": email,
         }
-        pf_id, pf_err = submit_printful_order(pf_recipient, merch_items, order_ref=session_id)
+        try:
+            pf_id, pf_err = submit_printful_order(pf_recipient, merch_items, order_ref=session_id)
+        except Exception as e:
+            # submit_printful_order returns (None, error) on HTTP/API
+            # failures, but its pre-request SKU lookup can raise
+            # (KeyError on a malformed PRINTFUL_MERCH entry) -- that must
+            # never lose the order row.
+            print(f"[stripe] printful submit failed for order {session_id}: {e}", flush=True)
+            pf_id, pf_err = None, str(e)
         if pf_id:
             printful_order_id = str(pf_id)
             conn.execute(
@@ -10104,9 +10218,14 @@ def fulfill_order(session, meta):
             "SELECT id FROM users WHERE email = ?", (email,)
         ).fetchone()
         if urow:
-            _credit_kernels(conn, urow["id"],
-                            amount_total // 100 * KERNELS_PER_DOLLAR,
-                            "purchase", order_ref=session_id)
+            try:
+                _credit_kernels(conn, urow["id"],
+                                amount_total // 100 * KERNELS_PER_DOLLAR,
+                                "purchase", order_ref=session_id)
+            except Exception as e:
+                # Kernel credit is loyalty bookkeeping; a tier/ledger
+                # failure must never lose the order row.
+                print(f"[stripe] kernel credit failed for order {session_id}: {e}", flush=True)
     conn.commit()
     conn.close()
     # Dept 9: auto-post the completed sale (best-effort; never raises).
@@ -10134,8 +10253,31 @@ def fulfill_order(session, meta):
     notify_merchant_of_order(session_id, name, email, items_summary,
                              amount_total, code, discount, promo, shipping,
                              label_url or "", tracking_number or "")
+    # Confirmation email AFTER the commit: a mail failure must never lose
+    # the order row (Dec 2, 2026: the Laura Solis $26 order was charged
+    # but never stored -- H2). Best-effort only; failures are logged to
+    # stderr and the order stands.
+    if email:
+        try:
+            send_email(
+                email,
+                "Your Pop-A-Licious order is confirmed!",
+                order_email_html(name, items_summary, amount_total, code, discount, promo),
+            )
+        except Exception as e:
+            print(f"[stripe] order confirmation email failed for session {session_id}: {e}", flush=True)
+    return True
 
 def fulfill_gift_card(session, meta):
+    # Same Stripe-object normalization as fulfill_order.
+    if hasattr(session, "to_dict_recursive"):
+        session = session.to_dict_recursive()
+    elif hasattr(session, "to_dict"):
+        session = session.to_dict()
+    if hasattr(meta, "to_dict_recursive"):
+        meta = meta.to_dict_recursive()
+    elif hasattr(meta, "to_dict"):
+        meta = meta.to_dict()
     session_id = session["id"]
     conn = db()
     existing = conn.execute(
@@ -10170,6 +10312,113 @@ def fulfill_gift_card(session, meta):
         meta["recipient_name"], code, meta.get("message", ""),
     )
     return code
+
+@app.post("/api/erp/admin/stripe/reconcile")
+def erp_admin_stripe_reconcile():
+    """Backfill online orders Stripe charged but the ERP never stored.
+
+    Auth: ERP admin session OR X-Cron-Secret (same dual-auth block as
+    the barcode-pool intake). Body: {"dry_run": bool, "days": int
+    (default 30, max 30)}. Lists checkout.session.completed events
+    from Stripe (paginated, cap 500 events), skips unpaid / non-order
+    events, and for each paid order session missing from orders either
+    reports it (dry_run) or retrieves a fresh session and runs
+    fulfill_order on it. Gift-card sessions and
+    async_payment_succeeded are deliberately NOT handled here -- a
+    follow-up. A Stripe list failure returns 502, never a bare 500.
+    """
+    actor, err = _require_erp_admin()
+    if err:
+        if _mkt_cron_auth() is not None:
+            return err
+    data = request.get_json(force=True, silent=True) or {}
+    try:
+        days = int(data.get("days", 30))
+    except (TypeError, ValueError):
+        return jsonify(error="days must be an integer"), 400
+    days = max(1, min(30, days))
+    dry_run = bool(data.get("dry_run", False))
+    try:
+        events = []
+        starting_after = None
+        while len(events) < 500:
+            kwargs = {"type": "checkout.session.completed",
+                      "created": {"gte": int(time.time() - days * 86400)},
+                      "limit": 100}
+            if starting_after:
+                kwargs["starting_after"] = starting_after
+            page = stripe.Event.list(**kwargs)
+            if hasattr(page, "to_dict_recursive"):
+                page = page.to_dict_recursive()
+            batch = page.get("data", []) if isinstance(page, dict) else (getattr(page, "data", None) or [])
+            has_more = page.get("has_more", False) if isinstance(page, dict) else bool(getattr(page, "has_more", False))
+            if not batch:
+                break
+            events.extend(batch)
+            if not has_more:
+                break
+            last = batch[-1]
+            starting_after = last.get("id") if isinstance(last, dict) else getattr(last, "id", None)
+            if not starting_after:
+                break
+    except Exception:
+        return jsonify(error="stripe list failed"), 502
+    checked = 0
+    already_present = 0
+    would_fulfill = []
+    fulfilled = []
+    skipped = []
+    failed = []
+    conn = db()
+    try:
+        for ev in events:
+            if not isinstance(ev, dict) and hasattr(ev, "to_dict_recursive"):
+                ev = ev.to_dict_recursive()
+            data_obj = (ev.get("data") or {}) if isinstance(ev, dict) else {}
+            session = (data_obj.get("object") or {}) if isinstance(data_obj, dict) else {}
+            if not isinstance(session, dict):
+                session = {}
+            session_id = session.get("id") or ""
+            checked += 1
+            if not session_id:
+                skipped.append({"session_id": "", "reason": "missing session id"})
+                continue
+            if session.get("payment_status") != "paid":
+                skipped.append({"session_id": session_id, "reason": "not paid"})
+                continue
+            meta = session.get("metadata") or {}
+            if not isinstance(meta, dict):
+                meta = {}
+            if meta.get("type") != "order":
+                skipped.append({"session_id": session_id, "reason": "not an order event"})
+                continue
+            if conn.execute(
+                "SELECT 1 FROM orders WHERE stripe_session_id = ?", (session_id,)
+            ).fetchone():
+                already_present += 1
+                continue
+            if dry_run:
+                would_fulfill.append(session_id)
+                continue
+            try:
+                fresh = stripe.checkout.Session.retrieve(session_id)
+                if not isinstance(fresh, dict) and hasattr(fresh, "to_dict_recursive"):
+                    fresh = fresh.to_dict_recursive()
+                created = fulfill_order(fresh, fresh.get("metadata") or {})
+                if created:
+                    _log_webhook_delivery(ev.get("id") or "", "checkout.session.completed",
+                                          session_id, "reconciled")
+                    fulfilled.append(session_id)
+                else:
+                    already_present += 1
+            except Exception as e:
+                failed.append({"session_id": session_id, "error": str(e)})
+    finally:
+        conn.close()
+    return jsonify(checked=checked, already_present=already_present,
+                   would_fulfill=would_fulfill, fulfilled=fulfilled,
+                   skipped=skipped, failed=failed)
+
 
 @app.get("/api/gift-cards/balance")
 def balance():
@@ -103603,6 +103852,7 @@ POPPY_EXCLUDED = {
     'erp_sms_config': 'config rows',
     'erp_staff_audit': 'audit/log rows, not a findable record',
     'erp_staff_perms': 'per-staff permission rows',
+    'erp_stripe_webhook_deliveries': 'inbound Stripe webhook delivery log rows, not a findable record',
     'erp_stock_ledger': 'ledger rows',
     'erp_store_delivery_lines': 'line rows of a store delivery',
     'erp_store_settings': 'config rows',
@@ -106179,6 +106429,8 @@ assert "erp_webhook_subscriptions" not in _ERP_RESET_TABLES, \
     "erp_webhook_subscriptions must survive the reset (webhooks)"
 assert "erp_webhook_deliveries" not in _ERP_RESET_TABLES, \
     "erp_webhook_deliveries must survive the reset (webhook deliveries)"
+assert "erp_stripe_webhook_deliveries" not in _ERP_RESET_TABLES, \
+    "erp_stripe_webhook_deliveries must survive the reset (Stripe webhook audit log)"
 # Wave 3 commercial 1 (SOP 8.20): saved segments are admin-entered
 # rule definitions like the newsletter issues -- a wipe must never
 # erase them, same as the other erp_mkt_* tables.
