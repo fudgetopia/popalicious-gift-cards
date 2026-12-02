@@ -75,6 +75,11 @@ SHIPPO_API_KEY = os.environ.get("SHIPPO_API_KEY", "")
 PRINTFUL_API_KEY = os.environ.get("PRINTFUL_API_KEY", "")
 SHIP_FROM = {
     "name": "Pop-A-Licious",
+    # Shippo requires a sender email on address_from (Dec 2, 2026: the
+    # Laura Solis label attempt created a shipment that errored
+    # 'address_from.email must not be empty' because this dict had no
+    # email at all). dj@fudgetopia.net is the standing contact email.
+    "email": os.environ.get("SHIP_FROM_EMAIL", "dj@fudgetopia.net"),
     "street1": os.environ.get("SHIP_FROM_STREET1", "2013 Angel Falls Dr."),
     "city": os.environ.get("SHIP_FROM_CITY", "Henderson"),
     "state": os.environ.get("SHIP_FROM_STATE", "NV"),
@@ -931,6 +936,7 @@ def init_db():
             shippo_label_url TEXT NOT NULL DEFAULT '',
             shippo_tracking_number TEXT NOT NULL DEFAULT '',
             shippo_label_created_at TEXT NOT NULL DEFAULT '',
+            shippo_label_error TEXT NOT NULL DEFAULT '',
             review_request_sent_at TEXT,
             campaign_key TEXT,
             created_at TEXT NOT NULL
@@ -1148,7 +1154,11 @@ def init_db():
         if col not in ocols:
             conn.execute(f"ALTER TABLE orders ADD COLUMN {col} TEXT NOT NULL DEFAULT ''")
     # Migration: Shippo label fields + bag count (for label weight) on orders.
-    for col in ("shippo_label_url", "shippo_tracking_number", "shippo_label_created_at"):
+    # shippo_label_error (Dec 2, 2026): the last label failure reason, in
+    # plain words, so a failed label is visible on the order instead of
+    # only in the server log. '' = never attempted or last attempt worked.
+    for col in ("shippo_label_url", "shippo_tracking_number", "shippo_label_created_at",
+                "shippo_label_error"):
         if col not in ocols:
             conn.execute(f"ALTER TABLE orders ADD COLUMN {col} TEXT NOT NULL DEFAULT ''")
     if "total_qty" not in ocols:
@@ -10133,10 +10143,12 @@ def fulfill_order(session, meta):
         total_qty = sum(q for q, _ in _erp_parse_summary_flavors(items_summary))
     ship = session.get("shipping_details") or {}
     ship_addr = ship.get("address") or {}
-    # Shippo label: never blocks the order -- _create_shippo_label
+    # Shippo label: never blocks the order -- _create_shippo_label_detailed
     # itself never raises, and this guard covers _shippo_address_to too.
+    # A failure is recorded on the order (shippo_label_error) so it shows
+    # in the Order hub instead of vanishing into the server log.
     try:
-        label_url, tracking_number, _rate_cents = _create_shippo_label(
+        label_url, tracking_number, _rate_cents, label_error = _create_shippo_label_detailed(
             _shippo_address_to(
                 name=ship.get("name") or name,
                 street1=ship_addr.get("line1", ""),
@@ -10145,13 +10157,14 @@ def fulfill_order(session, meta):
                 state=ship_addr.get("state", ""),
                 zip_code=ship_addr.get("postal_code", ""),
                 country=ship_addr.get("country", "US"),
+                email=email,
             ),
             total_qty,
             order_ref=session_id,
         )
     except Exception as e:
         print(f"[stripe] shippo label failed for order {session_id}: {e}", flush=True)
-        label_url, tracking_number, _rate_cents = None, None, None
+        label_url, tracking_number, _rate_cents, label_error = None, None, None, str(e)[:200]
     label_created_at = now if label_url else ""
     cur = conn.execute(
         """INSERT INTO orders
@@ -10159,11 +10172,13 @@ def fulfill_order(session, meta):
             amount_total_cents, gift_card_code, gift_card_discount_cents,
             promo_code, reward_code, total_qty,
             shippo_label_url, shippo_tracking_number, shippo_label_created_at,
+            shippo_label_error,
             campaign_key, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (session_id, email, name, shipping_address, items_summary, amount_total,
          code, discount, promo, rcode, total_qty,
          label_url or "", tracking_number or "", label_created_at,
+         "" if label_url else (label_error or ""),
          campaign_key or None, now),
     )
     order_id = cur.lastrowid
@@ -10545,25 +10560,40 @@ def _cheapest_shipping_cents(dest_zip, total_qty, country="US"):
         return None
     return options[0]["amount_cents"]
 
-def _create_shippo_label(address_to, total_qty, order_ref=""):
+def _shippo_messages(data):
+    """Short human-readable reason from a Shippo response body, or ''."""
+    try:
+        msgs = (data or {}).get("messages") or []
+        texts = [str(m.get("text") or "") for m in msgs
+                 if isinstance(m, dict) and (m.get("text") or "").strip()]
+        if texts:
+            return "; ".join(texts)[:200]
+    except Exception:
+        pass
+    return ""
+
+
+def _create_shippo_label_detailed(address_to, total_qty, order_ref=""):
     """Create and purchase a Shippo shipping label.
 
     address_to: dict with name, street1, street2, city, state, zip, country.
-    Returns (label_url, tracking_number, rate_cents); (None, None, None)
-    on any failure. rate_cents is the cheapest Shippo rate in cents
-    (the EDI 810 uses it for the freight SAC segment).
-    NEVER raises — a label failure must never break order completion.
+    Returns (label_url, tracking_number, rate_cents, error); error is ''
+    on success and a short human-readable reason on failure.
+    NEVER raises and NEVER buys a label it cannot report -- a label
+    failure must never break order completion, but it must never be
+    silent either (Dec 2, 2026: the Laura Solis label attempt failed
+    on a missing sender email and the order showed nothing at all).
     """
     if not SHIPPO_API_KEY:
-        return None, None, None
+        return None, None, None, "shipping is not configured (no Shippo key)"
     try:
         total_qty = int(total_qty or 0)
     except (TypeError, ValueError):
         total_qty = 0
     if total_qty <= 0:
-        return None, None, None
+        return None, None, None, "nothing to ship (0 bags)"
     if not (address_to.get("zip") or "").strip():
-        return None, None, None
+        return None, None, None, "no destination ZIP"
     weight_oz = max(8 * total_qty, 8)
     parcel = {
         "length": "12", "width": "9", "height": "6",
@@ -10585,8 +10615,21 @@ def _create_shippo_label(address_to, total_qty, order_ref=""):
             },
             timeout=30,
         )
-        resp.raise_for_status()
-        rates = resp.json().get("rates") or []
+        try:
+            resp.raise_for_status()
+        except Exception:
+            reason = ""
+            try:
+                reason = _shippo_messages(resp.json())
+            except Exception:
+                reason = ""
+            msg = "Shippo refused the shipment (HTTP %s)" % getattr(resp, "status_code", "?")
+            if reason:
+                msg += ": " + reason
+            print(f"[shippo] label creation failed for order {order_ref}: {msg}", flush=True)
+            return None, None, None, msg[:200]
+        data = resp.json() or {}
+        rates = data.get("rates") or []
         best_rate_id = None
         best_cents = None
         for r in rates:
@@ -10601,8 +10644,12 @@ def _create_shippo_label(address_to, total_qty, order_ref=""):
                 best_cents = cents
                 best_rate_id = r.get("object_id")
         if not best_rate_id:
-            print(f"[shippo] no purchasable rates for order {order_ref}")
-            return None, None, None
+            msg = "Shippo returned no purchasable rates"
+            reason = _shippo_messages(data)
+            if reason:
+                msg += ": " + reason
+            print(f"[shippo] no purchasable rates for order {order_ref}", flush=True)
+            return None, None, None, msg[:200]
         tx = requests.post(
             "https://api.goshippo.com/transactions/",
             headers={
@@ -10612,20 +10659,61 @@ def _create_shippo_label(address_to, total_qty, order_ref=""):
             json={"rate": best_rate_id, "label_file_type": "PDF", "async": False},
             timeout=30,
         )
-        tx.raise_for_status()
-        tdata = tx.json()
+        try:
+            tx.raise_for_status()
+        except Exception:
+            reason = ""
+            try:
+                reason = _shippo_messages(tx.json())
+            except Exception:
+                reason = ""
+            msg = "Shippo label purchase failed (HTTP %s)" % getattr(tx, "status_code", "?")
+            if reason:
+                msg += ": " + reason
+            print(f"[shippo] label creation failed for order {order_ref}: {msg}", flush=True)
+            return None, None, None, msg[:200]
+        tdata = tx.json() or {}
         if tdata.get("status") != "SUCCESS":
+            msg = "Shippo label purchase failed"
+            reason = _shippo_messages(tdata)
+            if reason:
+                msg += ": " + reason
             print(f"[shippo] transaction not successful for order {order_ref}: "
-                  f"{tdata.get('messages')}")
-            return None, None, None
-        return tdata.get("label_url"), tdata.get("tracking_number"), best_cents
+                  f"{tdata.get('messages')}", flush=True)
+            return None, None, None, msg[:200]
+        return tdata.get("label_url"), tdata.get("tracking_number"), best_cents, ""
     except Exception as e:
-        print(f"[shippo] label creation failed for order {order_ref}: {e}")
-        return None, None, None
+        msg = "Shippo label creation failed: %s" % (e,)
+        print(f"[shippo] label creation failed for order {order_ref}: {e}", flush=True)
+        return None, None, None, msg[:200]
+
+
+def _create_shippo_label(address_to, total_qty, order_ref=""):
+    """Create and purchase a Shippo shipping label.
+
+    address_to: dict with name, street1, street2, city, state, zip, country.
+    Returns (label_url, tracking_number, rate_cents); (None, None, None)
+    on any failure. rate_cents is the cheapest Shippo rate in cents
+    (the EDI 810 uses it for the freight SAC segment).
+    NEVER raises — a label failure must never break order completion.
+    Thin wrapper over _create_shippo_label_detailed for callers that
+    do not store the failure reason (fundraiser, subscription renewal,
+    wholesale); order-creation paths use the detailed form so the
+    reason is recorded on the order instead of only in the server log.
+    """
+    label_url, tracking_number, rate_cents, _error = _create_shippo_label_detailed(
+        address_to, total_qty, order_ref=order_ref)
+    return label_url, tracking_number, rate_cents
 
 def _shippo_address_to(name="", street1="", street2="", city="", state="",
-                       zip_code="", country="US"):
-    """Build a Shippo address_to dict, dropping blank fields."""
+                       zip_code="", country="US", email=""):
+    """Build a Shippo address_to dict, dropping blank fields.
+
+    email is the recipient's order email when known: Shippo accepts it
+    on the destination address and uses it for delivery notices. It is
+    the CUSTOMER's email, never the sender's (the sender email lives
+    on SHIP_FROM). An empty or malformed value is left out entirely.
+    """
     addr = {"country": (country or "US").strip().upper()[:2] or "US"}
     if (name or "").strip():
         addr["name"] = name.strip()
@@ -10639,6 +10727,8 @@ def _shippo_address_to(name="", street1="", street2="", city="", state="",
         addr["state"] = state.strip()
     if (zip_code or "").strip():
         addr["zip"] = zip_code.strip()
+    if (email or "").strip() and "@" in (email or ""):
+        addr["email"] = email.strip()[:160]
     return addr
 
 @app.post("/api/shipping/rates")
@@ -11945,12 +12035,14 @@ def paypal_capture_order():
     except Exception:
         pass
     # Shippo label from the PayPal shipping address (never blocks the order).
+    # A failure is recorded on the order (shippo_label_error) so it shows
+    # in the Order hub instead of vanishing into the server log.
     pu0 = (pp.get("purchase_units") or [{}])[0]
     psh = pu0.get("shipping") or {}
     psh_name = psh.get("name")
     psh_name = psh_name.get("full_name") if isinstance(psh_name, dict) else psh_name
     paddr = psh.get("address") or {}
-    label_url, tracking_number, _rate_cents = _create_shippo_label(
+    label_url, tracking_number, _rate_cents, label_error = _create_shippo_label_detailed(
         _shippo_address_to(
             name=psh_name or name,
             street1=paddr.get("address_line_1", ""),
@@ -11959,6 +12051,7 @@ def paypal_capture_order():
             state=paddr.get("admin_area_1", ""),
             zip_code=paddr.get("postal_code", ""),
             country=paddr.get("country_code", "US"),
+            email=email,
         ),
         row["total_qty"] or 0,
         order_ref=f"paypal:{order_id}",
@@ -11976,12 +12069,14 @@ def paypal_capture_order():
             amount_total_cents, gift_card_code, gift_card_discount_cents,
             promo_code, reward_code, total_qty,
             shippo_label_url, shippo_tracking_number, shippo_label_created_at,
+            shippo_label_error,
             campaign_key, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (f"paypal:{order_id}", email, name, shipping, row["items_summary"],
          row["amount_total_cents"], code, discount, promo, prcode,
          row["total_qty"] or 0, label_url or "", tracking_number or "",
-         label_created_at, row["campaign_key"], now),
+         label_created_at, "" if label_url else (label_error or ""),
+         row["campaign_key"], now),
     )
     new_order_id = cur.lastrowid
     # Loyalty: mark a redeemed reward code as used (single use).
@@ -15316,7 +15411,7 @@ def admin_order_detail(order_id):
             "SELECT id, stripe_session_id, email, customer_name, shipping_address,"
             " items_summary, amount_total_cents, gift_card_code,"
             " gift_card_discount_cents, promo_code, reward_code, total_qty,"
-            " shippo_label_url, shippo_tracking_number, shippo_label_created_at, created_at"
+            " shippo_label_url, shippo_tracking_number, shippo_label_created_at, shippo_label_error, created_at"
             " FROM orders WHERE id = ?",
             (int(order_id) - 1000,),
         ).fetchone()
@@ -15325,7 +15420,7 @@ def admin_order_detail(order_id):
             "SELECT id, stripe_session_id, email, customer_name, shipping_address,"
             " items_summary, amount_total_cents, gift_card_code,"
             " gift_card_discount_cents, promo_code, reward_code, total_qty,"
-            " shippo_label_url, shippo_tracking_number, shippo_label_created_at, created_at"
+            " shippo_label_url, shippo_tracking_number, shippo_label_created_at, shippo_label_error, created_at"
             " FROM orders WHERE stripe_session_id = ?",
             (order_id,),
         ).fetchone()
@@ -15371,6 +15466,7 @@ def admin_order_detail(order_id):
         shippo_label_url=r["shippo_label_url"] or "",
         shippo_tracking_number=r["shippo_tracking_number"] or "",
         shippo_label_created_at=r["shippo_label_created_at"] or "",
+        shippo_label_error=r["shippo_label_error"] if "shippo_label_error" in r.keys() else "",
         payment_method="PayPal" if r["stripe_session_id"].startswith("paypal:") else "Stripe",
         created_at=r["created_at"],
     )
@@ -15390,7 +15486,69 @@ def admin_order_label(order_id):
         label_url=r["shippo_label_url"] or "",
         tracking_number=r["shippo_tracking_number"] or "",
         label_created_at=r["shippo_label_created_at"] or "",
+        label_error=r["shippo_label_error"] if "shippo_label_error" in r.keys() else "",
     )
+
+def _erp_label_address_for_order(conn, r):
+    """Rebuild the Shippo destination address for an orders row.
+
+    Best source first: the subscription record (sub_ orders), the
+    Stripe session's shipping details, or the stored shipping address
+    string as a last resort. Returns the address_to dict or None when
+    no usable address can be determined. Shared by the website-admin
+    retry endpoint and the ERP retry endpoint so both resolve the
+    address the same way. The customer's order email rides along when
+    the row has one (Shippo uses it for delivery notices).
+    """
+    stripe_id = r["stripe_session_id"] or ""
+    email = r["email"] if "email" in r.keys() else ""
+    address_to = None
+
+    # sub_ orders: the subscription holds the structured address.
+    if stripe_id.startswith("sub_"):
+        ren = conn.execute(
+            "SELECT subscription_id FROM subscription_renewals WHERE order_id = ?",
+            (r["id"],)).fetchone()
+        if ren:
+            sub = conn.execute(
+                "SELECT ship_name, ship_street, ship_city, ship_state, ship_zip,"
+                " ship_email FROM subscriptions WHERE id = ?",
+                (ren["subscription_id"],)).fetchone()
+            if sub:
+                address_to = _shippo_address_to(
+                    name=sub["ship_name"] or "", street1=sub["ship_street"] or "",
+                    city=sub["ship_city"] or "", state=sub["ship_state"] or "",
+                    zip_code=sub["ship_zip"] or "",
+                    email=(sub["ship_email"] if "ship_email" in sub.keys() else "") or email)
+
+    # Stripe orders: re-fetch shipping details from the Stripe session.
+    if address_to is None and not stripe_id.startswith("paypal:"):
+        try:
+            session = stripe.checkout.Session.retrieve(stripe_id)
+            ship = session.get("shipping_details") or {}
+            saddr = ship.get("address") or {}
+            address_to = _shippo_address_to(
+                name=ship.get("name") or r["customer_name"] or "",
+                street1=saddr.get("line1", ""), street2=saddr.get("line2", ""),
+                city=saddr.get("city", ""), state=saddr.get("state", ""),
+                zip_code=saddr.get("postal_code", ""),
+                country=saddr.get("country", "US"),
+                email=email)
+        except Exception:
+            address_to = None
+
+    # Last resort: parse the stored "line1, line2, city, state, zip, country"
+    # shipping address string.
+    if address_to is None:
+        parts = [p.strip() for p in (r["shipping_address"] or "").split(",")]
+        if len(parts) >= 5:
+            address_to = _shippo_address_to(
+                name=parts[0], street1="",
+                city=parts[-4], state=parts[-3], zip_code=parts[-2],
+                country=parts[-1] if len(parts) >= 6 else "US",
+                email=email)
+    return address_to
+
 
 @app.post("/api/admin/orders/<order_id>/create-label")
 def admin_order_create_label(order_id):
@@ -15398,7 +15556,11 @@ def admin_order_create_label(order_id):
 
     Rebuilds the destination address from the best available source:
     subscription record (sub_ orders), Stripe session shipping details,
-    or the stored shipping address string as a last resort.
+    or the stored shipping address string as a last resort. An order
+    that already has a label answers already=True and never buys a
+    second one. A failure stores the reason on the order
+    (shippo_label_error) and answers 502 with it, so the failure is
+    visible in the Order hub instead of only in the server log.
     """
     user = _current_member()
     if not _is_admin(user):
@@ -15415,79 +15577,43 @@ def admin_order_create_label(order_id):
                        tracking_number=r["shippo_tracking_number"] or "")
     stripe_id = r["stripe_session_id"] or ""
     total_qty = r["total_qty"] or 0
-    address_to = None
-
-    # sub_ orders: the subscription holds the structured address.
-    if stripe_id.startswith("sub_"):
-        ren = conn.execute(
-            "SELECT subscription_id FROM subscription_renewals WHERE order_id = ?",
-            (r["id"],)).fetchone()
-        if ren:
-            sub = conn.execute(
-                "SELECT ship_name, ship_street, ship_city, ship_state, ship_zip"
-                " FROM subscriptions WHERE id = ?",
-                (ren["subscription_id"],)).fetchone()
-            if sub:
-                address_to = _shippo_address_to(
-                    name=sub["ship_name"] or "", street1=sub["ship_street"] or "",
-                    city=sub["ship_city"] or "", state=sub["ship_state"] or "",
-                    zip_code=sub["ship_zip"] or "")
-
-    # Stripe orders: re-fetch shipping details from the Stripe session.
-    if address_to is None and not stripe_id.startswith("paypal:"):
-        try:
-            session = stripe.checkout.Session.retrieve(stripe_id)
-            ship = session.get("shipping_details") or {}
-            saddr = ship.get("address") or {}
-            address_to = _shippo_address_to(
-                name=ship.get("name") or r["customer_name"] or "",
-                street1=saddr.get("line1", ""), street2=saddr.get("line2", ""),
-                city=saddr.get("city", ""), state=saddr.get("state", ""),
-                zip_code=saddr.get("postal_code", ""),
-                country=saddr.get("country", "US"))
-        except Exception:
-            address_to = None
-
-    # Last resort: parse the stored "line1, line2, city, state, zip, country"
-    # shipping address string.
-    if address_to is None:
-        parts = [p.strip() for p in (r["shipping_address"] or "").split(",")]
-        if len(parts) >= 5:
-            address_to = _shippo_address_to(
-                name=parts[0], street1="",
-                city=parts[-4], state=parts[-3], zip_code=parts[-2],
-                country=parts[-1] if len(parts) >= 6 else "US")
+    address_to = _erp_label_address_for_order(conn, r)
     if address_to is None:
         conn.close()
         return jsonify(error="could not determine the shipping address"), 400
 
-    label_url, tracking_number, _rate_cents = _create_shippo_label(
+    label_url, tracking_number, _rate_cents, label_error = _create_shippo_label_detailed(
         address_to, total_qty, order_ref=stripe_id)
     if not label_url:
+        conn.execute("UPDATE orders SET shippo_label_error = ? WHERE id = ?",
+                     (label_error or "Shippo could not create a label", r["id"]))
+        conn.commit()
         conn.close()
-        return jsonify(error="Shippo could not create a label for this order"), 502
+        return jsonify(error="Shippo could not create a label for this order: "
+                            + (label_error or "unknown reason")), 502
     now = datetime.now(timezone.utc).isoformat()
     conn.execute(
         "UPDATE orders SET shippo_label_url = ?, shippo_tracking_number = ?,"
-        " shippo_label_created_at = ? WHERE id = ?",
+        " shippo_label_created_at = ?, shippo_label_error = '' WHERE id = ?",
         (label_url, tracking_number or "", now, r["id"]))
     conn.commit()
     conn.close()
     return jsonify(ok=True, label_url=label_url,
                    tracking_number=tracking_number or "")
 
+
 def _admin_find_order(conn, order_id):
     """Fetch an order row by friendly number or session ID (for admin label endpoints)."""
     if order_id.isdigit():
         return conn.execute(
-            "SELECT id, stripe_session_id, customer_name, shipping_address,"
+            "SELECT id, stripe_session_id, email, customer_name, shipping_address,"
             " total_qty, shippo_label_url, shippo_tracking_number,"
-            " shippo_label_created_at FROM orders WHERE id = ?",
+            " shippo_label_created_at, shippo_label_error FROM orders WHERE id = ?",
             (int(order_id) - 1000,)).fetchone()
     return conn.execute(
-        "SELECT id, stripe_session_id, customer_name, shipping_address,"
+        "SELECT id, stripe_session_id, email, customer_name, shipping_address,"
         " total_qty, shippo_label_url, shippo_tracking_number,"
-        " shippo_label_created_at FROM orders WHERE stripe_session_id = ?",
+        " shippo_label_created_at, shippo_label_error FROM orders WHERE stripe_session_id = ?",
         (order_id,)).fetchone()
 
 @app.get("/api/admin/orders")
@@ -72095,6 +72221,7 @@ def fundraiser_order_confirm():
                 city=(meta.get("ship_city") or "")[:120],
                 state=(meta.get("ship_state") or "")[:2],
                 zip_code=(meta.get("ship_zip") or "")[:10],
+                email=customer_email,
             ),
             total_qty,
             order_ref=order_number,
@@ -72521,13 +72648,16 @@ def _record_subscription_renewal_payment(conn, sub, renewal, items, amount, orde
         x for x in [sub["ship_name"], sub["ship_street"], sub["ship_city"],
                     sub["ship_state"], sub["ship_zip"]] if x)
     # Shippo label (never blocks the charge — blank fields = admin retry).
-    label_url, tracking_number, _rate_cents = _create_shippo_label(
+    # A failure is recorded on the order (shippo_label_error) so it shows
+    # in the Order hub instead of vanishing into the server log.
+    label_url, tracking_number, _rate_cents, label_error = _create_shippo_label_detailed(
         _shippo_address_to(
             name=sub["ship_name"] or "",
             street1=sub["ship_street"] or "",
             city=sub["ship_city"] or "",
             state=sub["ship_state"] or "",
             zip_code=sub["ship_zip"] or "",
+            email=sub["ship_email"] or "",
         ),
         bags,
         order_ref=order_ref,
@@ -72539,11 +72669,13 @@ def _record_subscription_renewal_payment(conn, sub, renewal, items, amount, orde
             amount_total_cents, gift_card_code, gift_card_discount_cents,
             promo_code, reward_code, total_qty,
             shippo_label_url, shippo_tracking_number, shippo_label_created_at,
+            shippo_label_error,
             created_at)
-           VALUES (?, ?, ?, ?, ?, ?, '', 0, '', '', ?, ?, ?, ?, ?)""",
+           VALUES (?, ?, ?, ?, ?, ?, '', 0, '', '', ?, ?, ?, ?, ?, ?)""",
         (order_ref, sub["ship_email"] or "", sub["ship_name"] or "",
          ship_addr, summary, amount, bags,
-         label_url or "", tracking_number or "", label_created_at, now))
+         label_url or "", tracking_number or "", label_created_at,
+         "" if label_url else (label_error or ""), now))
     order_id = cur.lastrowid
     # Advance the billing cycle from the later of the old billing date / today.
     days = SUB_FREQUENCIES.get(sub["frequency"], {}).get("days", 30)
@@ -98898,6 +99030,13 @@ def erp_batch_schedule(batch_id):
 
 _ERP_FULFILLMENT_STATUSES = ("new", "submitted", "accepted", "in_production", "ready", "shipped",
                              "picked_up", "cancelled", "partially_shipped")
+# Terminal statuses (Dec 2, 2026): once an order is shipped, picked up
+# or cancelled its fulfillment status is locked. The Order hub status
+# endpoint refuses any move OUT of these (400); the pick-list ship,
+# route-delivery and drop-ship flows call _erp_set_fulfillment
+# directly and only ever move an order INTO shipped, so they are
+# unaffected. Same-status (idempotent) posts are still allowed.
+_ERP_TERMINAL_STATUSES = ("shipped", "picked_up", "cancelled")
 _ERP_ORDER_SOURCES = ("stripe", "paypal", "wholesale")
 
 
@@ -99008,12 +99147,22 @@ def _erp_online_order(conn, source, order_id):
                 "total_cents": r["amount_total_cents"] or 0,
                 "total_qty": _erp_online_bags(r),
                 "tracking_number": r["shippo_tracking_number"] or "",
+                "shippo_tracking_number": r["shippo_tracking_number"] or "",
+                "shippo_label_url": r["shippo_label_url"] if "shippo_label_url" in r.keys() else "",
+                "shippo_label_created_at": r["shippo_label_created_at"] if "shippo_label_created_at" in r.keys() else "",
+                "shippo_label_error": r["shippo_label_error"] if "shippo_label_error" in r.keys() else "",
                 "created_at": r["created_at"]}
     if source == "paypal":
         r = conn.execute("SELECT * FROM paypal_orders WHERE id = ?",
                          (order_id,)).fetchone()
         if not r:
             return None
+        # The label for a PayPal website order lives on the orders-table
+        # copy (stripe_session_id 'paypal:<id>'), not on paypal_orders.
+        lab = conn.execute(
+            "SELECT shippo_label_url, shippo_tracking_number,"
+            " shippo_label_created_at, shippo_label_error FROM orders"
+            " WHERE stripe_session_id = ?", ("paypal:%d" % r["id"],)).fetchone()
         return {"source": "paypal", "id": r["id"],
                 "number": "#%d" % (1000 + r["id"]),
                 "customer_name": "",
@@ -99022,7 +99171,11 @@ def _erp_online_order(conn, source, order_id):
                 "items_summary": r["items_summary"] or "",
                 "total_cents": r["amount_total_cents"] or 0,
                 "total_qty": _erp_online_bags(r),
-                "tracking_number": "",
+                "tracking_number": lab["shippo_tracking_number"] if lab and lab["shippo_tracking_number"] else "",
+                "shippo_tracking_number": lab["shippo_tracking_number"] if lab and lab["shippo_tracking_number"] else "",
+                "shippo_label_url": lab["shippo_label_url"] if lab else "",
+                "shippo_label_created_at": lab["shippo_label_created_at"] if lab else "",
+                "shippo_label_error": lab["shippo_label_error"] if lab and "shippo_label_error" in lab.keys() else "",
                 "created_at": r["created_at"]}
     return None
 
@@ -103978,6 +104131,15 @@ def erp_order_set_status(source, order_id):
     if not _erp_order_brief(conn, source, order_id):
         conn.close()
         return jsonify(error="order not found"), 404
+    # Terminal lock (Dec 2, 2026): a shipped, picked up or cancelled
+    # order cannot move to any other status -- the mis-tap that marked
+    # #1002 Ready by accident must be impossible once it is shipped.
+    _cur = _erp_get_fulfillment(conn, source, order_id)
+    _cur_status = _cur["status"] if _cur else "new"
+    if _cur_status in _ERP_TERMINAL_STATUSES and status != _cur_status:
+        conn.close()
+        return jsonify(error="order is %s -- shipped, picked up and cancelled orders cannot change status"
+                       % _cur_status), 400
     if source == "wholesale" and status == "ready":
         # Phase 5: an order with a production checklist can't be marked ready
         # until every flavor is done.
@@ -109822,7 +109984,8 @@ def erp_wholesale_order_shipping_label(order_id):
         return jsonify(error="nothing to ship on this order"), 400
     address_to = _shippo_address_to(
         name=acct["name"] if acct else "", street1=addr["street"],
-        city=addr["city"], state=addr["state"], zip_code=addr["zip"], country="US")
+        city=addr["city"], state=addr["state"], zip_code=addr["zip"], country="US",
+        email=(acct["email"] if acct and "email" in acct.keys() else "") or "")
     label_url, tracking, rate_cents = _create_shippo_label(address_to, total_qty,
                                                order_ref=w["order_number"])
     if not label_url:
