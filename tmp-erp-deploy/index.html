@@ -41757,7 +41757,7 @@ function erpHrRoleSectionEmpty(v) {
    Day/Evening/Night/Weekend (checkboxes — tick every shift the role
    covers, or none); Employment Type is Full-time or Part-time,
    single choice from a dropdown; Job
-   category is Production/Event/Store/Drivers/Management; Reports to
+   category is Production/Event/Store/Drivers/Management/Corporate; Reports to
    is the free-text title of the supervisor — no role picker, no
    link. Then the four document sections, each its own full-width
    rich-text editor on its own row (label above, box spanning the
@@ -41830,7 +41830,7 @@ function erpHrRoleFormFields(role) {
   empTypeSel.value = r.employment_type || "";
   wrap.appendChild(erpField("Employment Type", empTypeSel));
   var catSel = document.createElement("select");
-  [["", "— Select —"], ["Production", "Production"], ["Event", "Event"], ["Store", "Store"], ["Drivers", "Drivers"], ["Management", "Management"]].forEach(function (p) {
+  [["", "— Select —"], ["Production", "Production"], ["Event", "Event"], ["Store", "Store"], ["Drivers", "Drivers"], ["Management", "Management"], ["Corporate", "Corporate"]].forEach(function (p) {
     var o = document.createElement("option");
     o.value = p[0];
     o.textContent = p[1];
