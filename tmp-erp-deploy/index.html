@@ -1536,6 +1536,12 @@ function renderRoute() {
     window.clearInterval(erpState.prodBoardTimer);
     erpState.prodBoardTimer = null;
   }
+  // Same for the Order hub live refresh (Dec 2, 2026): any route
+  // change stops the 30s order poll.
+  if (erpState.orderRefreshTimer) {
+    window.clearInterval(erpState.orderRefreshTimer);
+    erpState.orderRefreshTimer = null;
+  }
   // "Accept order" button from the new-order admin email: #/login?accept_order=W-1002
   if (erpSession().role === "admin") {
     var acceptNum = hashQueryParam("accept_order");
@@ -23848,6 +23854,63 @@ function erpShowPrintWholesalePackingSlip(o) {
   document.getElementById("erpPrintBack").addEventListener("click", erpHidePrintLabel);
 }
 
+/* ---------- Shippo shipping label print (Dec 2, 2026) ----------
+   The label is a 4x6 Shippo PDF hosted by Shippo, not HTML the ERP
+   can render itself, so the print view shows it in an iframe and the
+   Print button prints the PDF frame (pick the Zebra ZT420 in the
+   print dialog). If the frame cannot print — a hosted PDF in a
+   cross-origin frame — the button opens the PDF in a new tab instead,
+   where the browser PDF viewer prints it. This is the v1 path: the
+   ERP cannot push paper out of a physical printer by itself, so a
+   hands-free auto-print agent on the back-office PC is a separate
+   later step, not part of this change. */
+function erpShowPrintShippoLabel(o) {
+  var view = document.getElementById("erpPrintView");
+  if (!view) {
+    view = document.createElement("div");
+    view.id = "erpPrintView";
+    document.body.appendChild(view);
+  }
+  view.innerHTML = "";
+  var bar = document.createElement("div");
+  bar.className = "erp-print-bar";
+  var frame = document.createElement("iframe");
+  frame.src = o.shippo_label_url;
+  frame.title = "Shipping label" + (o.shippo_tracking_number ? " — " + o.shippo_tracking_number : "");
+  frame.style.width = "100%";
+  frame.style.height = "80vh";
+  frame.style.border = "0";
+  var go = document.createElement("button");
+  go.type = "button";
+  go.id = "erpPrintGo";
+  go.textContent = "Print label";
+  go.addEventListener("click", function () {
+    try {
+      frame.contentWindow.focus();
+      frame.contentWindow.print();
+    } catch (e) {
+      window.open(o.shippo_label_url, "_blank");
+    }
+  });
+  bar.appendChild(go);
+  var back = document.createElement("button");
+  back.type = "button";
+  back.id = "erpPrintBack";
+  back.textContent = "Back to order";
+  back.addEventListener("click", erpHidePrintLabel);
+  bar.appendChild(back);
+  var help = document.createElement("p");
+  help.className = "erp-print-help";
+  help.textContent = "4×6 Shippo label" +
+    (o.shippo_tracking_number ? " — tracking " + o.shippo_tracking_number : "") +
+    ". Pick the Zebra ZT420 in the print dialog.";
+  view.appendChild(bar);
+  view.appendChild(help);
+  view.appendChild(frame);
+  document.body.classList.add("erp-printing");
+  window.scrollTo(0, 0);
+}
+
 /* ---------- Order hub 5-pack: pick / pack / ship / label ---------- */
 function erpRenderOrderHubPack(body, o, id, source, onRefresh) {
   if (!o.lines || !o.lines.length) return;
@@ -25315,6 +25378,12 @@ async function loadErpOrdersDetail() {
 
 function renderErpOrdersDetail() {
   var els = adminDetailEls();
+  // Leaving the detail or the queue stops the live refresh; the
+  // detail/queue renders restart it when they apply.
+  if (erpState.orderRefreshTimer) {
+    window.clearInterval(erpState.orderRefreshTimer);
+    erpState.orderRefreshTimer = null;
+  }
   els.body.replaceChildren();
   if (erpState.selectedOrderSource && erpState.selectedOrderId) { renderErpOrderDetail(els.body); return; }
   if (erpState.selectedDisputeId) { renderErpDisputes(els.body); return; }
@@ -25398,6 +25467,10 @@ function renderErpOrderQueue(body) {
     empty.className = "admin-orders-empty";
     empty.textContent = "No orders match these filters.";
     wrap.appendChild(empty);
+    // Live refresh still applies to an empty queue: a new order from
+    // someone else must appear without a manual refresh.
+    erpState.orderQueueFingerprint = erpOrderQueueFingerprint(erpState.orders);
+    erpStartOrderRefreshTimer(body);
     return;
   }
   var table = document.createElement("table");
@@ -25443,12 +25516,100 @@ function renderErpOrderQueue(body) {
     tr.appendChild(erpCell("Total", erpMoney(o.total_cents)));
     var stTd = document.createElement("td");
     stTd.appendChild(erpChip(o.status, erpOrderStatusLabel(o.status)));
+    // Dec 2, 2026: a failed Shippo label must be visible in the queue,
+    // not only on the order detail — the detail carries the reason.
+    if ((o.source === "stripe" || o.source === "paypal") &&
+        !o.shippo_label_url && o.shippo_label_error) {
+      var lf = document.createElement("div");
+      lf.textContent = "Label failed";
+      lf.style.fontSize = "12px";
+      lf.style.color = "#c92e29";
+      lf.style.fontWeight = "700";
+      stTd.appendChild(lf);
+    }
     tr.appendChild(stTd);
     tr.appendChild(erpCell("Created", erpFmtDate(o.created_at)));
     tbody.appendChild(tr);
   });
   table.appendChild(tbody);
   wrap.appendChild(table);
+  // Live refresh (Dec 2, 2026): remember what this render showed so
+  // the 30s poll only re-renders when the queue actually changed.
+  erpState.orderQueueFingerprint = erpOrderQueueFingerprint(erpState.orders);
+  erpStartOrderRefreshTimer(body);
+}
+
+
+/* ---------- order hub live refresh (Dec 2, 2026) ---------- */
+// The queue and the open order detail re-fetch every 30 seconds -- the
+// same interval as the production board wall display -- and again when
+// the tab becomes visible, so a change made by someone else (Matt
+// marking #1002 shipped) shows without a manual refresh. The refresh
+// never clobbers typing: a tick is skipped while the status-note input
+// is focused or holds unsaved text, while a status action is in flight,
+// or while the queue search/filters have focus; and it only re-renders
+// when the fetched data actually differs, so an unchanged view never
+// flashes or loses its scroll position. No WebSocket/SSE -- polling only.
+function erpOrderFingerprint(o) {
+  var hist = (o.fulfillment && o.fulfillment.history) || [];
+  return [o.status, hist.length, o.shippo_label_url || "",
+    o.shippo_label_error || "", o.tracking_number || ""].join("|");
+}
+function erpOrderQueueFingerprint(orders) {
+  return (orders || []).map(function (o) {
+    return [o.id, o.source, o.status, o.total_cents,
+      o.shippo_label_url || "", o.shippo_label_error || ""].join(":");
+  }).join("|");
+}
+function erpStartOrderRefreshTimer(body) {
+  if (erpState.orderRefreshTimer) window.clearInterval(erpState.orderRefreshTimer);
+  erpState.orderRefreshTimer = window.setInterval(function () { erpOrderRefreshTick(body); }, 30000);
+}
+function erpOrderRefreshTick(body) {
+  // Self-clear when the Order hub is no longer the open section.
+  if ((location.hash || "").indexOf("#/orders") !== 0 || !document.body.contains(body)) {
+    if (erpState.orderRefreshTimer) window.clearInterval(erpState.orderRefreshTimer);
+    erpState.orderRefreshTimer = null;
+    return;
+  }
+  if (erpState.selectedOrderSource && erpState.selectedOrderId) {
+    // Order detail open: never interrupt typing or an in-flight action.
+    if (erpState.orderDetailBusy) return;
+    var note = document.getElementById("erpOrderNoteInput");
+    if (note && (document.activeElement === note || (note.value || "").trim() !== "")) return;
+    erpGet("/api/erp/orders/" + encodeURIComponent(erpState.selectedOrderSource) + "/" +
+      encodeURIComponent(String(erpState.selectedOrderId))).then(function (res) {
+      if (!res.order) return;
+      if (erpState.orderDetailFingerprint === undefined) return;
+      if (erpOrderFingerprint(res.order) !== erpState.orderDetailFingerprint) {
+        renderErpOrderDetail(body);
+      }
+    }).catch(function () { /* next tick retries */ });
+    return;
+  }
+  if (erpState.ordersView === "queue") {
+    // Queue open: never interrupt typing in the search box or a filter.
+    var ae = document.activeElement;
+    if (ae && body.contains(ae) &&
+        (ae.tagName === "INPUT" || ae.tagName === "SELECT" || ae.tagName === "TEXTAREA")) return;
+    var q = [];
+    if (erpState.ordersSourceFilter) q.push("source=" + encodeURIComponent(erpState.ordersSourceFilter));
+    if (erpState.ordersStatusFilter) q.push("status=" + encodeURIComponent(erpState.ordersStatusFilter));
+    if (erpState.ordersSearch) q.push("q=" + encodeURIComponent(erpState.ordersSearch));
+    var qs = q.length ? "?" + q.join("&") : "";
+    erpGet("/api/erp/orders" + qs).then(function (res) {
+      if (erpOrderQueueFingerprint(res.orders || []) !== erpState.orderQueueFingerprint) {
+        loadErpOrdersDetail();
+      }
+    }).catch(function () { /* next tick retries */ });
+  }
+}
+if (!erpState.orderRefreshListener) {
+  erpState.orderRefreshListener = true;
+  document.addEventListener("visibilitychange", function () {
+    if (document.hidden) return;
+    if (erpState.orderRefreshTimer) erpOrderRefreshTick(adminDetailEls().body);
+  });
 }
 
 
@@ -25456,6 +25617,13 @@ function renderErpOrderQueue(body) {
 function renderErpOrderDetail(body) {
   var source = erpState.selectedOrderSource;
   var id = erpState.selectedOrderId;
+  // A fresh render owns the refresh timer: clear any running one now;
+  // it restarts at the end of the build (see the live-refresh note
+  // after the status form), so a tick can never fire mid-render.
+  if (erpState.orderRefreshTimer) {
+    window.clearInterval(erpState.orderRefreshTimer);
+    erpState.orderRefreshTimer = null;
+  }
   setAdminDetailStatus("Loading order…");
   erpGet("/api/erp/orders/" + encodeURIComponent(source) + "/" + encodeURIComponent(String(id))).then(function (res) {
     var o = res.order;
@@ -25539,6 +25707,81 @@ function renderErpOrderDetail(body) {
       meta.appendChild(ls);
     }
     body.appendChild(meta);
+
+    // Shipping label (Dec 2, 2026): an online label is created at order
+    // creation; when that fails the reason is stored on the order and
+    // shown here with a retry button, so a missing label is never
+    // silent again. Print label opens the 4x6 Shippo PDF in the print
+    // view for the Zebra ZT420.
+    if (source === "stripe" || source === "paypal") {
+      var shipH = document.createElement("h3");
+      shipH.textContent = "Shipping label";
+      body.appendChild(shipH);
+      if (o.shippo_label_url) {
+        var shipOk = document.createElement("p");
+        shipOk.textContent = "Label ready" +
+          (o.shippo_tracking_number ? " — tracking " + o.shippo_tracking_number : "") +
+          (o.shippo_label_created_at ? " — created " + erpFmtDate(o.shippo_label_created_at) : "") + ".";
+        body.appendChild(shipOk);
+        var shipBar = document.createElement("div");
+        shipBar.className = "erp-toolbar";
+        var printBtn = document.createElement("button");
+        printBtn.type = "button";
+        printBtn.textContent = "Print label";
+        printBtn.addEventListener("click", function () { erpShowPrintShippoLabel(o); });
+        shipBar.appendChild(printBtn);
+        var openLink = document.createElement("a");
+        openLink.href = o.shippo_label_url;
+        openLink.target = "_blank";
+        openLink.rel = "noopener";
+        openLink.textContent = "Open label PDF";
+        shipBar.appendChild(openLink);
+        body.appendChild(shipBar);
+      } else {
+        if (o.shippo_label_error) {
+          var shipErr = document.createElement("p");
+          shipErr.style.color = "#c92e29";
+          shipErr.style.fontWeight = "700";
+          shipErr.textContent = "Label failed — " + o.shippo_label_error;
+          body.appendChild(shipErr);
+        } else {
+          var shipNone = document.createElement("p");
+          shipNone.textContent = "No shipping label yet for this order.";
+          body.appendChild(shipNone);
+        }
+        // Retry uses the existing website-admin endpoint
+        // POST /api/admin/orders/<id>/create-label (admin-only): it
+        // creates the label for an order missing one and answers
+        // already=True instead of buying a second one. The order ref
+        // is the friendly number for Stripe orders and the
+        // 'paypal:<id>' session id for PayPal orders.
+        if (erpIsAdmin()) {
+          var shipBar2 = document.createElement("div");
+          shipBar2.className = "erp-toolbar";
+          var labelBtn = document.createElement("button");
+          labelBtn.type = "button";
+          labelBtn.textContent = "Create shipping label";
+          labelBtn.addEventListener("click", function () {
+            var orderRef = source === "paypal" ? "paypal:" + String(id) : String(1000 + Number(id));
+            labelBtn.disabled = true;
+            erpState.orderDetailBusy = true;
+            setAdminDetailStatus("Creating shipping label…");
+            erpPost("/api/admin/orders/" + encodeURIComponent(orderRef) + "/create-label", {}).then(function (res) {
+              erpState.orderDetailBusy = false;
+              setAdminDetailStatus(res.already ? "Label already exists — showing the stored label." :
+                "Label created" + (res.tracking_number ? " — tracking " + res.tracking_number : "") + ".");
+              renderErpOrderDetail(body);
+            }).catch(function (error) {
+              erpState.orderDetailBusy = false;
+              labelBtn.disabled = false;
+              setAdminDetailStatus(error.message, true);
+            });
+          });
+          shipBar2.appendChild(labelBtn);
+          body.appendChild(shipBar2);
+        }
+      }
+    }
 
     // customer / account block
     if (o.shipping_address || o.account) {
@@ -25769,33 +26012,99 @@ function renderErpOrderDetail(body) {
     fwrap.appendChild(ftable);
     body.appendChild(fwrap);
 
+    // Order status (Dec 2, 2026): ONE primary button for the next step
+    // only. The old row of "Mark <every status>" buttons let a mis-tap
+    // jump #1002 to Ready by accident -- the buttons sat side by side
+    // and re-rendered into each other's spots. Back-a-step and Cancel
+    // live behind a "More actions" disclosure, never beside the primary
+    // button. Shipped / picked up / cancelled are terminal: no status
+    // button renders at all (the backend refuses the move too, so a
+    // stale page cannot force it). "Mark picked up" is deliberately
+    // gone from this form: store pickup is dormant (BOPIS gate, SOP
+    // 5.33), no order can be picked up, and the endpoint still accepts
+    // picked_up for the backend flows that need it.
     if (erpCan("orders.write")) {
       var fform = document.createElement("div");
       fform.className = "erp-form erp-form-inline";
       var noteInput = erpTextInput("note", "Status note (optional)");
+      noteInput.id = "erpOrderNoteInput";
       noteInput.style.minWidth = "220px";
       fform.appendChild(erpField("Note", noteInput));
-      ["new", "in_production", "ready", "shipped", "picked_up", "cancelled"].forEach(function (s) {
-        if (s === o.status) return;
-        var b = document.createElement("button");
-        b.type = "button";
-        b.textContent = "Mark " + erpOrderStatusLabel(s).toLowerCase();
-        b.addEventListener("click", function () {
-          b.disabled = true;
-          setAdminDetailStatus("Updating status…");
-          erpPost("/api/erp/orders/" + encodeURIComponent(source) + "/" +
-            encodeURIComponent(String(id)) + "/status",
-            {status: s, note: noteInput.value.trim()}).then(function () {
-            renderErpOrderDetail(body);
-          }).catch(function (error) {
-            b.disabled = false;
-            setAdminDetailStatus(error.message, true);
-          });
+      var nextStep = {new: "in_production", accepted: "in_production",
+        in_production: "ready", ready: "shipped",
+        partially_shipped: "shipped"}[o.status] || null;
+      var backStep = {in_production: "new", ready: "in_production",
+        partially_shipped: "ready"}[o.status] || null;
+      var terminal = ["shipped", "picked_up", "cancelled"].indexOf(o.status) !== -1;
+      var postStatus = function (btn, target) {
+        btn.disabled = true;
+        erpState.orderDetailBusy = true;
+        setAdminDetailStatus("Updating status…");
+        erpPost("/api/erp/orders/" + encodeURIComponent(source) + "/" +
+          encodeURIComponent(String(id)) + "/status",
+          {status: target, note: noteInput.value.trim()}).then(function () {
+          erpState.orderDetailBusy = false;
+          renderErpOrderDetail(body);
+        }).catch(function (error) {
+          erpState.orderDetailBusy = false;
+          btn.disabled = false;
+          setAdminDetailStatus(error.message, true);
         });
-        fform.appendChild(b);
-      });
+      };
+      if (terminal) {
+        var lockNote = document.createElement("p");
+        lockNote.textContent = "This order is " + erpOrderStatusLabel(o.status).toLowerCase() +
+          " — the status is locked and cannot be changed.";
+        fform.appendChild(lockNote);
+      } else {
+        if (nextStep) {
+          var nextBtn = document.createElement("button");
+          nextBtn.type = "button";
+          nextBtn.id = "erpOrderNextStepBtn";
+          nextBtn.textContent = "Mark " + erpOrderStatusLabel(nextStep).toLowerCase();
+          nextBtn.style.fontWeight = "800";
+          nextBtn.addEventListener("click", function () { postStatus(nextBtn, nextStep); });
+          fform.appendChild(nextBtn);
+        }
+        var more = document.createElement("details");
+        var moreSum = document.createElement("summary");
+        moreSum.textContent = "More actions";
+        more.appendChild(moreSum);
+        if (backStep) {
+          var backBtn = document.createElement("button");
+          backBtn.type = "button";
+          backBtn.textContent = "Back to " + erpOrderStatusLabel(backStep).toLowerCase();
+          backBtn.addEventListener("click", function () { postStatus(backBtn, backStep); });
+          more.appendChild(backBtn);
+        }
+        var cancelBtn = document.createElement("button");
+        cancelBtn.type = "button";
+        cancelBtn.textContent = "Cancel order";
+        var cancelArmed = false;
+        var cancelReset = null;
+        cancelBtn.addEventListener("click", function () {
+          if (!cancelArmed) {
+            cancelArmed = true;
+            cancelBtn.textContent = "Tap again to confirm cancel";
+            cancelReset = setTimeout(function () {
+              cancelArmed = false;
+              cancelBtn.textContent = "Cancel order";
+            }, 6000);
+            return;
+          }
+          if (cancelReset) clearTimeout(cancelReset);
+          postStatus(cancelBtn, "cancelled");
+        });
+        more.appendChild(cancelBtn);
+        fform.appendChild(more);
+      }
       body.appendChild(fform);
     }
+
+    // Live refresh (Dec 2, 2026): remember what this render showed so
+    // the 30s poll can tell whether someone else changed the order.
+    erpState.orderDetailFingerprint = erpOrderFingerprint(o);
+    erpStartOrderRefreshTimer(body);
 
     // Store pickup (BOPIS — DORMANT ONLY, SOP 5.33). Admin-only block.
     // The gate is a hardcoded server-side constant (BOPIS_ENABLED =
