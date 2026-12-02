@@ -31198,7 +31198,7 @@ def _hr_role_row(conn, role_id):
 HR_ROLE_SHIFTS = ("Day", "Evening", "Night", "Weekend")
 HR_ROLE_EMPLOYMENT_TYPES = ("Full-time", "Part-time")
 HR_ROLE_CATEGORIES = ("Production", "Event", "Store", "Drivers",
-                      "Management")
+                      "Management", "Corporate")
 
 
 def _hr_role_shifts_parse(value):
@@ -31333,10 +31333,10 @@ def _hr_role_fields(data, current=None):
             else data.get("job_category")
         if not isinstance(category, str):
             return None, ("job_category must be Production, Event,"
-                          " Store, Drivers, Management or blank")
+                          " Store, Drivers, Management, Corporate or blank")
         if category and category not in HR_ROLE_CATEGORIES:
             return None, ("job_category must be Production, Event,"
-                          " Store, Drivers, Management or blank")
+                          " Store, Drivers, Management, Corporate or blank")
         values["job_category"] = category
     current_active = True
     if current is not None:
