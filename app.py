@@ -597,6 +597,7 @@ _ERP_GRANTABLE_PERMS = (
     "batches.read", "batches.write",
     "orders.read", "orders.write",
     "accounts.read", "accounts.write",
+    "routes.read", "routes.visit", "routes.manage",
     "edi.read", "edi.write",
     "reports.read",
     "accounting.read", "accounting.write",
@@ -6355,6 +6356,45 @@ def init_db():
             ON erp_delivery_route_stops (order_source, order_id);
         CREATE UNIQUE INDEX IF NOT EXISTS uidx_erp_delivery_stops_route_order
             ON erp_delivery_route_stops (route_id, order_id);
+        -- Route sales (Dec 1, 2026): direct store delivery, bill what
+        -- sold. Par levels per stop per flavor; one visit row per stop
+        -- with one line per counted flavor. Shelf stock lives in the
+        -- visit lines, not the inventory ledger; the ledger holds HEN
+        -- and VAN stock only.
+        CREATE TABLE IF NOT EXISTS erp_route_stop_pars (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            account_id INTEGER NOT NULL,
+            flavor_name TEXT NOT NULL DEFAULT '',
+            par_bags INTEGER NOT NULL DEFAULT 0,
+            updated_by TEXT NOT NULL DEFAULT '',
+            updated_at TEXT NOT NULL DEFAULT '',
+            UNIQUE(account_id, flavor_name)
+        );
+        CREATE TABLE IF NOT EXISTS erp_route_visits (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            account_id INTEGER NOT NULL,
+            visited_at TEXT NOT NULL DEFAULT '',
+            visited_by TEXT NOT NULL DEFAULT '',
+            visited_by_staff_id INTEGER,
+            status TEXT NOT NULL DEFAULT 'draft',
+            invoice_id INTEGER,
+            note TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_erp_route_visits_account
+            ON erp_route_visits (account_id, id);
+        CREATE TABLE IF NOT EXISTS erp_route_visit_lines (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            visit_id INTEGER NOT NULL,
+            flavor_name TEXT NOT NULL DEFAULT '',
+            par_bags INTEGER,
+            prev_shelf_qty INTEGER,
+            counted_qty INTEGER NOT NULL DEFAULT 0,
+            sold_qty INTEGER NOT NULL DEFAULT 0,
+            fill_qty INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_erp_route_visit_lines_visit
+            ON erp_route_visit_lines (visit_id, flavor_name);
         -- Kit / bundle assembly (Wave 3 §4.2 item 10): the GENERIC
         -- mechanism for building multi-item kits from stock. A kit
         -- definition names its assembled output -- an existing inventory
@@ -7020,7 +7060,8 @@ def init_db():
                      ("billing_email", "TEXT NOT NULL DEFAULT ''"),
                      ("pricing_mode", "TEXT NOT NULL DEFAULT 'bag'"),
                      ("account_status", "TEXT NOT NULL DEFAULT 'active'"),
-                     ("staff_managed", "INTEGER NOT NULL DEFAULT 0")):
+                     ("staff_managed", "INTEGER NOT NULL DEFAULT 0"),
+                     ("route_stop", "INTEGER NOT NULL DEFAULT 0")):
         if col not in wacols:
             conn.execute("ALTER TABLE erp_wholesale_accounts ADD COLUMN %s %s" % (col, ddl))
     # Nov 17, 2026: customers no longer get portal accounts — employees create
@@ -7054,6 +7095,13 @@ def init_db():
                      ("sweet_case_price_cents", "INTEGER")):
         if col not in wacols3:
             conn.execute("ALTER TABLE erp_wholesale_accounts ADD COLUMN %s %s" % (col, ddl))
+    # Route sales (Dec 1, 2026): the route van is a location, not a
+    # warehouse -- the truck's stock. Seeded once, idempotently; loads
+    # and fills move stock HEN <-> VAN through the ledger like any
+    # other location. Never a second warehouse.
+    conn.execute("INSERT INTO erp_locations (code, name, type, active)"
+                 " SELECT 'VAN', 'Route van', 'van', 1"
+                 " WHERE NOT EXISTS (SELECT 1 FROM erp_locations WHERE code = 'VAN')")
     wolcols = [r["name"] for r in conn.execute("PRAGMA table_info(erp_wholesale_order_lines)").fetchall()]
     for col, ddl in (("qty_picked", "REAL NOT NULL DEFAULT 0"),
                      ("qty_shipped", "REAL NOT NULL DEFAULT 0")):
@@ -78907,6 +78955,71 @@ def erp_acct_get_invoice(invoice_id):
     return jsonify(invoice=out, company=company)
 
 
+def _acct_record_invoice_payment(conn, actor, invoice_id, amount, method, date,
+                                bank_account_id=None, qb_id=None):
+    """Shared invoice-payment posting (extracted Dec 1, 2026 for route
+    sales): the generic pay endpoint and the route-visit pay endpoint
+    both call this, so the behavior is identical. Guards, journal
+    Dr cash / Cr AR 1100, balance/status update, audit rows. Returns
+    (pay_dict, invoice_dict, None) or (None, None, (error, status)).
+    No commit -- the caller commits. On a posting failure nothing is
+    committed, so no half-payment can land."""
+    inv = conn.execute("SELECT * FROM erp_acct_invoices WHERE id = ?",
+                       (invoice_id,)).fetchone()
+    if not inv:
+        return None, None, ("invoice not found", 404)
+    if inv["status"] != "open":
+        return None, None, ("only an open invoice can be paid", 400)
+    if amount > inv["balance_cents"]:
+        return None, None, ("payment exceeds the invoice balance", 400)
+    cash_id, bank_err = _acct_cash_account_id(conn, bank_account_id)
+    if bank_err:
+        return None, None, (bank_err, 400)
+    ar_id = _acct_account_id_by_code(conn, ERP_ACCT_AR_CODE)
+    if not cash_id or not ar_id:
+        return None, None, ("chart of accounts is missing a required account", 500)
+    now = datetime.now(timezone.utc).isoformat()
+    cur = conn.execute(
+        "INSERT INTO erp_acct_payments (invoice_id, bill_id, date,"
+        " amount_cents, method, bank_account_id, journal_entry_id,"
+        " approval_note, qb_id, created_at)"
+        " VALUES (?, NULL, ?, ?, ?, ?, NULL, '', ?, ?)",
+        (invoice_id, date, amount, method, bank_account_id,
+         (qb_id or "").strip() or None, now))
+    pay_id = cur.lastrowid
+    entry_id, error = _acct_post_entry(
+        conn, actor, date, "Payment on invoice #%d" % invoice_id,
+        "payment", invoice_id,
+        [{"account_id": cash_id, "debit_cents": amount, "credit_cents": 0,
+          "memo": "Payment on invoice #%d" % invoice_id},
+         {"account_id": ar_id, "debit_cents": 0, "credit_cents": amount,
+          "memo": "Payment on invoice #%d" % invoice_id}])
+    if error:
+        return None, None, (error, 400)
+    conn.execute("UPDATE erp_acct_payments SET journal_entry_id = ? WHERE id = ?",
+                 (entry_id, pay_id))
+    new_balance = inv["balance_cents"] - amount
+    new_status = "paid" if new_balance == 0 else "open"
+    conn.execute("UPDATE erp_acct_invoices SET balance_cents = ?, status = ?"
+                 " WHERE id = ?", (new_balance, new_status, invoice_id))
+    _audit_pay_id = _acct_audit(conn, actor, "invoice.pay", "invoice",
+                                invoice_id,
+                                "payment #%d %d cents via %s new balance %d entry #%d"
+                                % (pay_id, amount, method, new_balance, entry_id))
+    # W2-N3: the amount still owed, before -> after (plus the status
+    # when the payment closes the invoice).
+    _erp_audit_change(conn, "acct", _audit_pay_id, "balance_cents",
+                      inv["balance_cents"], new_balance)
+    if new_status != inv["status"]:
+        _erp_audit_change(conn, "acct", _audit_pay_id, "status",
+                          inv["status"], new_status)
+    row = conn.execute("SELECT * FROM erp_acct_invoices WHERE id = ?",
+                       (invoice_id,)).fetchone()
+    pay = conn.execute("SELECT * FROM erp_acct_payments WHERE id = ?",
+                       (pay_id,)).fetchone()
+    return dict(pay), _acct_invoice_dict(row), None
+
+
 @app.post("/api/erp/accounting/invoices/<int:invoice_id>/pay")
 def erp_acct_pay_invoice(invoice_id):
     actor, err = _erp_check_perm("accounting.write")
@@ -78927,66 +79040,14 @@ def erp_acct_pay_invoice(invoice_id):
         except (TypeError, ValueError):
             return jsonify(error="bank_account_id must be a number"), 400
     conn = db()
-    inv = conn.execute("SELECT * FROM erp_acct_invoices WHERE id = ?",
-                       (invoice_id,)).fetchone()
-    if not inv:
+    pay, inv_dict, err = _acct_record_invoice_payment(
+        conn, actor, invoice_id, amount, method, date, bank_account_id,
+        (data.get("qb_id") or "").strip() or None)
+    if err:
         conn.close()
-        return jsonify(error="invoice not found"), 404
-    if inv["status"] != "open":
-        conn.close()
-        return jsonify(error="only an open invoice can be paid"), 400
-    if amount > inv["balance_cents"]:
-        conn.close()
-        return jsonify(error="payment exceeds the invoice balance"), 400
-    cash_id, bank_err = _acct_cash_account_id(conn, bank_account_id)
-    if bank_err:
-        conn.close()
-        return jsonify(error=bank_err), 400
-    ar_id = _acct_account_id_by_code(conn, ERP_ACCT_AR_CODE)
-    if not cash_id or not ar_id:
-        conn.close()
-        return jsonify(error="chart of accounts is missing a required account"), 500
-    now = datetime.now(timezone.utc).isoformat()
-    cur = conn.execute(
-        "INSERT INTO erp_acct_payments (invoice_id, bill_id, date,"
-        " amount_cents, method, bank_account_id, journal_entry_id,"
-        " approval_note, qb_id, created_at)"
-        " VALUES (?, NULL, ?, ?, ?, ?, NULL, '', ?, ?)",
-        (invoice_id, date, amount, method, bank_account_id,
-         (data.get("qb_id") or "").strip() or None, now))
-    pay_id = cur.lastrowid
-    entry_id, error = _acct_post_entry(
-        conn, actor, date, "Payment on invoice #%d" % invoice_id,
-        "payment", invoice_id,
-        [{"account_id": cash_id, "debit_cents": amount, "credit_cents": 0,
-          "memo": "Payment on invoice #%d" % invoice_id},
-         {"account_id": ar_id, "debit_cents": 0, "credit_cents": amount,
-          "memo": "Payment on invoice #%d" % invoice_id}])
-    if error:
-        conn.close()
-        return jsonify(error=error), 400
-    conn.execute("UPDATE erp_acct_payments SET journal_entry_id = ? WHERE id = ?",
-                 (entry_id, pay_id))
-    new_balance = inv["balance_cents"] - amount
-    new_status = "paid" if new_balance == 0 else "open"
-    conn.execute("UPDATE erp_acct_invoices SET balance_cents = ?, status = ?"
-                 " WHERE id = ?", (new_balance, new_status, invoice_id))
-    _audit_pay_id = _acct_audit(conn, actor, "invoice.pay", "invoice",
-                                invoice_id,
-                                "payment #%d %d cents via %s new balance %d entry #%d"
-                                % (pay_id, amount, method, new_balance, entry_id))
-    # W2-N3: the amount still owed, before -> after (plus the status
-    # when the payment closes the invoice).
-    _erp_audit_change(conn, "acct", _audit_pay_id, "balance_cents",
-                      inv["balance_cents"], new_balance)
-    if new_status != inv["status"]:
-        _erp_audit_change(conn, "acct", _audit_pay_id, "status",
-                          inv["status"], new_status)
+        return jsonify(error=err[0]), err[1]
     conn.commit()
-    row = conn.execute("SELECT * FROM erp_acct_invoices WHERE id = ?",
-                       (invoice_id,)).fetchone()
-    pay = conn.execute("SELECT * FROM erp_acct_payments WHERE id = ?",
-                       (pay_id,)).fetchone()
+    new_status = inv_dict["status"]
     conn.close()
     # Wave 3 B11 (SOP 10.13): invoice.paid fires only when this
     # payment closes the invoice (balance reaches 0); a partial
@@ -78994,12 +79055,12 @@ def erp_acct_pay_invoice(invoice_id):
     if new_status == "paid":
         _api_webhook_fire("invoice.paid",
                           {"invoice_id": invoice_id,
-                           "customer_name": inv["customer_name"],
-                           "total_cents": inv["total_cents"],
+                           "customer_name": inv_dict["customer_name"],
+                           "total_cents": inv_dict["total_cents"],
                            "amount_cents": amount,
-                           "payment_id": pay_id,
+                           "payment_id": pay["id"],
                            "paid_date": date})
-    return jsonify(invoice=_acct_invoice_dict(row), payment=dict(pay))
+    return jsonify(invoice=inv_dict, payment=pay)
 
 
 @app.post("/api/erp/accounting/invoices/<int:invoice_id>/void")
@@ -100002,6 +100063,650 @@ def erp_delivery_route_delete_stop(route_id, stop_id):
     return jsonify(route=out)
 
 
+# ---------------- route sales (direct store delivery, Dec 1, 2026) ----------------
+# Bill what sold: the driver counts the shelf, the visit invoices what
+# sold since the last visit at the account's wholesale price through the
+# existing AR path, and the shelf is filled back to par from the van.
+# Shelf stock lives in the visit lines, not the inventory ledger; the
+# ledger holds HEN and VAN stock only. Delivery routes
+# (/api/erp/delivery-routes/, SOP 5.37) are a different thing -- they
+# move wholesale ORDERS to a store; route sales sells off the shelf
+# with no order.
+
+def _erp_route_flavor_item(conn, flavor_name):
+    """The finished-goods POP-* item for a flavor name, or None. Same
+    match as _erp_recipe_finished_item, but from a flavor name
+    directly: exact '<Flavor> Popcorn' first, then flavor-key match.
+    Never invents a SKU."""
+    flavor = (flavor_name or "").strip()
+    if not flavor:
+        return None
+    row = conn.execute(
+        "SELECT * FROM erp_items WHERE type = 'popcorn' AND active = 1"
+        " AND name = ?", (flavor + " Popcorn",)).fetchone()
+    if row:
+        return row
+    key = _erp_flavor_key(flavor)
+    for it in conn.execute(
+            "SELECT * FROM erp_items WHERE type = 'popcorn' AND active = 1"
+            " ORDER BY name").fetchall():
+        if _erp_flavor_key(it["name"]) == key:
+            return it
+    return None
+
+
+def _erp_route_hend_location(conn):
+    """The Henderson stock location: code HEND in code, HEN in the live
+    DB (Dec 1, 2026) -- try both, then any active warehouse. Never
+    invents a location."""
+    for code in ("HEND", "HEN"):
+        row = _erp_get_location_by_code(conn, code)
+        if row:
+            return row
+    return conn.execute(
+        "SELECT * FROM erp_locations WHERE type = 'warehouse' AND active = 1"
+        " ORDER BY id LIMIT 1").fetchone()
+
+
+def _erp_route_van_location(conn):
+    """The route van location (code VAN, seeded in init_db)."""
+    return _erp_get_location_by_code(conn, "VAN")
+
+
+def _erp_route_prev_shelf(conn, account_id, flavor_name):
+    """Shelf qty after the last COMPLETED visit for this flavor at this
+    store (counted + filled), or None when there is no previous
+    completed visit. The first visit has no baseline."""
+    row = conn.execute(
+        "SELECT l.counted_qty, l.fill_qty FROM erp_route_visit_lines l"
+        " JOIN erp_route_visits v ON v.id = l.visit_id"
+        " WHERE v.account_id = ? AND l.flavor_name = ? AND v.status = 'completed'"
+        " ORDER BY v.id DESC LIMIT 1",
+        (account_id, flavor_name)).fetchone()
+    if not row:
+        return None
+    return int(row["counted_qty"] or 0) + int(row["fill_qty"] or 0)
+
+
+def _erp_route_visit_dict(conn, visit):
+    """Visit + lines + invoice/payment summary for API responses."""
+    d = dict(visit)
+    d["lines"] = [dict(l) for l in conn.execute(
+        "SELECT * FROM erp_route_visit_lines WHERE visit_id = ? ORDER BY flavor_name",
+        (visit["id"],)).fetchall()]
+    d["invoice"] = None
+    d["payments"] = []
+    if visit["invoice_id"]:
+        inv = conn.execute("SELECT * FROM erp_acct_invoices WHERE id = ?",
+                           (visit["invoice_id"],)).fetchone()
+        if inv:
+            d["invoice"] = _acct_invoice_dict(inv)
+            d["payments"] = [dict(p) for p in conn.execute(
+                "SELECT * FROM erp_acct_payments WHERE invoice_id = ? ORDER BY id",
+                (visit["invoice_id"],)).fetchall()]
+    return d
+
+
+def _erp_route_visit_row_for(conn, visit_id, staff_row):
+    """Visit row the actor may see, or None. Staff only ever see
+    visits they performed; another driver's visit is simply not found
+    (same shape as _erp_route_row_for for delivery routes)."""
+    if staff_row:
+        return conn.execute(
+            "SELECT * FROM erp_route_visits WHERE id = ?"
+            " AND visited_by_staff_id = ?", (visit_id, staff_row["id"])).fetchone()
+    return conn.execute(
+        "SELECT * FROM erp_route_visits WHERE id = ?", (visit_id,)).fetchone()
+
+
+def _erp_route_fefo_draw(conn, actor, item, from_loc_id, qty, ref_type, ref_id,
+                         note, to_loc_id=None):
+    """Draw qty bags of a finished-goods item from a location in FEFO
+    order: one movement per lot (untracked remainder with lot_code='').
+    Always posts the out leg (transfer_out); when to_loc_id is given it
+    also posts the matching transfer_in leg (a load). The caller
+    validates pickable stock first; this only posts."""
+    avg = int(item["avg_cost_cents"] or 0)
+    remaining = float(qty)
+    for lot_code, lqty, _seen in _erp_lot_balances(conn, item["id"], from_loc_id):
+        if remaining <= 1e-9:
+            break
+        take = min(float(lqty), remaining)
+        _erp_post_movement(conn, item["id"], from_loc_id, -take, "transfer_out",
+                           actor, ref_type=ref_type, ref_id=ref_id,
+                           lot_code=lot_code, unit_cost_cents=avg, note=note)
+        if to_loc_id is not None:
+            _erp_post_movement(conn, item["id"], to_loc_id, take, "transfer_in",
+                               actor, ref_type=ref_type, ref_id=ref_id,
+                               lot_code=lot_code, unit_cost_cents=avg, note=note)
+        remaining -= take
+    if remaining > 1e-9:
+        _erp_post_movement(conn, item["id"], from_loc_id, -remaining, "transfer_out",
+                           actor, ref_type=ref_type, ref_id=ref_id,
+                           lot_code="", unit_cost_cents=avg, note=note)
+        if to_loc_id is not None:
+            _erp_post_movement(conn, item["id"], to_loc_id, remaining, "transfer_in",
+                               actor, ref_type=ref_type, ref_id=ref_id,
+                               lot_code="", unit_cost_cents=avg, note=note)
+
+
+@app.get("/api/erp/routes/stops")
+def erp_route_stops():
+    actor, err = _erp_check_perm("routes.read")
+    if err:
+        return err
+    conn = db()
+    rows = conn.execute(
+        "SELECT * FROM erp_wholesale_accounts WHERE route_stop = 1 AND active = 1"
+        " ORDER BY name").fetchall()
+    out = []
+    for a in rows:
+        d = dict(a)
+        d["pars"] = [dict(p) for p in conn.execute(
+            "SELECT * FROM erp_route_stop_pars WHERE account_id = ? ORDER BY flavor_name",
+            (a["id"],)).fetchall()]
+        last = conn.execute(
+            "SELECT MAX(visited_at) AS last_visit FROM erp_route_visits"
+            " WHERE account_id = ? AND status = 'completed'", (a["id"],)).fetchone()
+        d["last_visit"] = last["last_visit"] if last else None
+        out.append(d)
+    conn.close()
+    return jsonify(stops=out)
+
+
+@app.post("/api/erp/routes/stops/<int:account_id>/flag")
+def erp_route_stop_flag(account_id):
+    actor, err = _erp_check_perm("routes.manage")
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    flag = bool(data.get("route_stop"))
+    conn = db()
+    acct = conn.execute("SELECT * FROM erp_wholesale_accounts WHERE id = ?",
+                        (account_id,)).fetchone()
+    if not acct:
+        conn.close()
+        return jsonify(error="wholesale account not found"), 404
+    conn.execute("UPDATE erp_wholesale_accounts SET route_stop = ? WHERE id = ?",
+                 (1 if flag else 0, account_id))
+    _erp_staff_audit(conn, actor,
+                     "routes.stop_flagged" if flag else "routes.stop_unflagged",
+                     "wholesale_account", account_id,
+                     "%s %s a route stop" % (acct["name"], "flagged as" if flag else "removed as"))
+    conn.commit()
+    conn.close()
+    return jsonify(route_stop=flag)
+
+
+@app.post("/api/erp/routes/stops/<int:account_id>/pars")
+def erp_route_stop_pars(account_id):
+    actor, err = _erp_check_perm("routes.manage")
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    pars = data.get("pars")
+    if not isinstance(pars, list):
+        return jsonify(error="pars must be a list of {flavor_name, par_bags}"), 400
+    conn = db()
+    acct = conn.execute("SELECT * FROM erp_wholesale_accounts WHERE id = ?",
+                        (account_id,)).fetchone()
+    if not acct:
+        conn.close()
+        return jsonify(error="wholesale account not found"), 404
+    if not acct["route_stop"]:
+        conn.close()
+        return jsonify(error="account is not flagged as a route stop"), 400
+    now = datetime.now(timezone.utc).isoformat()
+    for p in pars:
+        flavor = (p.get("flavor_name") or "").strip()
+        if not flavor:
+            conn.close()
+            return jsonify(error="flavor_name is required"), 400
+        if _erp_route_flavor_item(conn, flavor) is None:
+            conn.close()
+            return jsonify(error="unknown flavor: %s" % flavor), 400
+        try:
+            par = int(p.get("par_bags"))
+        except (TypeError, ValueError):
+            conn.close()
+            return jsonify(error="par_bags must be a whole number of bags"), 400
+        if isinstance(p.get("par_bags"), float) and float(p.get("par_bags")) != par:
+            conn.close()
+            return jsonify(error="par_bags must be a whole number of bags"), 400
+        if par < 0:
+            conn.close()
+            return jsonify(error="par_bags cannot be negative"), 400
+        if par == 0:
+            conn.execute("DELETE FROM erp_route_stop_pars"
+                         " WHERE account_id = ? AND flavor_name = ?",
+                         (account_id, flavor))
+        else:
+            cur = conn.execute(
+                "UPDATE erp_route_stop_pars SET par_bags = ?, updated_by = ?,"
+                " updated_at = ? WHERE account_id = ? AND flavor_name = ?",
+                (par, actor, now, account_id, flavor))
+            if cur.rowcount == 0:
+                conn.execute(
+                    "INSERT INTO erp_route_stop_pars (account_id, flavor_name,"
+                    " par_bags, updated_by, updated_at) VALUES (?, ?, ?, ?, ?)",
+                    (account_id, flavor, par, actor, now))
+    _erp_staff_audit(conn, actor, "routes.pars_set", "wholesale_account", account_id,
+                     "%s par levels set (%d flavors)" % (acct["name"], len(pars)))
+    conn.commit()
+    out = [dict(r) for r in conn.execute(
+        "SELECT * FROM erp_route_stop_pars WHERE account_id = ? ORDER BY flavor_name",
+        (account_id,)).fetchall()]
+    conn.close()
+    return jsonify(pars=out)
+
+
+@app.get("/api/erp/routes/van")
+def erp_route_van():
+    actor, err = _erp_check_perm("routes.read")
+    if err:
+        return err
+    conn = db()
+    van = _erp_route_van_location(conn)
+    if not van:
+        conn.close()
+        return jsonify(error="route van location not found"), 500
+    items = conn.execute(
+        "SELECT * FROM erp_items WHERE type = 'popcorn' AND active = 1 ORDER BY name").fetchall()
+    stock = []
+    for it in items:
+        on_hand = _erp_on_hand(conn, it["id"], van["id"])
+        pickable = _erp_pickable_qty(conn, it["id"], van["id"], bool(it["track_lots"]))
+        stock.append({"item_id": it["id"],
+                      "flavor": _erp_flavor_display(it["name"]),
+                      "on_hand": on_hand, "pickable": pickable})
+    loads = [dict(r) for r in conn.execute(
+        "SELECT l.*, i.name AS item_name FROM erp_stock_ledger l"
+        " JOIN erp_items i ON i.id = l.item_id"
+        " WHERE l.location_id = ? AND l.movement_type = 'transfer_in'"
+        " AND l.ref_type = 'route_load'"
+        " ORDER BY l.id DESC LIMIT 20", (van["id"],)).fetchall()]
+    conn.close()
+    return jsonify(van=dict(van), stock=stock, loads=loads)
+
+
+@app.post("/api/erp/routes/van/load")
+def erp_route_van_load():
+    actor, err = _erp_check_perm("routes.manage")
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    flavor = (data.get("flavor_name") or "").strip()
+    if not flavor:
+        return jsonify(error="flavor_name is required"), 400
+    try:
+        qty = int(data.get("qty_bags"))
+    except (TypeError, ValueError):
+        return jsonify(error="qty_bags must be a whole number of bags"), 400
+    if isinstance(data.get("qty_bags"), float) and float(data.get("qty_bags")) != qty:
+        return jsonify(error="qty_bags must be a whole number of bags"), 400
+    if qty <= 0:
+        return jsonify(error="qty_bags must be greater than zero"), 400
+    conn = db()
+    item = _erp_route_flavor_item(conn, flavor)
+    if not item:
+        conn.close()
+        return jsonify(error="unknown flavor: %s" % flavor), 400
+    hend = _erp_route_hend_location(conn)
+    if not hend:
+        conn.close()
+        return jsonify(error="no Henderson stock location found"), 400
+    van = _erp_route_van_location(conn)
+    if not van:
+        conn.close()
+        return jsonify(error="route van location not found"), 500
+    if hend["id"] == van["id"]:
+        conn.close()
+        return jsonify(error="Henderson and van locations are the same"), 400
+    pickable = _erp_pickable_qty(conn, item["id"], hend["id"], bool(item["track_lots"]))
+    if pickable + 1e-9 < qty:
+        conn.close()
+        return jsonify(error="insufficient stock of %s at %s (have %s, need %s)"
+                       % (item["name"], hend["code"], _erp_fmt_qty(pickable), _erp_fmt_qty(qty))), 400
+    group = "TR-" + secrets.token_hex(4).upper()
+    _erp_route_fefo_draw(conn, actor, item, hend["id"], qty, "route_load", group,
+                         "Load route van — %s" % item["name"], to_loc_id=van["id"])
+    _erp_staff_audit(conn, actor, "routes.van_loaded", "item", item["id"],
+                     "%d bags of %s loaded to the van (%s)" % (qty, item["name"], group))
+    conn.commit()
+    conn.close()
+    return jsonify(loaded={"flavor": flavor, "qty_bags": qty, "group": group})
+
+
+@app.post("/api/erp/routes/visits")
+def erp_route_create_visit():
+    actor, err = _erp_check_perm("routes.visit")
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    try:
+        account_id = int(data.get("account_id"))
+    except (TypeError, ValueError):
+        return jsonify(error="account_id is required"), 400
+    counts = data.get("counts")
+    if not isinstance(counts, list) or not counts:
+        return jsonify(error="counts must be a non-empty list of {flavor_name, counted_qty}"), 400
+    conn = db()
+    acct = conn.execute("SELECT * FROM erp_wholesale_accounts WHERE id = ?",
+                        (account_id,)).fetchone()
+    if not acct:
+        conn.close()
+        return jsonify(error="wholesale account not found"), 404
+    if not acct["route_stop"]:
+        conn.close()
+        return jsonify(error="account is not flagged as a route stop"), 400
+    staff_row = _erp_route_staff_row()
+    staff_id = staff_row["id"] if staff_row else None
+    seen = set()
+    lines = []
+    for c in counts:
+        flavor = (c.get("flavor_name") or "").strip()
+        if not flavor:
+            conn.close()
+            return jsonify(error="flavor_name is required"), 400
+        if flavor.lower() in seen:
+            conn.close()
+            return jsonify(error="duplicate flavor in counts: %s" % flavor), 400
+        seen.add(flavor.lower())
+        if _erp_route_flavor_item(conn, flavor) is None:
+            conn.close()
+            return jsonify(error="unknown flavor: %s" % flavor), 400
+        try:
+            counted = int(c.get("counted_qty"))
+        except (TypeError, ValueError):
+            conn.close()
+            return jsonify(error="counted_qty must be a whole number of bags"), 400
+        if isinstance(c.get("counted_qty"), float) and float(c.get("counted_qty")) != counted:
+            conn.close()
+            return jsonify(error="counted_qty must be a whole number of bags"), 400
+        if counted < 0:
+            conn.close()
+            return jsonify(error="counted_qty cannot be negative"), 400
+        par_row = conn.execute(
+            "SELECT par_bags FROM erp_route_stop_pars WHERE account_id = ? AND flavor_name = ?",
+            (account_id, flavor)).fetchone()
+        par = int(par_row["par_bags"]) if par_row else None
+        prev = _erp_route_prev_shelf(conn, account_id, flavor)
+        sold = max(0, prev - counted) if prev is not None else 0
+        fill = max(0, par - counted) if par is not None else 0
+        lines.append({"flavor_name": flavor, "par_bags": par, "prev_shelf_qty": prev,
+                      "counted_qty": counted, "sold_qty": sold, "fill_qty": fill})
+    today = datetime.now(timezone.utc).date().isoformat()
+    now = datetime.now(timezone.utc).isoformat()
+    cur = conn.execute(
+        "INSERT INTO erp_route_visits (account_id, visited_at, visited_by,"
+        " visited_by_staff_id, status, invoice_id, note, created_at)"
+        " VALUES (?, ?, ?, ?, 'draft', NULL, ?, ?)",
+        (account_id, today, actor, staff_id, (data.get("note") or "").strip(), now))
+    visit_id = cur.lastrowid
+    for ln in lines:
+        conn.execute(
+            "INSERT INTO erp_route_visit_lines (visit_id, flavor_name, par_bags,"
+            " prev_shelf_qty, counted_qty, sold_qty, fill_qty)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (visit_id, ln["flavor_name"], ln["par_bags"], ln["prev_shelf_qty"],
+             ln["counted_qty"], ln["sold_qty"], ln["fill_qty"]))
+    _erp_staff_audit(conn, actor, "routes.visit_created", "route_visit", visit_id,
+                     "visit #%d at %s (%d flavors counted)"
+                     % (visit_id, acct["name"], len(lines)))
+    conn.commit()
+    visit = conn.execute("SELECT * FROM erp_route_visits WHERE id = ?", (visit_id,)).fetchone()
+    out = _erp_route_visit_dict(conn, visit)
+    conn.close()
+    return jsonify(visit=out), 201
+
+
+@app.get("/api/erp/routes/visits")
+def erp_route_visits():
+    actor, err = _erp_check_perm("routes.read")
+    if err:
+        return err
+    conn = db()
+    staff_row = _erp_route_staff_row()
+    if staff_row:
+        rows = conn.execute(
+            "SELECT v.*, a.name AS account_name FROM erp_route_visits v"
+            " JOIN erp_wholesale_accounts a ON a.id = v.account_id"
+            " WHERE v.visited_by_staff_id = ? ORDER BY v.id DESC LIMIT 200",
+            (staff_row["id"],)).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT v.*, a.name AS account_name FROM erp_route_visits v"
+            " JOIN erp_wholesale_accounts a ON a.id = v.account_id"
+            " ORDER BY v.id DESC LIMIT 200").fetchall()
+    out = []
+    for r in rows:
+        d = dict(r)
+        d["total_sold"] = conn.execute(
+            "SELECT COALESCE(SUM(sold_qty), 0) FROM erp_route_visit_lines WHERE visit_id = ?",
+            (r["id"],)).fetchone()[0]
+        d["total_fill"] = conn.execute(
+            "SELECT COALESCE(SUM(fill_qty), 0) FROM erp_route_visit_lines WHERE visit_id = ?",
+            (r["id"],)).fetchone()[0]
+        out.append(d)
+    conn.close()
+    return jsonify(visits=out)
+
+
+@app.get("/api/erp/routes/visits/<int:visit_id>")
+def erp_route_visit_detail(visit_id):
+    actor, err = _erp_check_perm("routes.read")
+    if err:
+        return err
+    conn = db()
+    visit = _erp_route_visit_row_for(conn, visit_id, _erp_route_staff_row())
+    if not visit:
+        conn.close()
+        return jsonify(error="route visit not found"), 404
+    acct = conn.execute("SELECT * FROM erp_wholesale_accounts WHERE id = ?",
+                        (visit["account_id"],)).fetchone()
+    out = _erp_route_visit_dict(conn, visit)
+    out["account"] = dict(acct) if acct else None
+    conn.close()
+    return jsonify(visit=out)
+
+
+@app.post("/api/erp/routes/visits/<int:visit_id>/complete")
+def erp_route_complete_visit(visit_id):
+    actor, err = _erp_check_perm("routes.visit")
+    if err:
+        return err
+    conn = db()
+    visit = _erp_route_visit_row_for(conn, visit_id, _erp_route_staff_row())
+    if not visit:
+        conn.close()
+        return jsonify(error="route visit not found"), 404
+    if visit["status"] != "draft":
+        conn.close()
+        return jsonify(error="visit #%d is already %s" % (visit_id, visit["status"])), 409
+    acct = conn.execute("SELECT * FROM erp_wholesale_accounts WHERE id = ?",
+                        (visit["account_id"],)).fetchone()
+    if not acct:
+        conn.close()
+        return jsonify(error="wholesale account not found"), 404
+    lines = conn.execute(
+        "SELECT * FROM erp_route_visit_lines WHERE visit_id = ? ORDER BY flavor_name",
+        (visit_id,)).fetchall()
+    van = _erp_route_van_location(conn)
+    if not van:
+        conn.close()
+        return jsonify(error="route van location not found"), 500
+    # Validate-before-write: every fill must be covered by pickable VAN
+    # stock, and every sold flavor must price. Nothing is written here.
+    priced = []
+    for ln in lines:
+        item = _erp_route_flavor_item(conn, ln["flavor_name"])
+        if not item:
+            conn.close()
+            return jsonify(error="unknown flavor: %s" % ln["flavor_name"]), 400
+        if ln["fill_qty"] and ln["fill_qty"] > 0:
+            pickable = _erp_pickable_qty(conn, item["id"], van["id"], bool(item["track_lots"]))
+            if pickable + 1e-9 < ln["fill_qty"]:
+                conn.close()
+                return jsonify(error="insufficient van stock of %s (have %s, need %s)"
+                               % (item["name"], _erp_fmt_qty(pickable), _erp_fmt_qty(ln["fill_qty"]))), 400
+        if ln["sold_qty"] and ln["sold_qty"] > 0:
+            price_cents, _cat = _wholesale_flavor_price(conn, acct, ln["flavor_name"], ln["sold_qty"])
+            priced.append((ln, item, price_cents, int(price_cents) * int(ln["sold_qty"])))
+    total_sold_cents = sum(p[3] for p in priced)
+    invoice_id = None
+    inv_row = None
+    if total_sold_cents > 0:
+        _acct_ensure_sale_posts_table(conn)
+        if _acct_sale_posted(conn, "route_visit:%d" % visit_id):
+            conn.close()
+            return jsonify(error="visit #%d is already invoiced" % visit_id), 409
+        date = visit["visited_at"] or datetime.now(timezone.utc).date().isoformat()
+        try:
+            due = (datetime.strptime(date, "%Y-%m-%d").date()
+                   + timedelta(days=30)).isoformat()
+        except ValueError:
+            due = date
+        inv_lines = [{"description": "%s — %s bags" % (ln["flavor_name"], _erp_fmt_qty(ln["sold_qty"])),
+                      "qty": 1, "rate_cents": line_total}
+                     for ln, _item, _price, line_total in priced]
+        inv_row, error, _status = _acct_create_invoice_record(
+            conn, actor, acct["name"], acct["id"], "wholesale", date, due,
+            inv_lines, 0, ERP_ACCT_TAX_DEFAULT_JURISDICTION, None)
+        if error:
+            conn.close()
+            return jsonify(error=error), 400
+        invoice_id = inv_row["id"]
+        _acct_record_sale_post(conn, actor, "route_visit:%d" % visit_id, "route_visit",
+                               visit_id, inv_row["journal_entry_id"], invoice_id,
+                               "posted", total_sold_cents, 0, "")
+        _acct_audit(conn, actor, "sale.post", "sale_post",
+                    inv_row["journal_entry_id"],
+                    "route visit:%d invoice #%d entry #%d amount %d"
+                    % (visit_id, invoice_id, inv_row["journal_entry_id"], total_sold_cents))
+    # Fill the shelf from the van, FEFO, one transfer_out per lot.
+    for ln in lines:
+        if not ln["fill_qty"] or ln["fill_qty"] <= 0:
+            continue
+        item = _erp_route_flavor_item(conn, ln["flavor_name"])
+        _erp_route_fefo_draw(conn, actor, item, van["id"], ln["fill_qty"],
+                             "route_fill", str(visit_id),
+                             "Route visit #%d fill — %s" % (visit_id, acct["name"]))
+    conn.execute("UPDATE erp_route_visits SET status = 'completed', invoice_id = ? WHERE id = ?",
+                 (invoice_id, visit_id))
+    _erp_staff_audit(conn, actor, "routes.visit_completed", "route_visit", visit_id,
+                     "visit #%d at %s completed%s"
+                     % (visit_id, acct["name"],
+                        (" invoice #%d" % invoice_id) if invoice_id else " (nothing sold, no invoice)"))
+    conn.commit()
+    visit = conn.execute("SELECT * FROM erp_route_visits WHERE id = ?", (visit_id,)).fetchone()
+    out = _erp_route_visit_dict(conn, visit)
+    conn.close()
+    return jsonify(visit=out)
+
+
+@app.post("/api/erp/routes/visits/<int:visit_id>/pay")
+def erp_route_visit_pay(visit_id):
+    actor, err = _erp_check_perm("routes.visit")
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    amount = _acct_int_cents(data.get("amount_cents"))
+    if amount is None or amount < 1:
+        return jsonify(error="amount_cents must be whole cents greater than zero"), 400
+    method = (data.get("method") or "").strip().lower()
+    if method not in ("cash", "check", "card"):
+        return jsonify(error="method must be cash, check, or card"), 400
+    date = (data.get("date") or "").strip() or datetime.now(timezone.utc).date().isoformat()
+    if not _acct_valid_date(date):
+        return jsonify(error="date must be YYYY-MM-DD"), 400
+    conn = db()
+    visit = _erp_route_visit_row_for(conn, visit_id, _erp_route_staff_row())
+    if not visit:
+        conn.close()
+        return jsonify(error="route visit not found"), 404
+    if visit["status"] != "completed":
+        conn.close()
+        return jsonify(error="visit #%d is not completed yet" % visit_id), 400
+    if not visit["invoice_id"]:
+        conn.close()
+        return jsonify(error="visit #%d has no invoice (nothing sold)" % visit_id), 400
+    pay, inv_dict, err2 = _acct_record_invoice_payment(
+        conn, actor, visit["invoice_id"], amount, method, date)
+    if err2:
+        conn.close()
+        return jsonify(error=err2[0]), err2[1]
+    _erp_staff_audit(conn, actor, "routes.visit_paid", "route_visit", visit_id,
+                     "visit #%d payment %d cents via %s on invoice #%d"
+                     % (visit_id, amount, method, visit["invoice_id"]))
+    conn.commit()
+    new_status = inv_dict["status"]
+    conn.close()
+    if new_status == "paid":
+        _api_webhook_fire("invoice.paid",
+                          {"invoice_id": visit["invoice_id"],
+                           "customer_name": inv_dict["customer_name"],
+                           "total_cents": inv_dict["total_cents"],
+                           "amount_cents": amount,
+                           "payment_id": pay["id"],
+                           "paid_date": date})
+    return jsonify(invoice=inv_dict, payment=pay)
+
+
+@app.get("/api/erp/routes/sell-through")
+def erp_route_sell_through():
+    actor, err = _erp_check_perm("routes.read")
+    if err:
+        return err
+    try:
+        days = int(request.args.get("days") or 30)
+    except (TypeError, ValueError):
+        days = 30
+    days = max(1, min(days, 365))
+    account_id = request.args.get("account_id")
+    try:
+        account_id = int(account_id) if account_id not in (None, "") else None
+    except (TypeError, ValueError):
+        return jsonify(error="account_id must be a number"), 400
+    conn = db()
+    staff_row = _erp_route_staff_row()
+    cutoff = (datetime.now(timezone.utc).date() - timedelta(days=days)).isoformat()
+    params = [cutoff]
+    where = "v.status = 'completed' AND v.visited_at >= ?"
+    if staff_row:
+        where += " AND v.visited_by_staff_id = ?"
+        params.append(staff_row["id"])
+    if account_id is not None:
+        where += " AND v.account_id = ?"
+        params.append(account_id)
+    rows = conn.execute(
+        "SELECT v.account_id, l.flavor_name,"
+        " COALESCE(SUM(l.sold_qty), 0) AS sold,"
+        " COUNT(DISTINCT v.id) AS visits,"
+        " MAX(v.visited_at) AS last_visit"
+        " FROM erp_route_visit_lines l JOIN erp_route_visits v ON v.id = l.visit_id"
+        " WHERE " + where +
+        " GROUP BY v.account_id, l.flavor_name ORDER BY sold DESC",
+        params).fetchall()
+    out = []
+    for r in rows:
+        acct = conn.execute("SELECT * FROM erp_wholesale_accounts WHERE id = ?",
+                            (r["account_id"],)).fetchone()
+        par_row = conn.execute(
+            "SELECT par_bags FROM erp_route_stop_pars WHERE account_id = ? AND flavor_name = ?",
+            (r["account_id"], r["flavor_name"])).fetchone()
+        shelf = _erp_route_prev_shelf(conn, r["account_id"], r["flavor_name"])
+        out.append({"account_id": r["account_id"],
+                    "account_name": acct["name"] if acct else "",
+                    "flavor": r["flavor_name"],
+                    "sold": int(r["sold"] or 0),
+                    "visits": int(r["visits"] or 0),
+                    "last_visit": r["last_visit"],
+                    "par_bags": int(par_row["par_bags"]) if par_row else None,
+                    "current_shelf": shelf})
+    conn.close()
+    return jsonify(days=days, sell_through=out)
+
+
 @app.get("/api/erp/orders/<source>/<int:order_id>")
 def erp_order_detail(source, order_id):
     actor, err = _erp_check_perm("orders.read")
@@ -102888,6 +103593,9 @@ POPPY_EXCLUDED = {
     'erp_rfq_lines': 'line rows of an RFQ',
     'erp_rfq_quotes': 'quote rows of an RFQ',
     'erp_rfq_vendors': 'vendor rows of an RFQ',
+    'erp_route_stop_pars': 'config rows of a route stop; par levels are managed, not searched',
+    'erp_route_visit_lines': 'line rows of a route visit',
+    'erp_route_visits': 'visit rows of a route stop; staff see their own in Routes, never via Poppy',
     'erp_sales_quote_lines': 'line rows of a quote',
     'erp_sales_summaries': 'summary/aggregate rows',
     'erp_security_check_runs': 'audit/log rows, not a findable record',
