@@ -73,6 +73,10 @@ GIFT_CARD_PRODUCT_ID = os.environ.get("GIFT_CARD_PRODUCT_ID", "prod_VPQOMcf52Y1m
 SHIPPO_API_KEY = os.environ.get("SHIPPO_API_KEY", "")
 # Printful (merch POD fulfillment)
 PRINTFUL_API_KEY = os.environ.get("PRINTFUL_API_KEY", "")
+# Printify (mesh sneakers POD fulfillment, Dec 3, 2026). The token is
+# set in Railway; the code never invents one -- without it, Printify
+# submissions return "PRINTIFY_API_KEY not set" and the order stands.
+PRINTIFY_API_KEY = os.environ.get("PRINTIFY_API_KEY", "")
 SHIP_FROM = {
     "name": "Pop-A-Licious",
     # Shippo requires a sender email on address_from (Dec 2, 2026: the
@@ -1165,6 +1169,11 @@ def init_db():
         conn.execute("ALTER TABLE orders ADD COLUMN total_qty INTEGER NOT NULL DEFAULT 0")
     # Migration: Printful merch fulfillment fields on orders.
     for col in ("printful_order_id", "printful_status", "printful_tracking", "printful_carrier"):
+        if col not in ocols:
+            conn.execute(f"ALTER TABLE orders ADD COLUMN {col} TEXT NOT NULL DEFAULT ''")
+    # Migration: Printify merch fulfillment fields on orders (Dec 3, 2026:
+    # mesh sneakers are fulfilled by Printify, not Printful).
+    for col in ("printify_order_id", "printify_status"):
         if col not in ocols:
             conn.execute(f"ALTER TABLE orders ADD COLUMN {col} TEXT NOT NULL DEFAULT ''")
     # Migration: campaign_key attribution stamp (Dept 8, SOP 8.30, Wave 3
@@ -10221,6 +10230,40 @@ def fulfill_order(session, meta):
             )
         else:
             printful_error = pf_err or "unknown error"
+    # Printify: forward any mesh-sneaker items to Printify (Dec 3, 2026).
+    # Same never-blocks rule as Printful; an order may carry both
+    # Printful and Printify items and each goes to its own provider.
+    printify_items = _parse_merch_items(items_summary, PRINTIFY_MERCH)
+    printify_order_id, printify_error = "", ""
+    if printify_items:
+        pr_recipient = {
+            "name": ship.get("name") or name,
+            "address1": ship_addr.get("line1", ""),
+            "address2": ship_addr.get("line2", ""),
+            "city": ship_addr.get("city", ""),
+            "state_code": ship_addr.get("state", ""),
+            "country_code": ship_addr.get("country", "US"),
+            "zip": ship_addr.get("postal_code", ""),
+            "email": email,
+        }
+        try:
+            pr_id, pr_err = submit_printify_order(pr_recipient, printify_items,
+                                                  order_ref=session_id)
+        except Exception as e:
+            # submit_printify_order returns (None, error) on HTTP/API
+            # failures, but its pre-request SKU lookup can raise -- that
+            # must never lose the order row.
+            print(f"[stripe] printify submit failed for order {session_id}: {e}", flush=True)
+            pr_id, pr_err = None, str(e)
+        if pr_id:
+            printify_order_id = str(pr_id)
+            conn.execute(
+                "UPDATE orders SET printify_order_id = ?, printify_status = 'submitted'"
+                " WHERE stripe_session_id = ?",
+                (printify_order_id, session_id),
+            )
+        else:
+            printify_error = pr_err or "unknown error"
     # Analytics: this shopper's cart converted — not abandoned.
     if email:
         conn.execute(
@@ -11024,6 +11067,25 @@ PRINTFUL_MERCH = {
 }
 
 
+# Printify (mesh sneakers POD fulfillment, Dec 3, 2026). The Printful
+# shoe templates print only the side panels (white toe cap/tongue), so
+# the shoe line moved to Printify mesh sneakers, whose all-over print
+# covers the whole upper including the toe. WHITE sole only — the
+# black-sole variants exist in Printify but are not sold. The size run
+# skips US 8, 9, 10.5, 11.5 (no such variants); do not invent them.
+PRINTIFY_MERCH = {
+    "MERCH-MESH-SNEAKERS": {  # Men's Mesh Sneakers (Smart Printee, dye-sublimation)
+        "name": "Men's Mesh Sneakers", "price_cents": 6500,
+        "shop_id": 30010913,
+        "product_id": "6b11bd78778e38644c0453a5",
+        "provider_id": 90,
+        "variants": {"5": 80915, "6": 80917, "7": 80919, "7.5": 80921,
+                     "8.5": 80923, "9.5": 80925, "10": 80927, "11": 80929,
+                     "12": 80931},
+    },
+}
+
+
 def _printful_headers():
     return {"Authorization": f"Bearer {PRINTFUL_API_KEY}"}
 
@@ -11080,27 +11142,112 @@ def submit_printful_order(recipient, merch_items, order_ref=""):
     return result.get("id"), None
 
 
-def _parse_merch_items(items_summary):
+def _printify_headers():
+    return {"Authorization": f"Bearer {PRINTIFY_API_KEY}",
+            "Content-Type": "application/json"}
+
+
+def _split_name(full_name):
+    """Split a full name into (first_name, last_name) for Printify's
+    address_to. A single word becomes the first name with an empty last."""
+    parts = (full_name or "").strip().split()
+    if not parts:
+        return "", ""
+    if len(parts) == 1:
+        return parts[0], ""
+    return " ".join(parts[:-1]), parts[-1]
+
+
+def submit_printify_order(recipient, merch_items, order_ref=""):
+    """Submit merch items to Printify. Returns (printify_order_id, error).
+
+    recipient: dict with name, address1, address2, city, state_code,
+               country_code, zip, email, phone (optional).
+    merch_items: list of (sku_base, size, quantity), e.g.
+                 ("MERCH-MESH-SNEAKERS", "8.5", 1).
+    Mirrors submit_printful_order's return contract. All items must be
+    in the same Printify shop (true today: one shop, one product).
+    """
+    if not PRINTIFY_API_KEY:
+        return None, "PRINTIFY_API_KEY not set"
+    items = []
+    shop_id = None
+    for sku_base, size, qty in merch_items:
+        prod = PRINTIFY_MERCH.get(sku_base)
+        if not prod:
+            return None, f"unknown merch SKU {sku_base}"
+        variant_id = prod["variants"].get(size)
+        if not variant_id:
+            return None, f"unknown size {size} for {sku_base}"
+        if shop_id is None:
+            shop_id = prod["shop_id"]
+        elif shop_id != prod["shop_id"]:
+            return None, "printify items span multiple shops"
+        items.append({
+            "product_id": prod["product_id"],
+            "variant_id": variant_id,
+            "quantity": int(qty) or 1,
+        })
+    if not items:
+        return None, "no merch items"
+    first_name, last_name = _split_name(recipient.get("name", ""))
+    payload = {
+        "external_id": order_ref or None,
+        "line_items": items,
+        "shipping_method": 1,  # Standard
+        "send_shipping_notification": False,
+        "address_to": {
+            "first_name": first_name,
+            "last_name": last_name,
+            "email": recipient.get("email", ""),
+            "phone": recipient.get("phone", ""),
+            "country": recipient.get("country_code", "US"),
+            "region": recipient.get("state_code", ""),
+            "address1": recipient.get("address1", ""),
+            "address2": recipient.get("address2", ""),
+            "city": recipient.get("city", ""),
+            "zip": recipient.get("zip", ""),
+        },
+    }
+    try:
+        r = requests.post(
+            f"https://api.printify.com/v1/shops/{shop_id}/orders.json",
+            headers=_printify_headers(), json=payload, timeout=30)
+        data = r.json()
+    except Exception as e:
+        return None, f"printify request failed: {e}"
+    if r.status_code not in (200, 201):
+        return None, f"printify error {r.status_code}: {str(data)[:300]}"
+    order_id = data.get("id")
+    if not order_id:
+        return None, "printify response missing order id"
+    return str(order_id), None
+
+
+def _parse_merch_items(items_summary, merch_map=None):
     """Extract merch (sku_base, size, qty) triples from the order items summary.
 
     The site cart encodes merch SKUs in the product name as MERCH-{product}-{size}.
     The summary format is "{qty}x {name}" (e.g. "2x MERCH-TEE-M Big Flavor Tee (M)").
+    merch_map defaults to PRINTFUL_MERCH; pass PRINTIFY_MERCH to parse
+    Printify items. Sizes may be decimal (Printify shoe sizes: 7.5, 8.5, 9.5).
     Returns a list of (sku_base, size, qty).
     """
     found = []
     if not items_summary:
         return found
+    merch_map = merch_map if merch_map is not None else PRINTFUL_MERCH
     # Match longest SKU bases first so MERCH-VINTAGE-TEE wins over MERCH-TEE.
-    bases = sorted(PRINTFUL_MERCH.keys(), key=len, reverse=True)
+    bases = sorted(merch_map.keys(), key=len, reverse=True)
     for chunk in re.split(r"[;\n,]", items_summary):
         # Find qty prefix like "2x " at the start of the chunk.
         qm = re.match(r"\s*(\d+)\s*[x×]\s*", chunk)
         qty = int(qm.group(1)) if qm else 1
         for base in bases:
-            m = re.search(re.escape(base) + r"-([A-Z0-9]+)\b", chunk)
+            m = re.search(re.escape(base) + r"-([A-Z0-9]+(?:\.[0-9]+)?)\b", chunk)
             if m:
                 size = m.group(1)
-                if size in PRINTFUL_MERCH[base]["variants"]:
+                if size in merch_map[base]["variants"]:
                     found.append((base, size, qty))
                 break
     return found
@@ -11165,6 +11312,14 @@ def merch_catalog():
                             key=lambda s: ({"XS": 0, "S": 1, "M": 2, "L": 3, "XL": 4,
                                             "2XL": 5, "3XL": 6, "4XL": 7, "5XL": 8,
                                             "OS": 9, "11OZ": 10, "3X3": 11}.get(s, 99), s)),
+        })
+    for sku, prod in PRINTIFY_MERCH.items():
+        items.append({
+            "sku": sku,
+            "name": prod["name"],
+            "price_cents": prod["price_cents"],
+            "sizes": sorted(prod["variants"].keys(), key=lambda s: float(s)),
+            "provider": "printify",
         })
     return jsonify(items=items)
 
@@ -12106,6 +12261,32 @@ def paypal_capture_order():
                 "UPDATE orders SET printful_order_id = ?, printful_status = 'submitted'"
                 " WHERE stripe_session_id = ?",
                 (str(pf_id), f"paypal:{order_id}"),
+            )
+    # Printify: forward any mesh-sneaker items to Printify (Dec 3, 2026).
+    # Same never-blocks rule as Printful.
+    printify_items = _parse_merch_items(row["items_summary"], PRINTIFY_MERCH)
+    if printify_items:
+        pr_recipient = {
+            "name": psh_name or name,
+            "address1": paddr.get("address_line_1", ""),
+            "address2": paddr.get("address_line_2", ""),
+            "city": paddr.get("admin_area_2", ""),
+            "state_code": paddr.get("admin_area_1", ""),
+            "country_code": paddr.get("country_code", "US"),
+            "zip": paddr.get("postal_code", ""),
+            "email": email,
+        }
+        try:
+            pr_id, pr_err = submit_printify_order(pr_recipient, printify_items,
+                                                  order_ref=f"paypal:{order_id}")
+        except Exception as e:
+            print(f"[paypal] printify submit failed for order {order_id}: {e}", flush=True)
+            pr_id, pr_err = None, str(e)
+        if pr_id:
+            conn.execute(
+                "UPDATE orders SET printify_order_id = ?, printify_status = 'submitted'"
+                " WHERE stripe_session_id = ?",
+                (str(pr_id), f"paypal:{order_id}"),
             )
     # Analytics: this shopper's cart converted — not abandoned.
     if email:
