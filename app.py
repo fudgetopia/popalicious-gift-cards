@@ -86377,6 +86377,20 @@ def _qb_reconcile_fetch_all(client, entity, where=None):
     return out
 
 
+def _qb_reconcile_as_list(value):
+    """A QBO nested object (LinkedTxn, PaymentMethodRef, Line) as a
+    list of dicts. QBO's query endpoint sometimes returns a single
+    nested object as a one-element array instead of an object -- live,
+    a Dec 2, 2026 payment came back that way and the reconcile
+    crashed with `'list' object has no attribute 'get'`. Dict ->
+    [dict]; list -> its dict members; anything else -> []."""
+    if isinstance(value, list):
+        return [v for v in value if isinstance(v, dict)]
+    if isinstance(value, dict):
+        return [value]
+    return []
+
+
 def _qb_pull_load_snapshot():
     """(snapshot dict, read path) or (None, None) when no snapshot
     file exists. A malformed file raises ValueError."""
@@ -117882,7 +117896,9 @@ def erp_admin_qb_reconcile():
                 continue
             pid = str(pay.get("Id") or "")
             pdate = (pay.get("TxnDate") or "").strip()
-            method = ((pay.get("PaymentMethodRef") or {}).get("name")
+            method_refs = _qb_reconcile_as_list(
+                pay.get("PaymentMethodRef"))
+            method = ((method_refs[0].get("name") if method_refs else "")
                       or "").strip() or "QuickBooks"
             if not pid or not _acct_valid_date(pdate):
                 flagged.append({"qb_payment_id": pid, "date": pdate,
@@ -117893,15 +117909,14 @@ def erp_admin_qb_reconcile():
                                 "reason": "missing id or date"})
                 continue
             links = []
-            for ln in pay.get("Line") or []:
-                if not isinstance(ln, dict):
-                    continue
-                txn = ln.get("LinkedTxn") or {}
-                if txn.get("TxnType") != "Invoice":
-                    continue
-                links.append({
-                    "qb_invoice_id": str(txn.get("TxnId") or ""),
-                    "amount_cents": _qb_pull_to_cents(ln.get("Amount"))})
+            for ln in _qb_reconcile_as_list(pay.get("Line")):
+                for txn in _qb_reconcile_as_list(ln.get("LinkedTxn")):
+                    if txn.get("TxnType") != "Invoice":
+                        continue
+                    links.append({
+                        "qb_invoice_id": str(txn.get("TxnId") or ""),
+                        "amount_cents":
+                            _qb_pull_to_cents(ln.get("Amount"))})
             if not links:
                 flagged.append({"qb_payment_id": pid, "date": pdate,
                                 "method": method,
