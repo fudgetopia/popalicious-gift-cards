@@ -117724,12 +117724,17 @@ def erp_admin_qb_reconcile():
     Step A pulls QB Payments since `since` and applies each linked
     invoice payment to the matching ERP invoice via
     _acct_record_invoice_payment (true QB date/method/amount, qb_id =
-    the QB payment id). Step B pulls open QB invoices (Balance > 0,
-    any date -- the unbounded fetch is what finds pre-migration open
-    invoices such as a June invoice still open in QB) and creates the
-    ones dated >= since that have no ERP counterpart, through
+    the QB payment id). Step B pulls QB invoices (any date -- the
+    unbounded fetch is what finds pre-migration open invoices such as
+    a June invoice still open in QB) and creates the ones dated >=
+    since that have no ERP counterpart, through
     _acct_create_invoice_record, then applies their linked payments in
-    the same run so the balance lands on the QB Balance. Step C lists
+    the same run so the balance lands on the QB Balance. That covers
+    open invoices (Balance > 0) AND paid ones (Balance 0) whose
+    fetched payments cover the full total -- a paid invoice with no
+    covering payment is skipped, not imported. A payment Step A
+    flagged as no_erp_invoice is un-flagged once Step B imports its
+    invoice, so it is reported once. Step C lists
     paid-in-ERP-but-open-in-QB invoices for review and never changes
     them. Dry run writes nothing. A 429 stops the run immediately with
     partial progress; a failed run never applies anything, because both
@@ -117951,13 +117956,20 @@ def erp_admin_qb_reconcile():
             row = _qb_pull_invoice_row(inv)
             if row is None:
                 continue
-            if row["balance_cents"] == 0:
-                # Paid in QuickBooks (Balance 0): not an open
-                # receivable, so not an import candidate. The fetch
+            if row["balance_cents"] == 0 and \
+                    linked_amounts.get(norm, 0) != row["total_cents"]:
+                # Paid in QuickBooks (Balance 0) with no payment in
+                # this run covering the full total: not an import
+                # candidate -- it was paid some other way (a credit
+                # memo, or a payment outside the since window), so
+                # there is nothing to record against it. The fetch
                 # can no longer filter Balance in QBO (the parser
                 # rejects `Balance > 0`), so open-ness is checked
                 # here, before the footing check -- otherwise a paid
                 # invoice would be misreported as lines_do_not_foot.
+                # When the fetched payments DO cover the total, the
+                # invoice is imported below and its payments are
+                # applied in the same run, so it lands paid.
                 continue
             base = {"qb_invoice_id": norm,
                     "qb_doc_number": row["doc_number"],
@@ -118007,8 +118019,13 @@ def erp_admin_qb_reconcile():
             tax = row["tax_cents"] or 0
             if lerr or subtotal != row["subtotal_cents"] \
                     or subtotal + tax != row["total_cents"] \
-                    or not (0 < row["balance_cents"]
+                    or not (0 <= row["balance_cents"]
                             <= row["total_cents"]):
+                # A zero balance is allowed here only for a fully-paid
+                # candidate (the skip above already refused one whose
+                # payments do not cover the total); the
+                # unexplained_balance check below still refuses a zero
+                # balance the linked payments do not explain.
                 needs_review.append(dict(
                     base, reason="lines_do_not_foot",
                     detail=(lerr or "lines subtotal %d + tax %d != "
@@ -118058,6 +118075,17 @@ def erp_admin_qb_reconcile():
                 _sort_payment_outcome(out)
             entry["payments"] = pay_outcomes
             to_import.append(entry)
+
+        # A payment Step A flagged as no_erp_invoice is accounted for
+        # once Step B imports that invoice (a dry run lists it under
+        # would_apply_payments; a live run applies it) -- drop the
+        # flag so the same payment is not reported twice.
+        _imported_norms = {_qb_pull_norm_id(e.get("qb_invoice_id"))
+                           for e in to_import if e.get("qb_invoice_id")}
+        flagged[:] = [f for f in flagged
+                      if not (f.get("outcome") == "no_erp_invoice"
+                              and _qb_pull_norm_id(f.get("qb_invoice_id"))
+                              in _imported_norms)]
 
         # ---- Step C: reverse mismatches (listed only, never changed).
         reverse = []
