@@ -86342,19 +86342,26 @@ def _qb_pull_fetch_window(client, frm, to):
     return out
 
 
-def _qb_reconcile_fetch_all(client, entity, where):
-    """All rows for one QBO query (`select * from <entity> where
-    <where> ORDER BY TxnDate`), paginated MAXRESULTS 1000. Used by the
-    one-time QuickBooks reconcile. Raises _QBOError on any failure --
-    including 429, which the caller must not retry."""
+def _qb_reconcile_fetch_all(client, entity, where=None):
+    """All rows for one QBO query (`select * from <entity>` plus an
+    optional `where <where>`, `ORDER BY TxnDate`), paginated
+    MAXRESULTS 1000. Used by the one-time QuickBooks reconcile.
+    Raises _QBOError on any failure -- including 429, which the
+    caller must not retry.
+
+    NOTE (Dec 6, 2026): QBO's query parser rejects `Balance > 0` on
+    Invoice (QueryParserError at the `>`), so the invoice fetch runs
+    with no where clause and open-ness (Balance > 0) is checked in
+    Python by the caller."""
     out = []
     start = 1
     total = None
     for _page in range(100):
         data = client.query(
-            "select * from %s where %s ORDER BY TxnDate"
+            "select * from %s%s ORDER BY TxnDate"
             " STARTPOSITION %d MAXRESULTS %d"
-            % (entity, where, start, _QB_PULL_PAGE_SIZE))
+            % (entity, (" where %s" % where) if where else "",
+               start, _QB_PULL_PAGE_SIZE))
         resp = (data or {}).get("QueryResponse") or {}
         page = resp.get(entity) or []
         if total is None:
@@ -117762,7 +117769,7 @@ def erp_admin_qb_reconcile():
             try:
                 fetched_invoices = _qb_call_with_refresh(
                     conn, lambda client: _qb_reconcile_fetch_all(
-                        client, "Invoice", "Balance > 0"))
+                        client, "Invoice"))
             except _QBOError as e:
                 fetch_error = e
         if fetch_error is not None:
@@ -117928,6 +117935,14 @@ def erp_admin_qb_reconcile():
                 continue
             row = _qb_pull_invoice_row(inv)
             if row is None:
+                continue
+            if row["balance_cents"] == 0:
+                # Paid in QuickBooks (Balance 0): not an open
+                # receivable, so not an import candidate. The fetch
+                # can no longer filter Balance in QBO (the parser
+                # rejects `Balance > 0`), so open-ness is checked
+                # here, before the footing check -- otherwise a paid
+                # invoice would be misreported as lines_do_not_foot.
                 continue
             base = {"qb_invoice_id": norm,
                     "qb_doc_number": row["doc_number"],
