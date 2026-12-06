@@ -79363,7 +79363,8 @@ def erp_acct_list_invoices():
 
 def _acct_create_invoice_record(conn, actor, customer_name, customer_id,
                                 customer_type, date, due_date, lines,
-                                tax_cents, tax_jurisdiction, qb_id):
+                                tax_cents, tax_jurisdiction, qb_id,
+                                allow_credits=False):
     """Shared invoice creation: validate lines, compute tax when
     tax_cents is None (wholesale auto-post passes 0 explicitly),
     insert the invoice row, post Dr AR / Cr income (+ Cr 2100) via
@@ -79373,9 +79374,15 @@ def _acct_create_invoice_record(conn, actor, customer_name, customer_id,
     back (no DELETE: the Phase 4 static checks allow exactly one DELETE
     FROM an erp_acct_ table, the period-lock unlock), so a caller that
     keeps working in the same transaction (backfill) never commits a
-    half-created invoice."""
+    half-created invoice. allow_credits (QuickBooks reconcile only):
+    real QuickBooks invoices carry credit lines -- an Early Pay Credit
+    at a negative rate, a return at a negative qty -- which the strict
+    rules refuse; the reconcile passes the migration's repair + footing
+    checks first, so a credit line here is QuickBooks arithmetic, not
+    a new business rule."""
     lines, subtotal, error = _acct_validate_invoice_lines(
-        lines, default_taxable=(customer_type == "retail"))
+        lines, default_taxable=(customer_type == "retail"),
+        allow_credits=allow_credits)
     if error:
         return None, error, 400
     if subtotal <= 0:
@@ -86332,6 +86339,34 @@ def _qb_pull_fetch_window(client, frm, to):
     else:
         raise _QBOError("QuickBooks invoice window %s..%s is too large"
                         " to page" % (frm, to))
+    return out
+
+
+def _qb_reconcile_fetch_all(client, entity, where):
+    """All rows for one QBO query (`select * from <entity> where
+    <where> ORDER BY TxnDate`), paginated MAXRESULTS 1000. Used by the
+    one-time QuickBooks reconcile. Raises _QBOError on any failure --
+    including 429, which the caller must not retry."""
+    out = []
+    start = 1
+    total = None
+    for _page in range(100):
+        data = client.query(
+            "select * from %s where %s ORDER BY TxnDate"
+            " STARTPOSITION %d MAXRESULTS %d"
+            % (entity, where, start, _QB_PULL_PAGE_SIZE))
+        resp = (data or {}).get("QueryResponse") or {}
+        page = resp.get(entity) or []
+        if total is None:
+            total = resp.get("totalCount")
+        out.extend(page)
+        if len(page) < _QB_PULL_PAGE_SIZE:
+            break
+        if total is not None and len(out) >= total:
+            break
+        start += _QB_PULL_PAGE_SIZE
+    else:
+        raise _QBOError("QuickBooks %s query too large to page" % entity)
     return out
 
 
@@ -117655,6 +117690,423 @@ def erp_qb_status():
         "realm_id": (tok["realm_id"] if tok else "") or "",
         "company_name": (tok["company_name"] if tok else "") or "",
     })
+
+
+@app.post("/api/erp/admin/quickbooks/reconcile")
+def erp_admin_qb_reconcile():
+    """One-time QuickBooks -> ERP payment reconciliation (cutover).
+
+    Auth: ERP admin session OR X-Cron-Secret (the same dual-auth block
+    as the Stripe reconcile). Body: {"dry_run": bool (default True),
+    "since": "YYYY-MM-DD" (default "2026-11-10", the migration date)}.
+
+    Step A pulls QB Payments since `since` and applies each linked
+    invoice payment to the matching ERP invoice via
+    _acct_record_invoice_payment (true QB date/method/amount, qb_id =
+    the QB payment id). Step B pulls open QB invoices (Balance > 0,
+    any date -- the unbounded fetch is what finds pre-migration open
+    invoices such as a June invoice still open in QB) and creates the
+    ones dated >= since that have no ERP counterpart, through
+    _acct_create_invoice_record, then applies their linked payments in
+    the same run so the balance lands on the QB Balance. Step C lists
+    paid-in-ERP-but-open-in-QB invoices for review and never changes
+    them. Dry run writes nothing. A 429 stops the run immediately with
+    partial progress; a failed run never applies anything, because both
+    fetches complete before any write. Idempotency is the duplicate
+    protection: a payment row already carrying a QB payment id (for
+    that invoice) is skipped, and a second run applies nothing.
+
+    This is a one-time cutover tool, not a permanent sync: once
+    QuickBooks is gone there is nothing to sync, and payments are
+    recorded only in the ERP. SOP 9.45.
+    """
+    actor, err = _require_erp_admin()
+    if err:
+        if _mkt_cron_auth() is not None:
+            return err
+    actor = actor or "quickbooks-reconcile"
+    data = request.get_json(force=True, silent=True) or {}
+    since = (data.get("since") or "2026-11-10").strip()
+    if not _acct_valid_date(since):
+        return jsonify(error="since must be YYYY-MM-DD"), 400
+    dry_run = bool(data.get("dry_run", True))
+
+    def _empty_result(error=None):
+        out = {"dry_run": dry_run, "since": since,
+               "payments": {"applied": [], "skipped": [], "flagged": []},
+               "missing_invoices": {"to_import": [], "needs_review": []},
+               "reverse": [],
+               "summary": {"payments_applied": 0, "payments_would_apply": 0,
+                           "payments_skipped": 0, "payments_flagged": 0,
+                           "invoices_created": 0, "invoices_to_import": 0,
+                           "invoices_needs_review": 0, "reverse_items": 0,
+                           "applied_cents": 0}}
+        if error:
+            out["error"] = error
+        return out
+
+    conn = db()
+    try:
+        # ---- Fetch phase: both QB queries complete before any write,
+        # so a failed run (401/429/network) never applies anything.
+        fetched_payments = []
+        fetched_invoices = []
+        fetch_error = None
+        try:
+            fetched_payments = _qb_call_with_refresh(
+                conn, lambda client: _qb_reconcile_fetch_all(
+                    client, "Payment", "TxnDate >= '%s'" % since))
+        except _QBOError as e:
+            fetch_error = e
+        if fetch_error is None:
+            try:
+                fetched_invoices = _qb_call_with_refresh(
+                    conn, lambda client: _qb_reconcile_fetch_all(
+                        client, "Invoice", "Balance > 0"))
+            except _QBOError as e:
+                fetch_error = e
+        if fetch_error is not None:
+            result = _empty_result(
+                "quickbooks rate limited" if _qb_is_rate_limited(fetch_error)
+                else str(fetch_error))
+            result["payments_fetched"] = len(fetched_payments)
+            result["invoices_fetched"] = len(fetched_invoices)
+            return jsonify(result), 502
+
+        # ---- Indexes: ERP invoices by normalized QB id (qb_id column
+        # plus the migration links), recorded QB payments by
+        # (payment id, invoice id), wholesale accounts by norm name.
+        erp_by_qb = {}
+        for row in conn.execute(
+                "SELECT * FROM erp_acct_invoices"
+                " WHERE qb_id IS NOT NULL").fetchall():
+            erp_by_qb.setdefault(_qb_pull_norm_id(row["qb_id"]), dict(row))
+        for link in conn.execute(
+                "SELECT qb_id, erp_id FROM erp_acct_migration_links"
+                " WHERE qb_type = 'invoice'").fetchall():
+            norm = _qb_pull_norm_id(link["qb_id"])
+            if norm and norm not in erp_by_qb:
+                inv = conn.execute(
+                    "SELECT * FROM erp_acct_invoices WHERE id = ?",
+                    (link["erp_id"],)).fetchone()
+                if inv:
+                    erp_by_qb[norm] = dict(inv)
+        recorded_payments = {
+            (_qb_pull_norm_id(r["qb_id"]), r["invoice_id"])
+            for r in conn.execute(
+                "SELECT qb_id, invoice_id FROM erp_acct_payments"
+                " WHERE qb_id IS NOT NULL").fetchall()}
+        ws_by_norm = {}
+        for r in conn.execute(
+                "SELECT * FROM erp_wholesale_accounts").fetchall():
+            ws_by_norm.setdefault(_acct_migrate_norm_name(r["name"]),
+                                  dict(r))
+
+        applied = []
+        skipped = []
+        flagged = []
+        # Linked payments per QB invoice, for Step B's balance check.
+        linked_amounts = {}
+        linked_payments = {}
+
+        def _apply_payment(qb_pay_id, qb_inv_id, amount_cents, pay_date,
+                           method):
+            """One linked-invoice payment. Returns (outcome dict,
+            was_applied). Applies only when not dry_run, through the
+            shared payment helper."""
+            out = {"qb_payment_id": qb_pay_id, "qb_invoice_id": qb_inv_id,
+                   "amount_cents": amount_cents, "date": pay_date,
+                   "method": method}
+            inv = erp_by_qb.get(_qb_pull_norm_id(qb_inv_id))
+            if inv is None:
+                out["outcome"] = "no_erp_invoice"
+                return out, False
+            if (_qb_pull_norm_id(qb_pay_id), inv["id"]) in recorded_payments:
+                out["outcome"] = "skipped_already_recorded"
+                out["erp_invoice_id"] = inv["id"]
+                return out, False
+            row = conn.execute(
+                "SELECT * FROM erp_acct_invoices WHERE id = ?",
+                (inv["id"],)).fetchone()
+            if row is None:
+                out["outcome"] = "no_erp_invoice"
+                return out, False
+            out["erp_invoice_id"] = row["id"]
+            out["customer_name"] = row["customer_name"]
+            if row["status"] != "open":
+                out["outcome"] = "invoice_already_paid"
+                return out, False
+            if amount_cents is None or amount_cents <= 0 \
+                    or amount_cents > (row["balance_cents"] or 0):
+                out["outcome"] = "amount_mismatch"
+                out["erp_balance_cents"] = row["balance_cents"]
+                return out, False
+            if dry_run:
+                out["outcome"] = "would_apply"
+                return out, False
+            pay, inv_after, perr = _acct_record_invoice_payment(
+                conn, actor, row["id"], amount_cents, method, pay_date,
+                None, qb_pay_id)
+            if perr:
+                if "is locked" in (perr[0] or ""):
+                    out["outcome"] = "blocked_locked"
+                else:
+                    out["outcome"] = "failed"
+                out["error"] = perr[0]
+                return out, False
+            recorded_payments.add((_qb_pull_norm_id(qb_pay_id), row["id"]))
+            out["outcome"] = "applied"
+            out["payment_id"] = pay["id"]
+            out["erp_balance_cents"] = inv_after["balance_cents"]
+            return out, True
+
+        def _sort_payment_outcome(out):
+            if out["outcome"] in ("applied", "would_apply"):
+                applied.append(out)
+            elif out["outcome"] in ("skipped_already_recorded",
+                                    "invoice_already_paid"):
+                skipped.append(out)
+            else:
+                flagged.append(out)
+
+        # ---- Step A: QB payments since `since`.
+        for pay in fetched_payments:
+            if not isinstance(pay, dict):
+                continue
+            pid = str(pay.get("Id") or "")
+            pdate = (pay.get("TxnDate") or "").strip()
+            method = ((pay.get("PaymentMethodRef") or {}).get("name")
+                      or "").strip() or "QuickBooks"
+            if not pid or not _acct_valid_date(pdate):
+                flagged.append({"qb_payment_id": pid, "date": pdate,
+                                "method": method,
+                                "amount_cents":
+                                    _qb_pull_to_cents(pay.get("TotalAmt")),
+                                "outcome": "invalid_payment",
+                                "reason": "missing id or date"})
+                continue
+            links = []
+            for ln in pay.get("Line") or []:
+                if not isinstance(ln, dict):
+                    continue
+                txn = ln.get("LinkedTxn") or {}
+                if txn.get("TxnType") != "Invoice":
+                    continue
+                links.append({
+                    "qb_invoice_id": str(txn.get("TxnId") or ""),
+                    "amount_cents": _qb_pull_to_cents(ln.get("Amount"))})
+            if not links:
+                flagged.append({"qb_payment_id": pid, "date": pdate,
+                                "method": method,
+                                "amount_cents":
+                                    _qb_pull_to_cents(pay.get("TotalAmt")),
+                                "outcome": "unapplied",
+                                "reason": "payment has no linked invoice"})
+                continue
+            for link in links:
+                norm = _qb_pull_norm_id(link["qb_invoice_id"])
+                if link["amount_cents"]:
+                    linked_amounts[norm] = (linked_amounts.get(norm, 0)
+                                            + link["amount_cents"])
+                linked_payments.setdefault(norm, []).append(
+                    {"qb_payment_id": pid,
+                     "amount_cents": link["amount_cents"],
+                     "date": pdate, "method": method})
+                out, _was = _apply_payment(
+                    pid, link["qb_invoice_id"], link["amount_cents"],
+                    pdate, method)
+                _sort_payment_outcome(out)
+
+        # ---- Step B: open QB invoices with no ERP counterpart.
+        to_import = []
+        needs_review = []
+        for inv in fetched_invoices:
+            if not isinstance(inv, dict):
+                continue
+            norm = _qb_pull_norm_id(inv.get("Id"))
+            if not norm or norm in erp_by_qb:
+                continue
+            row = _qb_pull_invoice_row(inv)
+            if row is None:
+                continue
+            base = {"qb_invoice_id": norm,
+                    "qb_doc_number": row["doc_number"],
+                    "customer_name": row["customer_name"],
+                    "date": row["date"], "due_date": row["due_date"],
+                    "total_cents": row["total_cents"],
+                    "balance_cents": row["balance_cents"]}
+            if not _acct_valid_date(row["date"]):
+                needs_review.append(dict(
+                    base, reason="bad_date",
+                    detail="QuickBooks TxnDate %r is not YYYY-MM-DD"
+                           % row["date"]))
+                continue
+            if row["date"] < since:
+                # The migration opening entry already covered
+                # pre-migration items; creating one now would
+                # double-count AR.
+                needs_review.append(dict(
+                    base, reason="pre_migration_open_invoice",
+                    detail="dated before the migration; the migration"
+                           " opening entry already covered it -- do not"
+                           " auto-create"))
+                continue
+            ws_id = None
+            ws_name = row["customer_name"]
+            cust_qb = _qb_pull_norm_id(row["customer_qb_id"])
+            if cust_qb:
+                link = _acct_migrate_link(conn, "customer", cust_qb)
+                if link:
+                    ws_id = link["erp_id"]
+            if ws_id is None and row["customer_name"]:
+                ws = ws_by_norm.get(
+                    _acct_migrate_norm_name(row["customer_name"]))
+                if ws:
+                    ws_id = ws["id"]
+                    ws_name = ws["name"]
+            if ws_id is None:
+                needs_review.append(dict(
+                    base, reason="unmatched_customer",
+                    detail="no migration link or wholesale account"
+                           " matches QuickBooks customer %s"
+                           % (row["customer_qb_id"] or "?")))
+                continue
+            repaired = _acct_migrate_repair_lines(row["lines"])
+            lines, subtotal, lerr = _acct_validate_invoice_lines(
+                repaired, default_taxable=False, allow_credits=True)
+            tax = row["tax_cents"] or 0
+            if lerr or subtotal != row["subtotal_cents"] \
+                    or subtotal + tax != row["total_cents"] \
+                    or not (0 < row["balance_cents"]
+                            <= row["total_cents"]):
+                needs_review.append(dict(
+                    base, reason="lines_do_not_foot",
+                    detail=(lerr or "lines subtotal %d + tax %d != "
+                            "QuickBooks total %d"
+                            % (subtotal or 0, tax, row["total_cents"]))))
+                continue
+            linked_total = linked_amounts.get(norm, 0)
+            if row["total_cents"] - linked_total != row["balance_cents"]:
+                needs_review.append(dict(
+                    base, reason="unexplained_balance",
+                    detail="total %d minus linked payments %d is not the"
+                           " QuickBooks balance %d"
+                           % (row["total_cents"], linked_total,
+                              row["balance_cents"]),
+                    linked_payments_cents=linked_total))
+                continue
+            if dry_run:
+                to_import.append(dict(
+                    base, erp_customer_id=ws_id,
+                    would_apply_payments=linked_payments.get(norm, [])))
+                continue
+            due = (row["due_date"]
+                   if _acct_valid_date(row["due_date"] or "")
+                   else row["date"])
+            created, cerr, _cstatus = _acct_create_invoice_record(
+                conn, actor, ws_name, ws_id, "wholesale", row["date"],
+                due, repaired, tax, ERP_ACCT_TAX_DEFAULT_JURISDICTION,
+                norm, allow_credits=True)
+            if cerr:
+                needs_review.append(dict(base, reason="create_failed",
+                                         detail=cerr))
+                continue
+            _acct_migrate_record_link(conn, "invoice", norm, "invoice",
+                                      created["id"])
+            erp_by_qb[norm] = dict(conn.execute(
+                "SELECT * FROM erp_acct_invoices WHERE id = ?",
+                (created["id"],)).fetchone())
+            entry = dict(base, erp_invoice_id=created["id"],
+                         total_verified=(created["total_cents"]
+                                         == row["total_cents"]))
+            pay_outcomes = []
+            for lp in linked_payments.get(norm, []):
+                out, _was = _apply_payment(
+                    lp["qb_payment_id"], norm, lp["amount_cents"],
+                    lp["date"], lp["method"])
+                pay_outcomes.append(out)
+                _sort_payment_outcome(out)
+            entry["payments"] = pay_outcomes
+            to_import.append(entry)
+
+        # ---- Step C: reverse mismatches (listed only, never changed).
+        reverse = []
+        for inv in fetched_invoices:
+            if not isinstance(inv, dict):
+                continue
+            norm = _qb_pull_norm_id(inv.get("Id"))
+            erp = erp_by_qb.get(norm)
+            if erp is None:
+                continue
+            row = conn.execute(
+                "SELECT * FROM erp_acct_invoices WHERE id = ?",
+                (erp["id"],)).fetchone()
+            if row is None:
+                continue
+            qb_bal = _qb_pull_to_cents(inv.get("Balance"))
+            if row["status"] == "paid" and (qb_bal or 0) > 0:
+                reverse.append({"erp_invoice_id": row["id"],
+                                "qb_invoice_id": norm,
+                                "customer_name": row["customer_name"],
+                                "qb_balance_cents": qb_bal,
+                                "erp_balance_cents": 0,
+                                "reason": "paid_in_erp_open_in_qb"})
+            elif row["status"] == "open" and qb_bal is not None \
+                    and (row["balance_cents"] or 0) != qb_bal:
+                reverse.append({"erp_invoice_id": row["id"],
+                                "qb_invoice_id": norm,
+                                "customer_name": row["customer_name"],
+                                "qb_balance_cents": qb_bal,
+                                "erp_balance_cents": row["balance_cents"],
+                                "reason": "balance_mismatch"})
+
+        summary = {
+            "payments_applied":
+                len([o for o in applied if o["outcome"] == "applied"]),
+            "payments_would_apply":
+                len([o for o in applied
+                     if o["outcome"] == "would_apply"]),
+            "payments_skipped": len(skipped),
+            "payments_flagged": len(flagged),
+            "invoices_created":
+                len([e for e in to_import if e.get("erp_invoice_id")]),
+            "invoices_to_import": len(to_import),
+            "invoices_needs_review": len(needs_review),
+            "reverse_items": len(reverse),
+            "applied_cents":
+                sum(o.get("amount_cents") or 0 for o in applied
+                    if o["outcome"] in ("applied", "would_apply")),
+        }
+        if dry_run:
+            # Belt and braces: a dry run must write nothing.
+            conn.rollback()
+        else:
+            _acct_audit(conn, actor, "qb.reconcile", "quickbooks", 0,
+                        "since %s applied %d payments (%d cents), created"
+                        " %d invoices, %d review items"
+                        % (since, summary["payments_applied"],
+                           summary["applied_cents"],
+                           summary["invoices_created"],
+                           len(needs_review) + len(flagged)
+                           + len(reverse)))
+            conn.commit()
+        return jsonify(dry_run=dry_run, since=since,
+                       payments={"applied": applied, "skipped": skipped,
+                                 "flagged": flagged},
+                       missing_invoices={"to_import": to_import,
+                                         "needs_review": needs_review},
+                       reverse=reverse, summary=summary)
+    except Exception as e:
+        conn.rollback()
+        return jsonify(error="quickbooks reconcile failed: %s" % e,
+                       dry_run=dry_run, since=since,
+                       payments={"applied": [], "skipped": [],
+                                 "flagged": []},
+                       missing_invoices={"to_import": [],
+                                         "needs_review": []},
+                       reverse=[]), 500
+    finally:
+        conn.close()
 
 
 # ---------- report: spend by vendor ----------
