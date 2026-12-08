@@ -23889,6 +23889,9 @@ function erpImportRecipesForm() {
 erpState.orders = [];
 erpState.wholesaleOrders = [];
 erpState.wholesaleAccounts = [];
+// Dec 7, 2026: Accounts list status filter -- "Active" hides
+// deactivated accounts by default, "All" shows them again.
+erpState.acctStatusFilter = "Active";
 erpState.ordersView = "queue";
 erpState.selectedOrderSource = null;
 erpState.selectedOrderId = null;
@@ -27591,6 +27594,12 @@ function erpAccountPriceLabel(a) {
   }
   return label;
 }
+// Dec 7, 2026: Deactivate sets account_status, never the active column,
+// so the Status chip must read account_status first -- otherwise a
+// deactivated account shows "Active".
+function erpAccountIsActive(a) {
+  return !!a && a.account_status !== "deactivated" && !!a.active;
+}
 function renderErpAccounts(body) {
   var toolbar = document.createElement("div");
   toolbar.className = "erp-toolbar";
@@ -27618,6 +27627,34 @@ function renderErpAccounts(body) {
   if (erpState.showNewAccount && erpCan("accounts.write")) body.appendChild(erpNewAccountForm());
   if (erpState.showImportAccounts && erpCan("accounts.write")) body.appendChild(erpImportAccountsForm());
 
+  // Dec 7, 2026: deactivated accounts are hidden by default -- the
+  // "(deleted)" QuickBooks accounts cluttered the list. "All" shows
+  // them again. The filter lives in erpState so it survives
+  // re-render; it narrows the rows rendered below, so the table
+  // search composes with it (the search only ever sees visible rows).
+  // Deactivated is account_status === "deactivated" (what the
+  // Deactivate endpoint sets) -- same expression as the detail view.
+  var showDeactivated = (erpState.acctStatusFilter || "Active") === "All";
+  var visibleAccounts = erpState.wholesaleAccounts.filter(function (a) {
+    return showDeactivated || a.account_status !== "deactivated";
+  });
+  if (erpState.wholesaleAccounts.length) {
+    var filterRow = document.createElement("div");
+    filterRow.className = "erp-toolbar";
+    [["Active", "Active"], ["All", "All"]].forEach(function (pair) {
+      var fb = document.createElement("button");
+      fb.type = "button";
+      fb.textContent = pair[1];
+      fb.disabled = (erpState.acctStatusFilter || "Active") === pair[0];
+      fb.addEventListener("click", function () {
+        erpState.acctStatusFilter = pair[0];
+        renderErpOrdersDetail();
+      });
+      filterRow.appendChild(fb);
+    });
+    body.appendChild(filterRow);
+  }
+
   var wrap = document.createElement("div");
   wrap.className = "admin-orders-wrap";
   body.appendChild(wrap);
@@ -27626,6 +27663,15 @@ function renderErpAccounts(body) {
     empty.className = "admin-orders-empty";
     empty.textContent = "No wholesale accounts yet.";
     wrap.appendChild(empty);
+    renderSalesPipeline(body);
+    renderPriceLists(body);
+    return;
+  }
+  if (!visibleAccounts.length) {
+    var noneActive = document.createElement("p");
+    noneActive.className = "admin-orders-empty";
+    noneActive.textContent = "No active wholesale accounts.";
+    wrap.appendChild(noneActive);
     renderSalesPipeline(body);
     renderPriceLists(body);
     return;
@@ -27642,7 +27688,7 @@ function renderErpAccounts(body) {
   thead.appendChild(hr);
   table.appendChild(thead);
   var tbody = document.createElement("tbody");
-  erpState.wholesaleAccounts.forEach(function (a) {
+  visibleAccounts.forEach(function (a) {
     var tr = document.createElement("tr");
     tr.style.cursor = "pointer";
     tr.addEventListener("click", function () {
@@ -27661,7 +27707,7 @@ function renderErpAccounts(body) {
     tr.appendChild(erpCell("Pricing", erpAccountPriceLabel(a)));
     tr.appendChild(erpCell("Orders", a.order_count));
     var stTd = document.createElement("td");
-    stTd.appendChild(erpChip(a.active ? "received" : "cancelled", a.active ? "Active" : "Inactive"));
+    stTd.appendChild(erpChip(erpAccountIsActive(a) ? "received" : "cancelled", erpAccountIsActive(a) ? "Active" : "Inactive"));
     tr.appendChild(stTd);
     var actTd = document.createElement("td");
     var editBtn = document.createElement("button");
@@ -29293,7 +29339,7 @@ function renderErpAccountDetail(body) {
     }));
     var h2 = document.createElement("h2");
     h2.textContent = a.name + " ";
-    h2.appendChild(erpChip(a.active ? "received" : "cancelled", a.active ? "Active" : "Inactive"));
+    h2.appendChild(erpChip(erpAccountIsActive(a) ? "received" : "cancelled", erpAccountIsActive(a) ? "Active" : "Inactive"));
     body.appendChild(h2);
     var meta = document.createElement("div");
     meta.className = "erp-detail-meta";
