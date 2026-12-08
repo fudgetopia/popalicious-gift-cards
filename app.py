@@ -79236,6 +79236,55 @@ def _acct_invoice_dict(row):
     return d
 
 
+def _acct_invoice_wholesale_order_map(conn, invoice_ids):
+    """Wholesale order behind each invoice id, or nothing.
+
+    One query for the whole list: erp_acct_sale_posts (kind wholesale)
+    joined to erp_wholesale_orders. An invoice with no sale post --
+    a manual invoice, a reconcile import, a route-visit invoice --
+    maps to nothing, and the UI shows no link rather than a guess.
+    Two orders can share one invoice (skipped_invoiced reuses the
+    matching invoice); the earliest sale post wins."""
+    out = {}
+    ids = [int(i) for i in (invoice_ids or [])]
+    if not ids:
+        return out
+    ph = ",".join("?" * len(ids))
+    rows = conn.execute(
+        "SELECT sp.invoice_id, sp.ref_id AS order_id, w.order_number"
+        " FROM erp_acct_sale_posts sp"
+        " JOIN erp_wholesale_orders w ON w.id = sp.ref_id"
+        " WHERE sp.kind = 'wholesale' AND sp.invoice_id IN (%s)"
+        " ORDER BY sp.id" % ph, ids).fetchall()
+    for r in rows:
+        if r["invoice_id"] not in out:
+            out[r["invoice_id"]] = {"id": r["order_id"],
+                                    "number": r["order_number"]}
+    return out
+
+
+def _acct_wholesale_order_invoice(conn, order_id):
+    """The ERP invoice posted for one wholesale order, or None.
+
+    Resolves through erp_acct_sale_posts (source_key wholesale:<id>)
+    -- the same row _acct_post_wholesale_sale writes -- so no new
+    column or backfill is needed. Returns only the fields the Order
+    hub shows (id, status, balance, total). None when the order has
+    no ERP invoice yet (not posted) or was pushed to QuickBooks only
+    (skipped_qb, invoice_id NULL)."""
+    post = _acct_sale_posted(conn, "wholesale:%d" % order_id)
+    if not post or not post["invoice_id"]:
+        return None
+    row = conn.execute("SELECT id, status, balance_cents, total_cents"
+                       " FROM erp_acct_invoices WHERE id = ?",
+                       (post["invoice_id"],)).fetchone()
+    if not row:
+        return None
+    return {"id": row["id"], "status": row["status"],
+            "balance_cents": row["balance_cents"],
+            "total_cents": row["total_cents"]}
+
+
 def _acct_bill_dict(row):
     d = dict(row)
     try:
@@ -79356,8 +79405,17 @@ def erp_acct_list_invoices():
     # Dept 10 Wave A (item 1): invoices carry the company profile so the
     # header is the profile, not a hard-coded address.
     company = _erp_company_profile(conn)
+    invs = [_acct_invoice_dict(r) for r in rows]
+    # Dec 7, 2026: the wholesale order behind each invoice, one query
+    # for the whole list (sale-posts link) -- the invoice detail shows
+    # it as a jump back to the Order hub.
+    order_map = _acct_invoice_wholesale_order_map(conn, [d["id"] for d in invs])
+    for d in invs:
+        link = order_map.get(d["id"])
+        d["wholesale_order_id"] = link["id"] if link else None
+        d["wholesale_order_number"] = link["number"] if link else None
     conn.close()
-    return jsonify(invoices=[_acct_invoice_dict(r) for r in rows],
+    return jsonify(invoices=invs,
                    company=company)
 
 
@@ -79517,10 +79575,13 @@ def erp_acct_get_invoice(invoice_id):
         (invoice_id,)).fetchall()
     credit_notes = _acct_credit_notes_for_invoice(conn, invoice_id)
     company = _erp_company_profile(conn)
+    link = _acct_invoice_wholesale_order_map(conn, [invoice_id]).get(invoice_id)
     conn.close()
     out = _acct_invoice_dict(row)
     out["payments"] = [dict(p) for p in payments]
     out["credit_notes"] = credit_notes
+    out["wholesale_order_id"] = link["id"] if link else None
+    out["wholesale_order_number"] = link["number"] if link else None
     return jsonify(invoice=out, company=company)
 
 
@@ -79679,6 +79740,56 @@ def erp_acct_void_invoice(invoice_id):
                        (invoice_id,)).fetchone()
     conn.close()
     return jsonify(invoice=_acct_invoice_dict(row))
+
+
+@app.post("/api/erp/accounting/invoices/<int:invoice_id>/duplicate")
+def erp_acct_duplicate_invoice(invoice_id):
+    """Duplicate an invoice (Dec 7, 2026): a new open invoice with the
+    same customer, lines, and tax -- dated today, due in 30 days.
+    The copy is a new ERP invoice, not the QuickBooks one: qb_id is
+    never copied, sent_at is never copied, no payments carry over.
+    A void invoice is dead and cannot be duplicated. A paid invoice
+    CAN be duplicated (the copy is a fresh open invoice for the same
+    work). Credit lines copied verbatim pass allow_credits so a
+    QuickBooks-imported invoice with an Early Pay Credit duplicates
+    cleanly; the strict rules still apply to brand-new invoices."""
+    actor, err = _erp_check_perm("accounting.write")
+    if err:
+        return err
+    conn = db()
+    inv = conn.execute("SELECT * FROM erp_acct_invoices WHERE id = ?",
+                       (invoice_id,)).fetchone()
+    if not inv:
+        conn.close()
+        return jsonify(error="invoice not found"), 404
+    if inv["status"] == "void":
+        conn.close()
+        return jsonify(error="a void invoice cannot be duplicated"), 400
+    try:
+        lines = json.loads(inv["lines"] or "[]")
+    except (ValueError, TypeError):
+        lines = []
+    allow_credits = any(
+        isinstance(l, dict) and ((l.get("qty") or 0) < 0
+                                 or (l.get("rate_cents") or 0) < 0)
+        for l in lines)
+    today = datetime.now(timezone.utc).date()
+    due = (today + timedelta(days=30)).isoformat()
+    new_inv, error, status = _acct_create_invoice_record(
+        conn, actor, inv["customer_name"], inv["customer_id"],
+        inv["customer_type"], today.isoformat(), due, lines,
+        inv["tax_cents"],
+        inv["tax_jurisdiction"] or ERP_ACCT_TAX_DEFAULT_JURISDICTION,
+        None, allow_credits=allow_credits)
+    if error:
+        conn.close()
+        return jsonify(error=error), status
+    _acct_audit(conn, actor, "invoice.duplicate", "invoice", new_inv["id"],
+                "duplicated from #%d %s total %d"
+                % (invoice_id, inv["customer_name"], new_inv["total_cents"]))
+    conn.commit()
+    conn.close()
+    return jsonify(invoice=new_inv), 201
 
 
 @app.post("/api/erp/accounting/invoices/<int:invoice_id>/update")
@@ -101384,6 +101495,12 @@ def erp_order_detail(source, order_id):
         order["shipping_address"] = acct["address"] if acct else ""
         qb_link = _qb_pushed(conn, "wholesale_order", order_id, "invoice")
         order["qb_invoice_id"] = qb_link["qb_id"] if qb_link else None
+        # Dec 7, 2026: the ERP invoice for this order (sale-posts
+        # link) -- the Order hub shows it with a jump to Accounting.
+        # None when the order has no ERP invoice yet, or was pushed
+        # to QuickBooks only. Retail orders post as sales, not
+        # invoices, so they never carry one.
+        order["invoice"] = _acct_wholesale_order_invoice(conn, order_id)
     else:
         order = _erp_online_order(conn, source, order_id)
         if not order:
@@ -106028,9 +106145,27 @@ def erp_get_wholesale_account(account_id):
     orders = [_erp_wholesale_order_brief(conn, w) for w in conn.execute(
         "SELECT * FROM erp_wholesale_orders WHERE account_id = ? ORDER BY id DESC",
         (account_id,)).fetchall()]
+    # Dec 7, 2026: invoices for this account. Match on customer_id only,
+    # never on the name -- a free-text invoice name could misattribute to
+    # the wrong account. Invoices with no customer_id do not appear here.
+    # Customers whose sales came from QuickBooks (migration + reconcile
+    # imports) have invoices but no wholesale orders, so without this
+    # their account history looks blank.
+    invoices = [{
+        "id": r["id"],
+        "date": r["date"],
+        "due_date": r["due_date"],
+        "total_cents": r["total_cents"],
+        "balance_cents": r["balance_cents"],
+        "status": r["status"],
+    } for r in conn.execute(
+        "SELECT id, date, due_date, total_cents, balance_cents, status "
+        "FROM erp_acct_invoices WHERE customer_id = ? AND customer_type = 'wholesale' "
+        "ORDER BY id DESC",
+        (account_id,)).fetchall()]
     out = _erp_wholesale_account_dict(conn, acct)
     conn.close()
-    return jsonify(account=out, orders=orders)
+    return jsonify(account=out, orders=orders, invoices=invoices)
 
 
 @app.put("/api/erp/wholesale-accounts/<int:account_id>")
