@@ -66,6 +66,10 @@ RESEND_WEBHOOK_SECRET = os.environ.get("RESEND_WEBHOOK_SECRET", "")
 CORS_ORIGINS = os.environ.get("CORS_ORIGINS", "https://muse.ai")
 EMAIL_FROM = os.environ.get("EMAIL_FROM", "Pop-A-Licious <noreply@pop-a-licious.com>")
 SITE_URL = os.environ.get("SITE_URL", "https://pop-a-licious.com").rstrip("/")
+# The ERP itself: home of the no-login invoice pay page (#/pay/<token>)
+# and the Stripe Checkout success/cancel return URLs. Hardcoded (not
+# env) -- the ERP has exactly one public origin.
+ERP_URL = "https://erp.pop-a-licious.com"
 DATABASE_PATH = os.environ.get("DATABASE_PATH", "giftcards.db")
 GIFT_CARD_PRODUCT_ID = os.environ.get("GIFT_CARD_PRODUCT_ID", "prod_VPQOMcf52Y1mlg")
 
@@ -5808,7 +5812,7 @@ def init_db():
         -- seeded and no store, employee, vendor, or price is invented.
         -- erp_store_deposits: cash physically taken to the bank.
         -- NEVER posts to the ledger: register cash sales already
-        -- post Dr 1010 Checking on intake, so a deposit is the
+        -- post Dr 1011 Bank of America (7569) on intake, so a deposit is the
         -- movement + audit trail, not a second posting (posting one
         -- would double-count the cash).
         CREATE TABLE IF NOT EXISTS erp_store_deposits (
@@ -7347,6 +7351,10 @@ def init_db():
             journal_entry_id INTEGER,
             qb_id TEXT,
             sent_at TEXT NOT NULL DEFAULT '',
+            pay_token TEXT NOT NULL DEFAULT '',
+            pay_session_id TEXT NOT NULL DEFAULT '',
+            pay_session_url TEXT NOT NULL DEFAULT '',
+            pay_session_expires_at TEXT NOT NULL DEFAULT '',
             created_at TEXT NOT NULL
         );
         CREATE TABLE IF NOT EXISTS erp_acct_bills (
@@ -7408,7 +7416,7 @@ def init_db():
         -- later. requested_by / decided_by are _erp_actor() strings
         -- (admin email, or "staff:<name>"); approval requires a
         -- different actor than the requester. bank_account_id NULL
-        -- means the seeded Checking -- Operating (1010).
+        -- means the default cash account, Bank of America (7569) (1011).
         CREATE TABLE IF NOT EXISTS erp_acct_draws (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             owner_name TEXT NOT NULL,
@@ -7431,7 +7439,7 @@ def init_db():
         -- nothing and can never be approved later. requested_by /
         -- decided_by are _erp_actor() strings; approval requires a
         -- different actor than the requester. bank_account_id NULL
-        -- means the seeded Checking -- Operating (1010).
+        -- means the default cash account, Bank of America (7569) (1011).
         CREATE TABLE IF NOT EXISTS erp_acct_bill_payment_requests (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             bill_id INTEGER NOT NULL,
@@ -7498,6 +7506,7 @@ def init_db():
             journal_entry_id INTEGER,
             approval_note TEXT NOT NULL DEFAULT '',
             qb_id TEXT,
+            stripe_session_id TEXT NOT NULL DEFAULT '',
             created_at TEXT NOT NULL
         );
         CREATE TABLE IF NOT EXISTS erp_acct_bank_accounts (
@@ -9357,6 +9366,7 @@ def init_db():
         for _code, _name, _type, _parent in (
                 ("1000", "Cash and Cash Equivalents", "asset", None),
                 ("1010", "Checking — Operating", "asset", "1000"),
+                ("1011", "Bank of America (7569)", "asset", "1000"),
                 ("1020", "Petty Cash", "asset", "1000"),
                 ("1100", "Accounts Receivable", "asset", None),
                 ("1200", "Inventory — Finished Goods", "asset", None),
@@ -9518,6 +9528,25 @@ def init_db():
     if "sent_at" not in _invcols:
         conn.execute("ALTER TABLE erp_acct_invoices ADD COLUMN"
                      " sent_at TEXT NOT NULL DEFAULT ''")
+    # Migration: online invoice payment (Dec 8, 2026) -- pay token +
+    # stored Checkout session on invoices; Stripe session id on
+    # payments (idempotency for webhook redelivery). Fresh DBs get
+    # them from the CREATE TABLE above; existing DBs get them here.
+    _invpay_cols = [r["name"] for r in conn.execute(
+        "PRAGMA table_info(erp_acct_invoices)").fetchall()]
+    for _col, _ddl in (
+            ("pay_token", "TEXT NOT NULL DEFAULT ''"),
+            ("pay_session_id", "TEXT NOT NULL DEFAULT ''"),
+            ("pay_session_url", "TEXT NOT NULL DEFAULT ''"),
+            ("pay_session_expires_at", "TEXT NOT NULL DEFAULT ''")):
+        if _col not in _invpay_cols:
+            conn.execute("ALTER TABLE erp_acct_invoices ADD COLUMN %s %s"
+                         % (_col, _ddl))
+    _paycols = [r["name"] for r in conn.execute(
+        "PRAGMA table_info(erp_acct_payments)").fetchall()]
+    if "stripe_session_id" not in _paycols:
+        conn.execute("ALTER TABLE erp_acct_payments ADD COLUMN"
+                     " stripe_session_id TEXT NOT NULL DEFAULT ''")
     # Migration (Wave 4 item 6): sales-tax filing packet columns on
     # filings, bank/method columns on remittances. Fresh DBs get them
     # from the CREATE TABLE above; existing DBs get them here.
@@ -9977,6 +10006,102 @@ def create_checkout():
         return jsonify(error="the payment service could not start checkout"), 502
     return jsonify(url=session.url)
 
+
+def fulfill_invoice_payment(session, meta, force_method=None):
+    """Fulfill an online invoice payment from a Stripe Checkout session.
+
+    Card sessions fulfill here (money landed). ACH sessions do NOT --
+    the funds are still in flight at session completion; the
+    async_payment_succeeded event fulfills them (force_method="ACH").
+    Returns an outcome string for the webhook delivery log:
+    'fulfilled', 'duplicate', or 'pending_ach'. Raises on errors (the
+    webhook handler logs 'error' and re-raises so Stripe retries).
+    Idempotent: a payment row already carrying this session id means
+    the webhook was already processed, and a zero-balance invoice is
+    skipped the same way. Fulfillment posts through the shared
+    _acct_record_invoice_payment (journal Dr cash / Cr AR 1100,
+    balance + status update, audit rows); the payment row is then
+    tagged with the Stripe session id. Same all-or-nothing commit
+    behavior as the shared function: on failure nothing lands."""
+    # Accept a raw Stripe object as well as a plain dict (the webhook
+    # converts first, but reconcile / direct callers may not).
+    if hasattr(session, "to_dict_recursive"):
+        session = session.to_dict_recursive()
+    elif hasattr(session, "to_dict"):
+        session = session.to_dict()
+    if hasattr(meta, "to_dict_recursive"):
+        meta = meta.to_dict_recursive()
+    elif hasattr(meta, "to_dict"):
+        meta = meta.to_dict()
+    session_id = session.get("id") or ""
+    try:
+        invoice_id = int(meta.get("invoice_id") or 0)
+    except (TypeError, ValueError):
+        invoice_id = 0
+    if not session_id or not invoice_id:
+        raise ValueError("invoice webhook is missing session or invoice id")
+    conn = db()
+    try:
+        if conn.execute(
+                "SELECT 1 FROM erp_acct_payments"
+                " WHERE stripe_session_id = ?",
+                (session_id,)).fetchone():
+            return "duplicate"
+        inv = conn.execute("SELECT * FROM erp_acct_invoices WHERE id = ?",
+                           (invoice_id,)).fetchone()
+        if not inv:
+            raise ValueError("invoice #%d not found" % invoice_id)
+        if inv["status"] != "open" or int(inv["balance_cents"] or 0) <= 0:
+            return "duplicate"
+        method = force_method
+        if not method:
+            # A failed lookup raises (the webhook handler logs 'error'
+            # and re-raises so Stripe retries) rather than guessing
+            # "card": guessing wrong would mark an in-flight bank
+            # payment paid before its funds clear.
+            method = "card"
+            pi_id = session.get("payment_intent") or ""
+            if pi_id:
+                intent = stripe.PaymentIntent.retrieve(pi_id)
+                if hasattr(intent, "to_dict_recursive"):
+                    intent = intent.to_dict_recursive()
+                elif hasattr(intent, "to_dict"):
+                    intent = intent.to_dict()
+                types = intent.get("payment_method_types") or []
+                if types and types[0] == "us_bank_account":
+                    method = "ACH"
+            if method == "ACH":
+                # Bank payments clear days later; nothing lands until
+                # the async_payment_succeeded event fulfills them (it
+                # calls here with force_method="ACH" and skips this).
+                return "pending_ach"
+        try:
+            amount_total = int(session.get("amount_total") or 0)
+        except (TypeError, ValueError):
+            amount_total = 0
+        if amount_total <= 0:
+            raise ValueError("invoice webhook has no amount")
+        balance = int(inv["balance_cents"])
+        amount = min(amount_total, balance)
+        overpaid_cents = amount_total - balance
+        today = datetime.now(timezone.utc).date().isoformat()
+        pay, inv_dict, err = _acct_record_invoice_payment(
+            conn, "stripe", invoice_id, amount, method, today, None, None)
+        if err:
+            raise ValueError(err[0])
+        note = ""
+        if overpaid_cents > 0:
+            note = ("overpaid by $%.2f \u2014 review"
+                    % (overpaid_cents / 100.0))
+        conn.execute("UPDATE erp_acct_payments SET stripe_session_id = ?,"
+                     " approval_note = ? WHERE id = ?",
+                     (session_id, note, pay["id"]))
+        conn.commit()
+        return "fulfilled"
+    finally:
+        conn.close()
+
+
 @app.post("/api/webhooks/stripe")
 def stripe_webhook():
     payload = request.get_data()
@@ -10026,13 +10151,50 @@ def stripe_webhook():
                     created = fulfill_order(session, meta)
                     _log_webhook_delivery(event_id, event_type, session_id,
                                           "fulfilled" if created else "duplicate")
+                elif meta.get("type") == "invoice":
+                    outcome = fulfill_invoice_payment(session, meta)
+                    _log_webhook_delivery(event_id, event_type, session_id, outcome)
                 else:
                     _log_webhook_delivery(event_id, event_type, session_id, "ignored")
             except Exception as e:
                 _log_webhook_delivery(event_id, event_type, session_id, "error", str(e))
                 raise
         else:
+            # Unpaid at completion: for invoice sessions this is a bank
+            # (ACH) payment still in flight -- card sessions arrive paid.
+            # Nothing is fulfilled yet; the async_payment_succeeded
+            # event fulfills it when the funds clear.
+            if meta.get("type") == "invoice":
+                _log_webhook_delivery(event_id, event_type, session_id, "pending_ach")
+            else:
+                _log_webhook_delivery(event_id, event_type, session_id, "ignored")
+    elif event_type in ("checkout.session.async_payment_succeeded",
+                        "checkout.session.async_payment_failed"):
+        # Bank (ACH) payments settle days after checkout. The session
+        # object carries the same metadata as the completed event.
+        session = event["data"]["object"]
+        if hasattr(session, "to_dict_recursive"):
+            session = session.to_dict_recursive()
+        elif hasattr(session, "to_dict"):
+            session = session.to_dict()
+        meta = session.get("metadata") or {}
+        session_id = session.get("id") or ""
+        if meta.get("type") != "invoice":
             _log_webhook_delivery(event_id, event_type, session_id, "ignored")
+        elif event_type == "checkout.session.async_payment_failed":
+            # The bank payment failed; nothing was ever recorded, so
+            # there is nothing to reverse -- the invoice stays open
+            # and the admin follows up with the customer.
+            _log_webhook_delivery(event_id, event_type, session_id, "ach_failed")
+        else:
+            _log_webhook_delivery(event_id, event_type, session_id, "received")
+            try:
+                outcome = fulfill_invoice_payment(session, meta,
+                                                  force_method="ACH")
+                _log_webhook_delivery(event_id, event_type, session_id, outcome)
+            except Exception as e:
+                _log_webhook_delivery(event_id, event_type, session_id, "error", str(e))
+                raise
     else:
         _log_webhook_delivery(event_id, event_type, "", "ignored")
 
@@ -47399,7 +47561,7 @@ def hr_pay_commission(commission_id):
     bill payment shape -- an erp_acct_payments row (invoice_id and
     bill_id both NULL) plus the journal entry, source "payment".
     The cash leg uses the chosen bank account's GL account, or
-    Checking -- Operating (1010) when none is given (the same
+    Bank of America (7569) (1011) when none is given (the same
     default as bill payments). payment_reference (check / transfer
     reference, from the real payment) is required. The amount paid
     is always the approved amount -- it is never re-typed, so a paid
@@ -65693,7 +65855,8 @@ def _stores_undeposited_cash_cents(conn, store_id):
 @app.post("/api/erp/stores/<int:store_id>/deposits")
 def stores_deposit_create(store_id):
     """Record cash taken to the bank. This NEVER posts to the
-    ledger: register cash sales already post Dr 1010 Checking on
+    ledger: register cash sales already post Dr 1011 Bank of
+    America (7569) on
     intake, so a deposit is the physical movement + audit trail, not
     a second posting (posting one would double-count the cash). A
     deposit larger than the undeposited cash is refused."""
@@ -70670,7 +70833,7 @@ def stores_gift_card_issue(store_id):
     """Staff-gated gift-card SALE at the register (the companion to
     gift-card-redeem). Issues a new card with issue_unique_code(),
     records the register sale key instead of a Stripe session id, and
-    posts the sale as a liability (Dr 1010 / Cr 2350) -- never income.
+    posts the sale as a liability (Dr 1011 / Cr 2350) -- never income.
     Amount mirrors the online checkout: open amount within
     MIN_AMOUNT_CENTS..MAX_AMOUNT_CENTS ($5..$500). Idempotent on
     sale_key: a retry returns the first issued card, never a second.
@@ -78297,7 +78460,11 @@ def erp_acct_report_cash_flow_csv():
 # All money is integer cents; every write leaves an erp_acct_audit row.
 # Customers link to existing wholesale accounts by id (display name stored
 # on the invoice); vendors link to the existing erp_vendors table by id.
-ERP_ACCT_CASH_CODE = "1010"
+ERP_ACCT_CASH_CODE = "1011"  # default cash GL: Bank of America (7569).
+# 1010 Checking — Operating stays in the chart with its full history; only
+# the DEFAULT for new postings moved (Dec 8, 2026). Do not reuse 1060-1090
+# (all taken: 1060 Payments to deposit, 1070 Uncategorized Asset,
+# 1080 Tools/machinery/equipment, 1090 Goodwill).
 ERP_ACCT_AR_CODE = "1100"
 ERP_ACCT_AP_CODE = "2000"
 ERP_ACCT_TAX_PAYABLE_CODE = "2100"
@@ -79650,6 +79817,114 @@ def _acct_record_invoice_payment(conn, actor, invoice_id, amount, method, date,
     return dict(pay), _acct_invoice_dict(row), None
 
 
+# ---- Online invoice payment (Dec 8, 2026): Stripe Checkout, cards + ACH ----
+# The customer pays from a no-login token link (#/pay/<token>). The
+# Checkout session is created fresh when they click Pay (or a still-live
+# one is reused), so the amount is always the live balance and the link
+# never goes stale -- a raw session URL is never emailed (sessions
+# expire after 24h).
+def _acct_invoice_pay_url(token):
+    return "%s/#/pay/%s" % (ERP_URL, token)
+
+
+def _acct_ensure_invoice_pay_token(conn, inv):
+    """Mint the invoice's pay token if it has none. No commit -- the
+    caller commits."""
+    token = (inv["pay_token"] or "").strip()
+    if not token:
+        token = secrets.token_urlsafe(24)
+        conn.execute("UPDATE erp_acct_invoices SET pay_token = ?"
+                     " WHERE id = ?", (token, inv["id"]))
+    return token
+
+
+def _acct_invoice_billing_email(conn, invoice_id):
+    """Billing email for the invoice's wholesale account (billing
+    email, else account email), or None for a manual / non-wholesale
+    invoice. Follows erp_acct_sale_posts, the same link the Send
+    invoice step uses -- never a guess."""
+    post = conn.execute(
+        "SELECT ref_id FROM erp_acct_sale_posts"
+        " WHERE invoice_id = ? AND kind = 'wholesale'"
+        " ORDER BY id LIMIT 1", (invoice_id,)).fetchone()
+    if not post:
+        return None
+    order = conn.execute(
+        "SELECT account_id FROM erp_wholesale_orders WHERE id = ?",
+        (post["ref_id"],)).fetchone()
+    if not order:
+        return None
+    acct = conn.execute(
+        "SELECT billing_email, email FROM erp_wholesale_accounts"
+        " WHERE id = ?", (order["account_id"],)).fetchone()
+    if not acct:
+        return None
+    return (acct["billing_email"] or "").strip() \
+        or (acct["email"] or "").strip() or None
+
+
+def _acct_create_invoice_checkout_session(conn, invoice):
+    """Create (or reuse a still-live) Stripe Checkout session charging
+    the invoice's full open balance, by card or bank (ACH). Returns
+    (session_dict, None) or (None, (error, status)). No commit -- the
+    caller commits. Reuses the stored session while it is live so a
+    customer who opens the link twice does not spawn a second charge."""
+    if invoice["status"] != "open":
+        return None, ("only an open invoice can be paid online", 400)
+    balance = int(invoice["balance_cents"] or 0)
+    if balance < 1:
+        return None, ("this invoice has no balance due", 400)
+    now_iso = datetime.now(timezone.utc).isoformat()
+    sid = (invoice["pay_session_id"] or "").strip()
+    surl = (invoice["pay_session_url"] or "").strip()
+    sexp = (invoice["pay_session_expires_at"] or "").strip()
+    if sid and surl and sexp and sexp > now_iso:
+        return {"id": sid, "url": surl, "expires_at": sexp}, None
+    token = _acct_ensure_invoice_pay_token(conn, invoice)
+    kwargs = {
+        "mode": "payment",
+        "payment_method_types": ["card", "us_bank_account"],
+        "line_items": [{
+            "price_data": {
+                "currency": "usd",
+                "unit_amount": balance,
+                "product_data": {
+                    "name": "Pop-A-Licious invoice #%d" % invoice["id"],
+                },
+            },
+            "quantity": 1,
+        }],
+        "metadata": {
+            "type": "invoice",
+            "invoice_id": str(invoice["id"]),
+            "pay_token": token,
+        },
+        "success_url": "%s/#/pay/%s?result=success" % (ERP_URL, token),
+        "cancel_url": "%s/#/pay/%s" % (ERP_URL, token),
+    }
+    email = _acct_invoice_billing_email(conn, invoice["id"])
+    if email:
+        kwargs["customer_email"] = email
+    try:
+        session = stripe.checkout.Session.create(**kwargs)
+    except stripe.error.StripeError:
+        return None, ("the payment service could not start checkout", 502)
+    expires_at = ""
+    try:
+        exp = int(getattr(session, "expires_at", 0) or 0)
+    except (TypeError, ValueError):
+        exp = 0
+    if exp:
+        expires_at = datetime.fromtimestamp(
+            exp, tz=timezone.utc).isoformat()
+    conn.execute(
+        "UPDATE erp_acct_invoices SET pay_token = ?, pay_session_id = ?,"
+        " pay_session_url = ?, pay_session_expires_at = ? WHERE id = ?",
+        (token, session.id, session.url, expires_at, invoice["id"]))
+    return {"id": session.id, "url": session.url,
+            "expires_at": expires_at}, None
+
+
 @app.post("/api/erp/accounting/invoices/<int:invoice_id>/pay")
 def erp_acct_pay_invoice(invoice_id):
     actor, err = _erp_check_perm("accounting.write")
@@ -79691,6 +79966,34 @@ def erp_acct_pay_invoice(invoice_id):
                            "payment_id": pay["id"],
                            "paid_date": date})
     return jsonify(invoice=inv_dict, payment=pay)
+
+
+@app.post("/api/erp/accounting/invoices/<int:invoice_id>/payment-link")
+def erp_acct_invoice_payment_link(invoice_id):
+    """Admin: mint (if missing) the invoice's pay token and ensure a
+    live Stripe Checkout session, and return the no-login pay link.
+    The frontend copies the pay URL -- the raw session URL is never
+    shown to staff either, so it cannot be pasted into an email."""
+    actor, err = _erp_check_perm("accounting.write")
+    if err:
+        return err
+    conn = db()
+    inv = conn.execute("SELECT * FROM erp_acct_invoices WHERE id = ?",
+                       (invoice_id,)).fetchone()
+    if not inv:
+        conn.close()
+        return jsonify(error="invoice not found"), 404
+    session, err = _acct_create_invoice_checkout_session(conn, inv)
+    if err:
+        conn.close()
+        return jsonify(error=err[0]), err[1]
+    inv = conn.execute("SELECT * FROM erp_acct_invoices WHERE id = ?",
+                       (invoice_id,)).fetchone()
+    conn.commit()
+    conn.close()
+    return jsonify(pay_url=_acct_invoice_pay_url(inv["pay_token"]),
+                   session_url=session["url"],
+                   expires_at=session["expires_at"])
 
 
 @app.post("/api/erp/accounting/invoices/<int:invoice_id>/void")
@@ -80017,11 +80320,16 @@ def erp_acct_send_invoice(invoice_id):
         conn.close()
         return jsonify(error="wholesale order has no lines"), 400
     total = sum(li["line_total_cents"] for li in lines)
+    # Online payment: mint the pay token (if missing) so the email can
+    # carry the no-login pay link. The mint rides on this connection
+    # and commits with sent_at below; a failed email rolls it back.
+    pay_url = _acct_invoice_pay_url(
+        _acct_ensure_invoice_pay_token(conn, inv))
     try:
         _send_wholesale_invoice_email(
             (acct["billing_name"] or "").strip(), billing_email,
             order["order_number"], invoice_id, lines, total,
-            order["po_number"], inv["due_date"])
+            order["po_number"], inv["due_date"], pay_url)
     except Exception as e:
         conn.close()
         return jsonify(error="invoice email failed: %s" % e), 502
@@ -80036,6 +80344,60 @@ def erp_acct_send_invoice(invoice_id):
                        (invoice_id,)).fetchone()
     conn.close()
     return jsonify(invoice=_acct_invoice_dict(row))
+
+
+
+# ---- Public invoice payment (no login) ----
+# The token in the invoice email is the only credential, mirroring the
+# public HR-form signing links. Both endpoints are IP-throttled
+# (hr-form-sign-ip pattern): a wrong token counts as a failed attempt,
+# so guessing tokens is rate-limited.
+@app.get("/api/public/pay/<token>")
+def public_invoice_pay_summary(token):
+    """Invoice summary for the pay link: only this invoice's data,
+    never another customer's. 404 on an unknown token."""
+    err = _auth_throttle_check("invoice-pay-ip", _client_ip(),
+                               max_fails=20)
+    if err:
+        return err
+    conn = db()
+    inv = conn.execute("SELECT * FROM erp_acct_invoices"
+                       " WHERE pay_token = ?", (token,)).fetchone()
+    if not inv:
+        _auth_throttle_fail("invoice-pay-ip", _client_ip())
+        conn.close()
+        return jsonify(error="payment link not found"), 404
+    d = _acct_invoice_dict(inv)
+    conn.close()
+    return jsonify(invoice_id=d["id"], customer_name=d["customer_name"],
+                   lines=d["lines"], total_cents=d["total_cents"],
+                   balance_cents=d["balance_cents"],
+                   due_date=d["due_date"], status=d["status"])
+
+
+@app.post("/api/public/pay/<token>/session")
+def public_invoice_pay_session(token):
+    """Start Checkout for the linked invoice: creates (or reuses a
+    live) session for the full open balance and returns its URL.
+    Refused for a paid, void, or zero-balance invoice."""
+    err = _auth_throttle_check("invoice-pay-ip", _client_ip(),
+                               max_fails=20)
+    if err:
+        return err
+    _auth_throttle_fail("invoice-pay-ip", _client_ip())
+    conn = db()
+    inv = conn.execute("SELECT * FROM erp_acct_invoices"
+                       " WHERE pay_token = ?", (token,)).fetchone()
+    if not inv:
+        conn.close()
+        return jsonify(error="payment link not found"), 404
+    session, err = _acct_create_invoice_checkout_session(conn, inv)
+    if err:
+        conn.close()
+        return jsonify(error=err[0]), err[1]
+    conn.commit()
+    conn.close()
+    return jsonify(url=session["url"])
 
 
 
@@ -80358,7 +80720,7 @@ def _stores_gift_card_for_sale(conn, store_id, sale_key):
 
 def _acct_post_pos_sale(conn, actor, store_id, sale):
     """Post one POS intake sale to the ledger, reusing the online
-    retail pattern: tender cash/card -> Dr 1010, gift-card tender ->
+    retail pattern: tender cash/card -> Dr 1011, gift-card tender ->
     Dr 2350 Gift Card Liability, Cr 4000 retail income, tax extracted
     tax-inclusively at the store's rate (or the Clark County default
     when the store has none) on the sale date -> Cr 2100 (the register
@@ -81095,7 +81457,7 @@ def erp_acct_list_bill_payment_requests():
 @app.post("/api/erp/accounting/bill-payment-requests/<int:req_id>/approve")
 def erp_acct_approve_bill_payment(req_id):
     """Approve a requested bill payment and post it: Dr 2000 AP / Cr
-    bank (1010 Checking -- Operating by default, or the requested
+    bank (1011 Bank of America (7569) by default, or the requested
     bank account's GL account). The approver must differ from the
     requester; _acct_post_entry enforces period locks. The bill is
     re-checked here -- an earlier approval may have lowered its
@@ -84851,8 +85213,8 @@ def erp_acct_pay_expense_claim(claim_id):
     to the ledger: Dr Accounts Payable 2000 / Cr cash, the bill
     payment shape -- an erp_acct_payments row (invoice_id and bill_id
     both NULL) plus the journal entry, source "payment". The cash leg
-    uses the chosen bank account's GL account, or Checking --
-    Operating (1010) when none is given (the same default as bill
+    uses the chosen bank account's GL account, or Bank of America
+    (7569) (1011) when none is given (the same default as bill
     payments). payment_reference (check / transfer reference) is
     required. A claim dated in a locked period is refused (400)
     and stays approved."""
@@ -85504,7 +85866,7 @@ def _acct_bank_dict(conn, bank):
 def _acct_cash_account_id(conn, bank_account_id):
     """Resolve the GL account a payment's cash leg posts to.
     Returns (gl_account_id, None) or (None, error). No bank account
-    given means the seeded Checking — Operating (1010)."""
+    given means the default cash account, Bank of America (7569) (1011)."""
     if bank_account_id in (None, "", 0):
         return _acct_account_id_by_code(conn, ERP_ACCT_CASH_CODE), None
     bank = conn.execute(
@@ -87436,7 +87798,7 @@ def _acct_draw_get(conn, draw_id):
 @app.post("/api/erp/accounting/draws/<int:draw_id>/approve")
 def erp_acct_approve_draw(draw_id):
     """Approve a requested draw and post it: Dr 3000 Owner's Equity /
-    Cr bank (1010 Checking -- Operating by default, or the selected
+    Cr bank (1011 Bank of America (7569) by default, or the selected
     bank account's GL account). The approver must differ from the
     requester; _acct_post_entry enforces period locks."""
     actor, err = _erp_check_perm("accounting.write")
@@ -88392,7 +88754,7 @@ def erp_acct_remit_tax_filing(filing_id):
     # Wave 4 item 6: the remittance records which bank account the
     # money left and how it was sent, following the bill-payment
     # pattern -- the cash leg posts to the chosen bank account's GL
-    # account (default Checking 1010 when none is given).
+    # account (default Bank of America (7569) (1011) when none is given).
     method = (data.get("method") or "cash").strip() or "cash"
     if len(method) > 40:
         return jsonify(error="method must be 40 characters or fewer"), 400
@@ -107788,11 +108150,13 @@ def _send_order_accepted_email(to_email, order_number, business_name):
 
 def _send_wholesale_invoice_email(billing_name, billing_email, order_number,
                                   invoice_id, lines, total_cents, po_number,
-                                  due_date):
+                                  due_date, pay_url):
     """Invoice for a verified wholesale order, to the billing person.
     Plain HTML summary -- the ERP invoice itself lives in Accounting
     (Dr AR / Cr wholesale income, Net 30). Raises on a mail failure;
-    callers catch it so a failed send never blocks the order."""
+    callers catch it so a failed send never blocks the order. The
+    pay link is the no-login token link (#/pay/<token>); the raw
+    Checkout session URL is never emailed (sessions expire after 24h)."""
     dollars = lambda c: "$%s" % "{:,.2f}".format(c / 100)
     line_rows = "".join(
         "<li>%s &times; %s — %s</li>"
@@ -107808,10 +108172,11 @@ def _send_wholesale_invoice_email(billing_name, billing_email, order_number,
         " <strong>#%d</strong>.</p>"
         "<ul>%s</ul>"
         "<p>Total: <strong>%s</strong><br>PO: %s<br>Due: %s</p>"
+        "<p>Pay online by card or bank: <a href=\"%s\">%s</a></p>"
         "<p>Questions? Reply to this email or call us.<br>— Pop-A-Licious</p>"
         % (", " + billing_name if billing_name else "", order_number,
            invoice_id, line_rows, dollars(total_cents),
-           po_number or "—", due_date or "Net 30"))
+           po_number or "—", due_date or "Net 30", pay_url, pay_url))
 
 
 def _send_order_declined_email(to_email, order_number, business_name, note):
