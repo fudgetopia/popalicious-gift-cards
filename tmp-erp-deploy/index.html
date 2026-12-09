@@ -7696,7 +7696,7 @@ document.getElementById("logoutBtn").addEventListener("click", function () { doL
             var bankSel = document.createElement("select");
             var bankBlank = document.createElement("option");
             bankBlank.value = "";
-            bankBlank.textContent = "Checking \u2014 Operating (1010) (default)";
+            bankBlank.textContent = "Bank of America (7569) (1011) (default)";
             bankSel.appendChild(bankBlank);
             (erpState.acctBankAccounts || []).forEach(function (b) {
               var opt = document.createElement("option");
@@ -9900,11 +9900,11 @@ document.getElementById("logoutBtn").addEventListener("click", function () { doL
           dateLabel.appendChild(dateInput);
           wrap.appendChild(dateLabel);
           var bankLabel = document.createElement("label");
-          bankLabel.textContent = "Bank account (default: Checking \u2014 Operating 1010)";
+          bankLabel.textContent = "Bank account (default: Bank of America (7569) (1011))";
           var bank = document.createElement("select");
           var defOpt = document.createElement("option");
           defOpt.value = "";
-          defOpt.textContent = "Checking \u2014 Operating (1010)";
+          defOpt.textContent = "Bank of America (7569) (1011)";
           bank.appendChild(defOpt);
           (erpState.acctBankAccounts || []).forEach(function (b) {
             var opt = document.createElement("option");
@@ -11100,7 +11100,7 @@ document.getElementById("logoutBtn").addEventListener("click", function () { doL
           bSelect.name = "bank_account_id";
           var bDefault = document.createElement("option");
           bDefault.value = "";
-          bDefault.textContent = "Default (Checking 1010)";
+          bDefault.textContent = "Default (Bank of America (7569) (1011))";
           bSelect.appendChild(bDefault);
           (erpState.acctBankAccounts || []).forEach(function (b) {
             var opt = document.createElement("option");
@@ -13913,6 +13913,29 @@ document.getElementById("logoutBtn").addEventListener("click", function () { doL
             renderErpAccountingDetail();
           });
           form.appendChild(payBtn);
+          var copyPayBtn = document.createElement("button");
+          copyPayBtn.type = "button";
+          copyPayBtn.textContent = "Copy payment link";
+          copyPayBtn.addEventListener("click", function () {
+            copyPayBtn.disabled = true;
+            status.textContent = "Creating payment link\u2026";
+            erpPost("/api/erp/accounting/invoices/" + encodeURIComponent(String(inv.id)) + "/payment-link", {}).then(function (res) {
+              copyPayBtn.disabled = false;
+              if (res && res.pay_url) {
+                if (navigator.clipboard && navigator.clipboard.writeText) {
+                  navigator.clipboard.writeText(res.pay_url).then(function () { status.textContent = "Payment link copied."; }).catch(function () { status.textContent = "Copy failed \u2014 link: " + res.pay_url; });
+                } else {
+                  status.textContent = "Payment link: " + res.pay_url;
+                }
+              } else {
+                status.textContent = "We couldn't create the payment link.";
+              }
+            }).catch(function (error) {
+              copyPayBtn.disabled = false;
+              status.textContent = error.message;
+            });
+          });
+          form.appendChild(copyPayBtn);
           var status = document.createElement("p");
           status.className = "erp-form-status";
           form.appendChild(status);
@@ -14040,7 +14063,7 @@ document.getElementById("logoutBtn").addEventListener("click", function () { doL
           var bankSel = document.createElement("select");
           var defOpt = document.createElement("option");
           defOpt.value = "";
-          defOpt.textContent = "Checking \u2014 Operating (1010)";
+          defOpt.textContent = "Bank of America (7569) (1011)";
           bankSel.appendChild(defOpt);
           (erpState.acctBankAccounts || []).forEach(function (b) {
             var opt = document.createElement("option");
@@ -14334,7 +14357,7 @@ document.getElementById("logoutBtn").addEventListener("click", function () { doL
           var bankSel = document.createElement("select");
           var defOpt = document.createElement("option");
           defOpt.value = "";
-          defOpt.textContent = "Checking \u2014 Operating (1010)";
+          defOpt.textContent = "Bank of America (7569) (1011)";
           bankSel.appendChild(defOpt);
           (erpState.acctBankAccounts || []).forEach(function (b) {
             var opt = document.createElement("option");
@@ -50073,7 +50096,7 @@ function renderErpHrCommissionsSection(reload) {
       var bankSel = document.createElement("select");
       var bankBlank = document.createElement("option");
       bankBlank.value = "";
-      bankBlank.textContent = "Checking — Operating (1010) (default)";
+      bankBlank.textContent = "Bank of America (7569) (1011) (default)";
       bankSel.appendChild(bankBlank);
       bankAccounts.forEach(function (b) {
         var opt = document.createElement("option");
@@ -69885,6 +69908,133 @@ function renderErpHrFormsSection(reload, employees) {
 }
 
 
+/* ---- Public invoice payment (no login) ---- */
+// The customer opens the link from the invoice email: #/pay/<token>.
+// No login is needed and no login is offered here -- the token is the
+// only credential. Mirrors the public HR offer signing view.
+function invoicePayPublicToken() {
+  var h = (location.hash || "").match(/^#\/pay\/([A-Za-z0-9_-]+)(?:\?.*)?$/);
+  return h ? h[1] : "";
+}
+function renderInvoicePayView(token) {
+  hideBoot();
+  document.getElementById("loginView").hidden = true;
+  document.getElementById("appView").hidden = true;
+  var view = document.createElement("div");
+  view.id = "invoicePayView";
+  view.className = "login-wrap";
+  document.body.appendChild(view);
+  var title = document.createElement("h1");
+  title.textContent = "Pay invoice \u2014 Pop-A-Licious";
+  view.appendChild(title);
+  var status = document.createElement("p");
+  status.textContent = "Loading your invoice\u2026";
+  view.appendChild(status);
+  var body = document.createElement("div");
+  view.appendChild(body);
+  var returnedFromCheckout = hashQueryParam("result") === "success";
+  var confirmTries = 0;
+  function loadSummary() {
+    return fetch(API_BASE + "/api/public/pay/" + encodeURIComponent(token)).then(function (resp) {
+      return resp.json().then(function (data) {
+        if (!resp.ok) throw new Error((data && data.error) || "We couldn't open this payment link.");
+        return data;
+      });
+    });
+  }
+  function renderPayButton() {
+    var ach = document.createElement("p");
+    ach.textContent = "Paying by bank takes 3\u20135 business days to clear; your invoice is marked paid once the payment clears.";
+    body.appendChild(ach);
+    var payBtn = document.createElement("button");
+    payBtn.type = "button";
+    payBtn.textContent = "Pay by card or bank";
+    body.appendChild(payBtn);
+    payBtn.addEventListener("click", function () {
+      payBtn.disabled = true;
+      status.textContent = "Starting secure checkout\u2026";
+      fetch(API_BASE + "/api/public/pay/" + encodeURIComponent(token) + "/session", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{}"
+      }).then(function (resp) {
+        return resp.json().then(function (data) {
+          if (!resp.ok) throw new Error((data && data.error) || "We couldn't start checkout.");
+          return data;
+        });
+      }).then(function (data) {
+        location.href = data.url;
+      }).catch(function (error) {
+        status.textContent = error.message;
+        payBtn.disabled = false;
+      });
+    });
+  }
+  function renderSummary(inv) {
+    status.textContent = "";
+    body.textContent = "";
+    var head = document.createElement("p");
+    head.textContent = "Invoice #" + inv.invoice_id + " \u2014 " + inv.customer_name + " \u2014 due " + (inv.due_date || "");
+    body.appendChild(head);
+    (inv.lines || []).forEach(function (ln) {
+      var row = document.createElement("p");
+      var qty = Number(ln.qty) || 0;
+      var rate = Number(ln.rate_cents) || 0;
+      row.textContent = qty + " \u00d7 " + (ln.description || "") + " \u2014 " + erpMoney(qty * rate);
+      body.appendChild(row);
+    });
+    var total = document.createElement("p");
+    total.textContent = "Total: " + erpMoney(inv.total_cents) + " \u00b7 Balance due: " + erpMoney(inv.balance_cents);
+    body.appendChild(total);
+    if (inv.status === "paid") {
+      var done = document.createElement("p");
+      done.textContent = "Paid \u2014 thank you.";
+      body.appendChild(done);
+      return;
+    }
+    if (inv.status === "void") {
+      var voided = document.createElement("p");
+      voided.textContent = "This invoice was voided and can't be paid online. Questions? Reply to your invoice email or call us.";
+      body.appendChild(voided);
+      return;
+    }
+    if (returnedFromCheckout) {
+      // Back from Stripe: the payment may still be confirming, so the
+      // pay button stays hidden until the invoice is re-checked --
+      // showing it could let the customer pay the same balance twice.
+      var confirming = document.createElement("p");
+      confirming.textContent = "We're confirming your payment \u2014 this usually takes a few seconds.";
+      body.appendChild(confirming);
+      confirmTries++;
+      if (confirmTries < 6) {
+        setTimeout(function () {
+          loadSummary().then(function (fresh) {
+            renderSummary(fresh);
+          }).catch(function () {
+            // Keep the confirming message; the next check is the
+            // customer's refresh. Never surface a raw fetch error here.
+          });
+        }, 5000);
+      } else {
+        var stillOpen = document.createElement("p");
+        stillOpen.textContent = "Still showing unpaid? Your payment may still be processing \u2014 check back in a few minutes, or pay again below.";
+        body.appendChild(stillOpen);
+        renderPayButton();
+      }
+      return;
+    }
+    renderPayButton();
+  }
+  loadSummary().then(renderSummary).catch(function (error) {
+    // A network failure throws a raw TypeError ("Failed to fetch");
+    // show the same friendly line as an HTTP error instead.
+    status.textContent = (error instanceof TypeError)
+      ? "We couldn't open this payment link."
+      : error.message;
+  });
+}
+
+
 /* ---------- boot (MUST stay last) ---------- */
 // This line used to sit mid-script, before the ERP state (erpState) was
 // assigned. On a refresh while signed in it ran enterApp() -> renderRoute()
@@ -69911,7 +70061,9 @@ async function erpRestoreSession() {
   } catch (e) { return false; }
 }
 var hrFormSignToken = hrFormPublicToken();
+var invoicePayToken = invoicePayPublicToken();
 if (hrFormSignToken) { renderHrFormPublicSigning(hrFormSignToken); }
+else if (invoicePayToken) { renderInvoicePayView(invoicePayToken); }
 else if (isLoggedIn()) { enterApp(); }
 else { erpRestoreSession().then(function (restored) { if (!restored) showLogin(); }); }
 </script>
