@@ -85,6 +85,7 @@ button { font-family: inherit; }
 .erp-compact-title::before { content: "▸ "; color: var(--muted); }
 .erp-compact-title[aria-expanded="true"]::before { content: "▾ "; }
 .erp-compact-detail { margin-top: 6px; }
+.erp-show-all-btn { margin: 8px 0; }
 .erp-side-foot { flex: 0 0 auto; border-top: 1px solid rgba(255,255,255,.12); padding: 12px 14px 14px; }
 .app-user { display: flex; flex-direction: column; align-items: stretch; gap: 10px; font-size: 14px; }
 .app-user button { width: 100%; min-height: 38px; background: rgba(255,255,255,.08); color: #fff;
@@ -2139,17 +2140,46 @@ function erpCompactSection(container, titleSel) {
   });
 }
 // Add a search box above a table: filters rows by their visible text
-// (case-insensitive, header row untouched). Returns the input.
-function erpAddTableSearch(table, placeholder) {
+// (case-insensitive, header row untouched). Returns the input. When a
+// limit is passed, an empty query shows only the first `limit` rows
+// and a Show all / Show less button under the table expands or
+// collapses the rest; while searching, every match shows and the
+// button hides (a limit never hides a match — same rule as
+// erpCompactFilter). Callers that pass no limit keep the old
+// behaviour (everything shows, no button).
+function erpAddTableSearch(table, placeholder, limit) {
   if (!table || !table.parentNode) return null;
-  var input = erpCompactSearchBox(placeholder || "Search…", function (q) {
+  var showAll = false;
+  var btn = null;
+  function apply(q) {
     var query = String(q || "").trim().toLowerCase();
     var rows = table.querySelectorAll ? table.querySelectorAll("tbody tr") : [];
+    var shown = 0;
     Array.prototype.forEach.call(rows, function (tr) {
-      tr.style.display = (!query || (tr.textContent || "").toLowerCase().indexOf(query) >= 0) ? "" : "none";
+      var match = !query || (tr.textContent || "").toLowerCase().indexOf(query) >= 0;
+      var show = match && (!!query || showAll || limit === undefined || limit === null || shown < limit);
+      if (show) shown++;
+      tr.style.display = show ? "" : "none";
     });
-  });
+    if (btn) {
+      btn.hidden = !!query || rows.length <= limit;
+      btn.textContent = showAll ? "Show less" : "Show all (" + rows.length + ")";
+    }
+  }
+  var input = erpCompactSearchBox(placeholder || "Search…", function (q) { apply(q); });
   table.parentNode.insertBefore(input, table);
+  if (limit !== undefined && limit !== null) {
+    btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "erp-show-all-btn";
+    btn.addEventListener("click", function () {
+      showAll = !showAll;
+      apply(input.value);
+    });
+    if (table.nextSibling) table.parentNode.insertBefore(btn, table.nextSibling);
+    else table.parentNode.appendChild(btn);
+    apply("");
+  }
   return input;
 }
 /* ---------- Mobile navigation (left sidebar as overlay) ---------- */
@@ -18053,7 +18083,7 @@ function renderErpProductionDetail() {
     rtable.appendChild(rtbody);
     rwrap.appendChild(rtable);
     els.body.appendChild(rwrap);
-    erpAddTableSearch(rtable, "Search recipes…");
+    erpAddTableSearch(rtable, "Search recipes…", 5);
   }
   }
   renderErpWebsiteFlavorRequests(els.body);
@@ -42732,8 +42762,8 @@ function renderErpHrHiringSection(reload) {
   rolesStatus.style.flex = "1 1 100%";
   rolesWrap.appendChild(rolesStatus);
   // Search the role list by title (compact-list pattern, first 5 +
-  // search: the E-learning pattern — a long flat list of roles is
-  // not useful on first sight).
+  // search + Show all: the E-learning pattern — a long flat list of
+  // roles is not useful on first sight, but one click shows them all).
   var rolesSearch = erpCompactSearchBox("Search roles…", function () { applyRolesFilter(); });
   rolesWrap.appendChild(rolesSearch);
   var rolesNote = document.createElement("p");
@@ -42741,29 +42771,42 @@ function renderErpHrHiringSection(reload) {
   rolesNote.style.flex = "1 1 100%";
   rolesNote.hidden = true;
   rolesWrap.appendChild(rolesNote);
+  var rolesShowAll = false;
+  var rolesShowAllBtn = document.createElement("button");
+  rolesShowAllBtn.type = "button";
+  rolesShowAllBtn.className = "erp-show-all-btn";
+  rolesShowAllBtn.hidden = true;
+  rolesShowAllBtn.addEventListener("click", function () {
+    rolesShowAll = !rolesShowAll;
+    applyRolesFilter();
+  });
   function updateRolesNote() {
     var items = rolesList.querySelectorAll(".erp-compact-item");
     var total = items.length;
     var visible = 0;
     Array.prototype.forEach.call(items, function (it) { if (it.style.display !== "none") visible++; });
     var q = (rolesSearch.value || "").trim();
+    rolesShowAllBtn.hidden = !total || !!q || total <= 5;
+    rolesShowAllBtn.textContent = rolesShowAll ? "Show less" : "Show all (" + total + ")";
     if (!total) { rolesNote.hidden = true; rolesNote.textContent = ""; return; }
-    rolesNote.hidden = false;
     if (q) {
+      rolesNote.hidden = false;
       rolesNote.textContent = visible ? visible + " matching role" + (visible === 1 ? "" : "s") + "." : "No matching roles.";
-    } else if (total > 5) {
-      rolesNote.textContent = "Showing first 5 of " + total + " roles — search to find the rest.";
+    } else if (total > 5 && !rolesShowAll) {
+      rolesNote.hidden = false;
+      rolesNote.textContent = "Showing first 5 of " + total + " roles — search to find the rest, or show all.";
     } else {
       rolesNote.hidden = true;
       rolesNote.textContent = "";
     }
   }
   function applyRolesFilter() {
-    erpCompactFilter(rolesList, rolesSearch.value || "", 5);
+    erpCompactFilter(rolesList, rolesSearch.value || "", rolesShowAll ? null : 5);
     updateRolesNote();
   }
   var rolesList = document.createElement("div");
   rolesWrap.appendChild(rolesList);
+  rolesWrap.appendChild(rolesShowAllBtn);
   var roleForm = document.createElement("div");
   roleForm.className = "erp-form";
   var roleFormTitle = document.createElement("h4");
@@ -42828,6 +42871,7 @@ function renderErpHrHiringSection(reload) {
     if (selected) {
       rolesSearch.hidden = true;
       rolesNote.hidden = true;
+      rolesShowAllBtn.hidden = true;
       roleForm.hidden = true;
       if (erpState.selectedRolePosting) {
         rolesList.appendChild(erpHrRolePostingView(selected, reload));
