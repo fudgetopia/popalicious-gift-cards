@@ -33946,7 +33946,7 @@ function renderMktInstagram(body) {
     card.classList.add("erp-compact-item");
     if (p.insights) {
       var ins = document.createElement("div");
-      ["Views", "Accounts reached", "Likes", "Comments", "Saves", "Shares"].forEach(function (k) {
+      ["Views", "Accounts reached", "Viewers", "Likes", "Comments", "Saves", "Shares"].forEach(function (k) {
         if (p.insights[k] !== undefined) ins.appendChild(mktMetricRow(k, p.insights[k]));
       });
       var cap = document.createElement("p");
@@ -33966,7 +33966,7 @@ function renderMktInstagram(body) {
   var snap = d.snapshot;
   if (snap && snap.metrics) {
     var sw = document.createElement("div");
-    ["Accounts reached", "Views", "Accounts engaged", "Content interactions", "Profile visits", "Followers", "Number of Posts"].forEach(function (k) {
+    ["Accounts reached", "Viewers", "Views", "Accounts engaged", "Content interactions", "Profile visits", "Profile Visits", "Followers", "Number of Posts"].forEach(function (k) {
       if (snap.metrics[k] !== undefined) sw.appendChild(mktMetricRow(k, snap.metrics[k]));
     });
     var sc = document.createElement("p");
