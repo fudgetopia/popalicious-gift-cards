@@ -10125,6 +10125,1322 @@ def init_db():
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_erp_published_shifts_date"
         " ON erp_published_shifts (shift_date, employee_id)")
+    # Phase 2 module 1 (SOP 9.48): payroll tax filing calendar,
+    # admin-configured filing rules, federal deposit register, and
+    # deposit-schedule settings. Preparation/remittance tracking
+    # ONLY: nothing here files a return, makes a deposit, or talks
+    # to EFTPS/IRS/state -- a filing service is a separate purchase
+    # and "filed"/"deposited" are admin-recorded facts with a
+    # confirmation reference typed in after the fact. Rules start
+    # EMPTY; default templates are inserted only by an explicit
+    # admin click and stay labelled is_default_template until the
+    # admin edits/verifies them -- no due date is asserted as law.
+    # Calendar/deposit display status (overdue/late) is COMPUTED
+    # at read time vs today, never stored stale. NOT in
+    # _ERP_RESET_TABLES (payroll filing history survives a wipe,
+    # like erp_acct_payroll_filings) and NOT erp_acct_* tables, so
+    # the accounting backup set is unchanged (older snapshots
+    # restore without these tables; init_db recreates them empty).
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS erp_payroll_filing_rules (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            form_type TEXT NOT NULL,
+            jurisdiction TEXT NOT NULL DEFAULT 'federal',
+            frequency TEXT NOT NULL DEFAULT 'quarterly',
+            due_month_offset INTEGER NOT NULL DEFAULT 1,
+            due_day INTEGER NOT NULL DEFAULT 31,
+            is_default_template INTEGER NOT NULL DEFAULT 0,
+            verified INTEGER NOT NULL DEFAULT 0,
+            active INTEGER NOT NULL DEFAULT 1,
+            notes TEXT NOT NULL DEFAULT '',
+            created_by TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_by TEXT NOT NULL DEFAULT '',
+            updated_at TEXT NOT NULL DEFAULT '',
+            UNIQUE(form_type, jurisdiction, frequency)
+        );
+        CREATE TABLE IF NOT EXISTS erp_payroll_filing_calendar (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            form_type TEXT NOT NULL,
+            jurisdiction TEXT NOT NULL DEFAULT 'federal',
+            period_label TEXT NOT NULL,
+            due_date TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'upcoming',
+            filed_date TEXT NOT NULL DEFAULT '',
+            confirmation_ref TEXT NOT NULL DEFAULT '',
+            rule_id INTEGER,
+            notes TEXT NOT NULL DEFAULT '',
+            created_by TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_by TEXT NOT NULL DEFAULT '',
+            updated_at TEXT NOT NULL DEFAULT '',
+            UNIQUE(form_type, jurisdiction, period_label)
+        );
+        CREATE TABLE IF NOT EXISTS erp_payroll_deposits (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            period_label TEXT NOT NULL,
+            period_start TEXT NOT NULL,
+            period_end TEXT NOT NULL,
+            schedule_type TEXT NOT NULL DEFAULT 'monthly',
+            liability_cents INTEGER NOT NULL DEFAULT 0,
+            variance_cents INTEGER NOT NULL DEFAULT 0,
+            due_date TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'due',
+            deposited_date TEXT NOT NULL DEFAULT '',
+            confirmation_ref TEXT NOT NULL DEFAULT '',
+            run_ids TEXT NOT NULL DEFAULT '[]',
+            notes TEXT NOT NULL DEFAULT '',
+            created_by TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_by TEXT NOT NULL DEFAULT '',
+            updated_at TEXT NOT NULL DEFAULT '',
+            UNIQUE(period_start, period_end, schedule_type)
+        );
+        CREATE TABLE IF NOT EXISTS erp_payroll_deposit_settings (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            schedule_type TEXT NOT NULL DEFAULT 'monthly',
+            monthly_due_day INTEGER NOT NULL DEFAULT 15,
+            semiweekly_due_offset_days INTEGER NOT NULL DEFAULT 7,
+            weekend_roll TEXT NOT NULL DEFAULT 'next',
+            lookback_threshold_cents INTEGER,
+            lookback_liability_cents INTEGER,
+            notes TEXT NOT NULL DEFAULT '',
+            updated_by TEXT NOT NULL DEFAULT '',
+            updated_at TEXT NOT NULL DEFAULT ''
+        );
+        """
+    )
+    # Phase 2 module 2 (SOPs 12.59-12.60): mobile time capture with
+    # location checks. erp_geofences starts EMPTY -- no coordinates
+    # are invented; an admin types each site's lat/lng/radius.
+    # erp_time_punches is one row per punch (in/out/meal_start/
+    # meal_end) stamped with SERVER time; lat/lng are optional
+    # browser geolocation, so geofence_result can honestly be
+    # inside/outside/no_fence/no_location. Outside NEVER blocks a
+    # punch (flag-only; the manager decides). Punches become pay
+    # hours only through the explicit admin convert action, which
+    # pairs in/out (meal deducted) into the existing store
+    # timeclock (erp_store_timeclock) -- that row then feeds
+    # payroll through the existing explicit feed. NOT in
+    # _ERP_RESET_TABLES: punches are people/time records and a
+    # wipe must never erase them; fences are site config.
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS erp_geofences (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            store_id INTEGER,
+            location_id INTEGER,
+            lat REAL NOT NULL,
+            lng REAL NOT NULL,
+            radius_m REAL NOT NULL,
+            active INTEGER NOT NULL DEFAULT 1,
+            notes TEXT NOT NULL DEFAULT '',
+            created_by TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_by TEXT NOT NULL DEFAULT '',
+            updated_at TEXT NOT NULL DEFAULT ''
+        );
+        CREATE TABLE IF NOT EXISTS erp_time_punches (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            employee_id INTEGER NOT NULL,
+            punch_type TEXT NOT NULL,
+            punched_at TEXT NOT NULL,
+            lat REAL,
+            lng REAL,
+            accuracy_m REAL,
+            geofence_id INTEGER,
+            geofence_name TEXT NOT NULL DEFAULT '',
+            store_id INTEGER,
+            location_id INTEGER,
+            distance_m REAL,
+            geofence_result TEXT NOT NULL DEFAULT 'no_location',
+            device_note TEXT NOT NULL DEFAULT '',
+            source TEXT NOT NULL DEFAULT 'mobile',
+            status TEXT NOT NULL DEFAULT 'recorded',
+            timecard_id INTEGER,
+            review_note TEXT NOT NULL DEFAULT '',
+            reviewed_by TEXT NOT NULL DEFAULT '',
+            reviewed_at TEXT NOT NULL DEFAULT '',
+            created_by TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_by TEXT NOT NULL DEFAULT '',
+            updated_at TEXT NOT NULL DEFAULT ''
+        );
+        CREATE INDEX IF NOT EXISTS idx_erp_time_punches_emp
+            ON erp_time_punches (employee_id, punched_at);
+        CREATE INDEX IF NOT EXISTS idx_erp_time_punches_status
+            ON erp_time_punches (status, punched_at);
+        """
+    )
+    # Phase 2 module 3 (SOPs 12.61-12.62): attendance points +
+    # discipline automation (advisory). The policy is a single row
+    # (id = 1) and starts ABSENT: every points value, the grace
+    # period, and the rolling window stay NULL until an admin sets
+    # them -- NULL means "not tracked", and detection creates
+    # nothing for a type with no points configured. No points,
+    # thresholds, or warning levels are seeded or asserted as
+    # policy; the UI shows labelled prefill suggestions only.
+    # Events snapshot their points at recording time, so a later
+    # policy change never rewrites history. Excuse/void are status
+    # transitions (audited), never deletes. A threshold crossing is
+    # a flag for the manager only: nothing here creates discipline,
+    # a PIP (HR-15), or any form -- the handbook process decides.
+    # NOT in _ERP_RESET_TABLES: attendance/discipline records are
+    # people records and a wipe must never erase them.
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS erp_attendance_policy (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            late_points REAL,
+            early_leave_points REAL,
+            no_show_points REAL,
+            missed_punch_points REAL,
+            grace_minutes INTEGER,
+            rolling_window_days INTEGER,
+            thresholds_json TEXT NOT NULL DEFAULT '[]',
+            notes TEXT NOT NULL DEFAULT '',
+            created_by TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL DEFAULT '',
+            updated_by TEXT NOT NULL DEFAULT '',
+            updated_at TEXT NOT NULL DEFAULT ''
+        );
+        CREATE TABLE IF NOT EXISTS erp_attendance_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            employee_id INTEGER NOT NULL,
+            event_date TEXT NOT NULL,
+            event_type TEXT NOT NULL,
+            points REAL NOT NULL DEFAULT 0,
+            source TEXT NOT NULL DEFAULT 'manual',
+            punch_id INTEGER,
+            shift_ref TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'recorded',
+            notes TEXT NOT NULL DEFAULT '',
+            recorded_by TEXT NOT NULL DEFAULT '',
+            created_by TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_by TEXT NOT NULL DEFAULT '',
+            updated_at TEXT NOT NULL DEFAULT ''
+        );
+        CREATE INDEX IF NOT EXISTS idx_erp_attendance_events_emp
+            ON erp_attendance_events (employee_id, event_date);
+        CREATE INDEX IF NOT EXISTS idx_erp_attendance_events_date
+            ON erp_attendance_events (event_date, event_type);
+        """
+    )
+    # Phase 2 module 4 (SOPs 12.63-12.64): benefits open enrollment
+    # workflow. This EXTENDS the existing benefits administration
+    # (SOP 12.23) instead of duplicating it: plans stay in
+    # erp_hr_benefit_plans and windows stay in
+    # erp_hr_enrollment_windows (which gains plan_year /
+    # effective_date / notes below -- guarded ALTERs, the same
+    # pattern as erp_hr_benefits plan_id/window_id). The existing
+    # one-open-window rule already applies there (opening a second
+    # window is refused; that refusal is a 400 in the existing
+    # design and its tests, kept as-is). New here: the employee
+    # election workflow (erp_benefits_elections: one row per
+    # window+employee+plan type, draft/submitted/approved/declined,
+    # waived is an explicit coverage tier) and dependents
+    # (erp_employee_dependents). Approving an election writes the
+    # existing tracking register (erp_hr_benefits) -- it never talks
+    # to a carrier, never transmits a feed, and never posts to the
+    # ledger or payroll (pay runs have no benefit-deduction hook).
+    # employee_cost_cents is a snapshot of the plan's admin-entered
+    # employee share at submit time; NULL when the plan has none --
+    # premiums are never invented. Dependent date_of_birth is
+    # sensitive: admin/self only, Poppy-excluded, and it leaves the
+    # ERP only in the admin carrier-feed preparation export.
+    # NOT in _ERP_RESET_TABLES: people records, a wipe must never
+    # erase them.
+    _bewcols = [r["name"] for r in conn.execute(
+        "PRAGMA table_info(erp_hr_enrollment_windows)").fetchall()]
+    for _bew_col, _bew_ddl in (
+            ("plan_year", "INTEGER"),
+            ("effective_date", "TEXT NOT NULL DEFAULT ''"),
+            ("notes", "TEXT NOT NULL DEFAULT ''")):
+        if _bew_col not in _bewcols:
+            conn.execute(
+                "ALTER TABLE erp_hr_enrollment_windows ADD COLUMN %s %s"
+                % (_bew_col, _bew_ddl))
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS erp_benefits_elections (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            window_id INTEGER NOT NULL,
+            employee_id INTEGER NOT NULL,
+            plan_id INTEGER,
+            plan_name TEXT NOT NULL DEFAULT '',
+            plan_type TEXT NOT NULL,
+            coverage_tier TEXT NOT NULL DEFAULT 'employee',
+            status TEXT NOT NULL DEFAULT 'draft',
+            submitted_at TEXT NOT NULL DEFAULT '',
+            decided_by TEXT NOT NULL DEFAULT '',
+            decided_at TEXT NOT NULL DEFAULT '',
+            employee_cost_cents INTEGER,
+            benefit_id INTEGER,
+            notes TEXT NOT NULL DEFAULT '',
+            created_by TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_by TEXT NOT NULL DEFAULT '',
+            updated_at TEXT NOT NULL DEFAULT ''
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_erp_ben_elections_unique
+            ON erp_benefits_elections (window_id, employee_id, plan_type);
+        CREATE INDEX IF NOT EXISTS idx_erp_ben_elections_window
+            ON erp_benefits_elections (window_id, status);
+        CREATE INDEX IF NOT EXISTS idx_erp_ben_elections_employee
+            ON erp_benefits_elections (employee_id);
+        CREATE TABLE IF NOT EXISTS erp_employee_dependents (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            employee_id INTEGER NOT NULL,
+            name TEXT NOT NULL,
+            relationship TEXT NOT NULL DEFAULT '',
+            date_of_birth TEXT,
+            covered INTEGER NOT NULL DEFAULT 1,
+            notes TEXT NOT NULL DEFAULT '',
+            created_by TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_by TEXT NOT NULL DEFAULT '',
+            updated_at TEXT NOT NULL DEFAULT ''
+        );
+        CREATE INDEX IF NOT EXISTS idx_erp_emp_dependents_employee
+            ON erp_employee_dependents (employee_id);
+        """
+    )
+    # Phase 2 module 5 (SOPs 12.65-12.66): recruiting distribution
+    # depth. This EXTENDS the existing recruiting registers
+    # (erp_hr_applicants / erp_hr_requisitions / erp_hr_interviews /
+    # erp_hr_offers, SOP 12.22) instead of duplicating them: the
+    # applicant stage gains "withdrawn" beside the existing stages,
+    # interviews gain duration/type/remote link/employee interviewers/
+    # feedback/score/notes, offers gain offered title/letter text/
+    # notes/expiry, and requisitions gain a posting location (the
+    # role deliberately has none -- location is a posting fact).
+    # Guarded ALTERs, the same pattern as the modules above. The one
+    # new table is the stage-history log: one row per stage move
+    # (from/to/who/when/optional reason), written by every path that
+    # moves an applicant (stage endpoint, hire, offer send, create).
+    # History rows are evidence, never edited or deleted except with
+    # their applicant. NOT in _ERP_RESET_TABLES: people records, a
+    # wipe must never erase them. Nothing here sends email, creates
+    # calendar invites, or submits postings to job boards.
+    for _p2m5_table, _p2m5_cols in (
+            ("erp_hr_applicants",
+             (("stage_reason", "TEXT NOT NULL DEFAULT ''"),)),
+            ("erp_hr_requisitions",
+             (("location", "TEXT NOT NULL DEFAULT ''"),)),
+            ("erp_hr_interviews",
+             (("duration_minutes", "INTEGER"),
+              ("interview_type", "TEXT NOT NULL DEFAULT ''"),
+              ("remote_link", "TEXT NOT NULL DEFAULT ''"),
+              ("interviewer_employee_ids",
+               "TEXT NOT NULL DEFAULT '[]'"),
+              ("feedback", "TEXT NOT NULL DEFAULT ''"),
+              ("score", "INTEGER"),
+              ("notes", "TEXT NOT NULL DEFAULT ''"))),
+            ("erp_hr_offers",
+             (("offered_title", "TEXT NOT NULL DEFAULT ''"),
+              ("letter_text", "TEXT NOT NULL DEFAULT ''"),
+              ("notes", "TEXT NOT NULL DEFAULT ''"),
+              ("expires_at", "TEXT NOT NULL DEFAULT ''")))):
+        _p2m5_existing = [r["name"] for r in conn.execute(
+            "PRAGMA table_info(%s)" % _p2m5_table).fetchall()]
+        for _p2m5_col, _p2m5_ddl in _p2m5_cols:
+            if _p2m5_col not in _p2m5_existing:
+                conn.execute(
+                    "ALTER TABLE %s ADD COLUMN %s %s"
+                    % (_p2m5_table, _p2m5_col, _p2m5_ddl))
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS erp_hr_applicant_stage_history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            applicant_id INTEGER NOT NULL,
+            from_stage TEXT NOT NULL DEFAULT '',
+            to_stage TEXT NOT NULL,
+            reason TEXT NOT NULL DEFAULT '',
+            changed_by TEXT NOT NULL DEFAULT '',
+            changed_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_erp_hr_stage_hist_applicant
+            ON erp_hr_applicant_stage_history (applicant_id, id);
+        """
+    )
+    # Phase 2 module 6 (SOPs 12.67-12.68): employee document depth.
+    # This EXTENDS erp_hr_documents instead of duplicating storage:
+    # the personnel-file category is one new column (guarded ALTER,
+    # '' = legacy row whose category is mapped in code from its
+    # free-text doc_type -- stored values are never rewritten), and
+    # expiry stays in the existing expiry_date column, exposed as
+    # expires_on in the API (no second date column to drift). Pay
+    # stubs / the W-2 data summary read the existing paid pay-run
+    # lines; no new table, so Poppy/reset counts are unchanged.
+    _p2m6_cols = [r["name"] for r in conn.execute(
+        "PRAGMA table_info(erp_hr_documents)").fetchall()]
+    if "category" not in _p2m6_cols:
+        conn.execute("ALTER TABLE erp_hr_documents ADD COLUMN category"
+                     " TEXT NOT NULL DEFAULT ''")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_erp_hr_documents_category"
+                 " ON erp_hr_documents (category)")
+    # Phase 2 module 7 (SOPs 9.49-9.50): multi-state payroll
+    # framework. HONESTY RULE: no state tax table/rate is ever
+    # invented or seeded from memory. Nevada levies no state income
+    # tax (known fact, already stated across the ERP), so ONE seed
+    # row records NV at rate 0 with that source note; tax_year NULL
+    # on that row means "all years" and only the seed uses NULL --
+    # admin-entered tables always carry a tax year. Every other
+    # state starts UNCONFIGURED: state withholding is not calculated
+    # (null + status 'not_configured', never a fake 0) until an admin
+    # enters brackets from an official source, and source_note
+    # (the admin's citation) is required on every entered table.
+    # work_state on the payroll employee defaults to 'NV' -- a
+    # labelled default for existing rows, editable per employee.
+    # Pay-run lines snapshot the effective work_state (employee
+    # record, or a per-feed/per-line override), the computed
+    # state_cents (NULL when not configured or on pre-framework
+    # legacy lines), and state_withholding_status
+    # ('no_tax' / 'computed' / 'not_configured' / '' legacy).
+    # erp_state_withholding_tables is NOT an erp_acct_* table, so
+    # the accounting backup set is unchanged, and NOT in
+    # _ERP_RESET_TABLES: entered tax tables are config/history a
+    # wipe must not erase (like the P2M1 filing tables).
+    _p2m7_emp_cols = [r["name"] for r in conn.execute(
+        "PRAGMA table_info(erp_acct_employees)").fetchall()]
+    for _p2m7_col, _p2m7_ddl in (
+            ("work_state", "TEXT NOT NULL DEFAULT 'NV'"),
+            ("state_allowances", "INTEGER NOT NULL DEFAULT 0")):
+        if _p2m7_col not in _p2m7_emp_cols:
+            conn.execute(
+                "ALTER TABLE erp_acct_employees ADD COLUMN %s %s"
+                % (_p2m7_col, _p2m7_ddl))
+    _p2m7_run_cols = [r["name"] for r in conn.execute(
+        "PRAGMA table_info(erp_acct_payruns)").fetchall()]
+    if "state_withheld_cents" not in _p2m7_run_cols:
+        conn.execute(
+            "ALTER TABLE erp_acct_payruns ADD COLUMN"
+            " state_withheld_cents INTEGER NOT NULL DEFAULT 0")
+    _p2m7_line_cols = [r["name"] for r in conn.execute(
+        "PRAGMA table_info(erp_acct_payrun_lines)").fetchall()]
+    for _p2m7_col, _p2m7_ddl in (
+            ("work_state", "TEXT NOT NULL DEFAULT ''"),
+            ("state_cents", "INTEGER"),
+            ("state_withholding_status", "TEXT NOT NULL DEFAULT ''")):
+        if _p2m7_col not in _p2m7_line_cols:
+            conn.execute(
+                "ALTER TABLE erp_acct_payrun_lines ADD COLUMN %s %s"
+                % (_p2m7_col, _p2m7_ddl))
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS erp_state_withholding_tables (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            state TEXT NOT NULL,
+            tax_year INTEGER,
+            filing_status TEXT NOT NULL DEFAULT 'all',
+            brackets_json TEXT NOT NULL DEFAULT '[]',
+            standard_deduction_cents INTEGER,
+            allowance_cents INTEGER,
+            source_note TEXT NOT NULL,
+            entered_by TEXT NOT NULL DEFAULT '',
+            entered_at TEXT NOT NULL,
+            active INTEGER NOT NULL DEFAULT 1,
+            created_by TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_by TEXT NOT NULL DEFAULT '',
+            updated_at TEXT NOT NULL DEFAULT ''
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS
+            idx_erp_state_wh_active_unique
+            ON erp_state_withholding_tables
+               (state, COALESCE(tax_year, 0), filing_status)
+            WHERE active = 1;
+        CREATE INDEX IF NOT EXISTS idx_erp_state_wh_state
+            ON erp_state_withholding_tables (state, tax_year);
+        """
+    )
+    if not conn.execute(
+            "SELECT 1 FROM erp_state_withholding_tables"
+            " WHERE state = 'NV'").fetchone():
+        _p2m7_now = datetime.now(timezone.utc).isoformat()
+        conn.execute(
+            "INSERT INTO erp_state_withholding_tables (state, tax_year,"
+            " filing_status, brackets_json, standard_deduction_cents,"
+            " allowance_cents, source_note, entered_by, entered_at,"
+            " active, created_by, created_at, updated_by, updated_at)"
+            " VALUES ('NV', NULL, 'all', ?, NULL, NULL,"
+            " 'Nevada levies no state income tax', 'system-seed', ?,"
+            " 1, 'system-seed', ?, 'system-seed', ?)",
+            (json.dumps([{"over_cents": 0, "base_cents": 0,
+                          "rate_bps": 0}]),
+             _p2m7_now, _p2m7_now, _p2m7_now))
+    # Phase 2 module 8 (SOPs 9.51-9.52): ACA reporting preparation.
+    # PREPARATION ONLY: nothing is filed with the IRS from here, and
+    # no penalty/affordability figure is seeded -- the affordability
+    # percentage changes yearly, so it stays NULL until an admin
+    # enters the current-year value (with its year). The config row
+    # starts ABSENT: measurement_period_months then reads as the
+    # labelled default 12, everything else unset. Safe-harbor rows
+    # are admin-entered per employee-year (method + monthly amount
+    # basis); absence means not entered, never assumed. Neither
+    # table is erp_acct_* (accounting backup set unchanged) and
+    # neither is in _ERP_RESET_TABLES: entered ACA config/history is
+    # people/payroll record a wipe must not erase.
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS erp_aca_config (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            measurement_period_months INTEGER,
+            admin_period_days INTEGER,
+            stability_period_months INTEGER,
+            affordability_pct_bps INTEGER,
+            affordability_year INTEGER,
+            plan_meets_mec_mv INTEGER,
+            family_coverage_offered INTEGER,
+            offer_of_coverage_notes TEXT NOT NULL DEFAULT '',
+            created_by TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL DEFAULT '',
+            updated_by TEXT NOT NULL DEFAULT '',
+            updated_at TEXT NOT NULL DEFAULT ''
+        );
+        CREATE TABLE IF NOT EXISTS erp_aca_employee_year (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            employee_key TEXT NOT NULL,
+            hr_employee_id INTEGER,
+            payroll_employee_id INTEGER,
+            year INTEGER NOT NULL,
+            safe_harbor_method TEXT,
+            safe_harbor_amount_cents INTEGER,
+            notes TEXT NOT NULL DEFAULT '',
+            created_by TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_by TEXT NOT NULL DEFAULT '',
+            updated_at TEXT NOT NULL DEFAULT '',
+            UNIQUE (employee_key, year)
+        );
+        CREATE INDEX IF NOT EXISTS idx_erp_aca_emp_year
+            ON erp_aca_employee_year (year, employee_key);
+        """
+    )
+
+    # Phase 2 module 9 (SOPs 9.53-9.54): earned wage access
+    # (internal advances). Employer-funded only -- no external
+    # provider. erp_ewa_config is a single row starting ABSENT:
+    # enabled reads False and fee_cents reads the labelled
+    # default 0 until an admin saves policy; caps stay NULL
+    # (unset) and requests are refused while disabled or
+    # uncapped. erp_ewa_requests is one row per advance
+    # (employee_id is the HR employee; payroll_employee_id is
+    # the payroll row repayment deducts from). erp_ewa_repayments
+    # is one row per repayment slice: scheduled (reserved on a
+    # draft pay-run line), applied (run paid / manual repayment
+    # recorded), or released (draft deduction removed) -- rows
+    # are never deleted. Pay-run lines/runs gain
+    # ewa_deduction_cents (the first real pay-run deduction;
+    # garnishments remain record-only). GL 1150 Employee Wage
+    # Advances (asset) is added INSERT OR IGNORE like 2350/2360;
+    # 1060-1090 stay untouched. None of the three tables is
+    # erp_acct_* (accounting backup set unchanged) and none is
+    # in _ERP_RESET_TABLES: advance history is a people/payroll
+    # record a wipe must not erase.
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS erp_ewa_config (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            enabled INTEGER NOT NULL DEFAULT 0,
+            max_pct_of_earned_bps INTEGER,
+            max_amount_cents INTEGER,
+            min_amount_cents INTEGER,
+            requests_per_period INTEGER,
+            fee_cents INTEGER NOT NULL DEFAULT 0,
+            min_net_pay_cents INTEGER,
+            created_by TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL DEFAULT '',
+            updated_by TEXT NOT NULL DEFAULT '',
+            updated_at TEXT NOT NULL DEFAULT ''
+        );
+        CREATE TABLE IF NOT EXISTS erp_ewa_requests (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            employee_id INTEGER NOT NULL,
+            payroll_employee_id INTEGER,
+            amount_cents INTEGER NOT NULL,
+            fee_cents INTEGER NOT NULL DEFAULT 0,
+            total_owed_cents INTEGER NOT NULL,
+            status TEXT NOT NULL DEFAULT 'requested',
+            earned_estimate_cents INTEGER,
+            estimate_basis TEXT NOT NULL DEFAULT '',
+            requested_at TEXT NOT NULL,
+            decided_by TEXT NOT NULL DEFAULT '',
+            decided_at TEXT NOT NULL DEFAULT '',
+            denial_reason TEXT NOT NULL DEFAULT '',
+            paid_at TEXT NOT NULL DEFAULT '',
+            paid_date TEXT NOT NULL DEFAULT '',
+            payment_ref TEXT NOT NULL DEFAULT '',
+            journal_entry_id INTEGER,
+            repay_payrun_id INTEGER,
+            repaid_cents INTEGER NOT NULL DEFAULT 0,
+            notes TEXT NOT NULL DEFAULT '',
+            created_by TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_by TEXT NOT NULL DEFAULT '',
+            updated_at TEXT NOT NULL DEFAULT ''
+        );
+        CREATE INDEX IF NOT EXISTS idx_erp_ewa_requests_emp
+            ON erp_ewa_requests (employee_id, status);
+        CREATE INDEX IF NOT EXISTS idx_erp_ewa_requests_payroll
+            ON erp_ewa_requests (payroll_employee_id, status);
+        CREATE TABLE IF NOT EXISTS erp_ewa_repayments (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            request_id INTEGER NOT NULL,
+            employee_id INTEGER NOT NULL,
+            payroll_employee_id INTEGER,
+            payrun_id INTEGER,
+            payrun_line_id INTEGER,
+            amount_cents INTEGER NOT NULL,
+            kind TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'scheduled',
+            applied_at TEXT NOT NULL DEFAULT '',
+            payment_ref TEXT NOT NULL DEFAULT '',
+            journal_entry_id INTEGER,
+            notes TEXT NOT NULL DEFAULT '',
+            created_by TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_by TEXT NOT NULL DEFAULT '',
+            updated_at TEXT NOT NULL DEFAULT ''
+        );
+        CREATE INDEX IF NOT EXISTS idx_erp_ewa_repayments_req
+            ON erp_ewa_repayments (request_id, status);
+        CREATE INDEX IF NOT EXISTS idx_erp_ewa_repayments_run
+            ON erp_ewa_repayments (payrun_id, status);
+        """
+    )
+    for _p2m9_table in ("erp_acct_payruns", "erp_acct_payrun_lines"):
+        _p2m9_cols = [r["name"] for r in conn.execute(
+            "PRAGMA table_info(%s)" % _p2m9_table).fetchall()]
+        if "ewa_deduction_cents" not in _p2m9_cols:
+            conn.execute(
+                "ALTER TABLE %s ADD COLUMN ewa_deduction_cents"
+                " INTEGER NOT NULL DEFAULT 0" % _p2m9_table)
+    conn.execute(
+        "INSERT OR IGNORE INTO erp_acct_accounts (code, name, type,"
+        " parent_id, qb_id, active, created_at) VALUES"
+        " ('1150', 'Employee Wage Advances', 'asset', NULL, NULL,"
+        " 1, ?)", (datetime.now(timezone.utc).isoformat(),))
+    # Phase 2 module 10 (SOPs 12.69-12.70): employee listening /
+    # pulse surveys. ANONYMITY IS THE PRODUCT. For an anonymous
+    # survey erp_survey_responses.respondent_employee_id is always
+    # NULL (enforced in the respond endpoint; the column exists only
+    # so a survey the admin explicitly marks NOT anonymous can carry
+    # attribution, labelled to respondents before they answer).
+    # One-response-per-employee is enforced by
+    # erp_survey_participation, a WITHOUT ROWID table holding only
+    # (survey_id, HMAC token, submitted_date): no response FK, no
+    # employee id, no rowid/insertion order to correlate against
+    # response ids, and the date is coarsened to the day. The token
+    # is HMAC-SHA256 keyed by the server AUTH_SECRET (never stored
+    # in the DB) over survey+employee, with a per-survey random salt
+    # as fallback key if AUTH_SECRET is unset. Department/site are
+    # snapshotted on the response for breakdowns but suppressed on
+    # read below the survey's min_group_size. Submissions are never
+    # written to the staff audit log (that would link actor+time).
+    # None of the five tables is in _ERP_RESET_TABLES: survey
+    # history is a people record a wipe must not erase, and erasing
+    # participation tokens would let everyone answer twice.
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS erp_surveys (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            title TEXT NOT NULL,
+            description TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'draft',
+            opens_on TEXT NOT NULL DEFAULT '',
+            closes_on TEXT NOT NULL DEFAULT '',
+            anonymous INTEGER NOT NULL DEFAULT 1,
+            min_group_size INTEGER NOT NULL DEFAULT 5,
+            audience_type TEXT NOT NULL DEFAULT 'all',
+            audience_value TEXT NOT NULL DEFAULT '',
+            token_salt TEXT NOT NULL DEFAULT '',
+            created_by TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_by TEXT NOT NULL DEFAULT '',
+            updated_at TEXT NOT NULL DEFAULT ''
+        );
+        CREATE TABLE IF NOT EXISTS erp_survey_questions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            survey_id INTEGER NOT NULL,
+            position INTEGER NOT NULL DEFAULT 0,
+            question_type TEXT NOT NULL,
+            prompt TEXT NOT NULL,
+            options_json TEXT NOT NULL DEFAULT '[]',
+            required INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_erp_survey_questions_survey
+            ON erp_survey_questions (survey_id, position, id);
+        CREATE TABLE IF NOT EXISTS erp_survey_responses (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            survey_id INTEGER NOT NULL,
+            submitted_date TEXT NOT NULL,
+            department_snapshot TEXT NOT NULL DEFAULT '',
+            site_snapshot TEXT NOT NULL DEFAULT '',
+            respondent_employee_id INTEGER
+        );
+        CREATE INDEX IF NOT EXISTS idx_erp_survey_responses_survey
+            ON erp_survey_responses (survey_id, submitted_date);
+        CREATE TABLE IF NOT EXISTS erp_survey_answers (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            response_id INTEGER NOT NULL,
+            question_id INTEGER NOT NULL,
+            value_json TEXT NOT NULL DEFAULT 'null'
+        );
+        CREATE INDEX IF NOT EXISTS idx_erp_survey_answers_response
+            ON erp_survey_answers (response_id);
+        CREATE INDEX IF NOT EXISTS idx_erp_survey_answers_question
+            ON erp_survey_answers (question_id);
+        CREATE TABLE IF NOT EXISTS erp_survey_participation (
+            survey_id INTEGER NOT NULL,
+            token_hash TEXT NOT NULL,
+            submitted_date TEXT NOT NULL,
+            PRIMARY KEY (survey_id, token_hash)
+        ) WITHOUT ROWID;
+        """
+    )
+    # Phase 2 module 11 (SOPs 12.71-12.72): 360 feedback +
+    # performance calibration. Extends the existing review cycles /
+    # reviews (erp_hr_review_cycles / erp_hr_reviews, 1-5 rating):
+    # 360 is multi-rater feedback around a subject, calibration is
+    # a session that may adjust review ratings with the original
+    # preserved. Confidentiality is structural in the read paths:
+    # peer / direct-report groups below the cycle min_group_size
+    # (default 3) are suppressed for EVERY viewer, the subject only
+    # ever sees relationship-group aggregates after an admin
+    # releases the cycle, and rater identity reaches only the admin
+    # completion list (attributed comments only when the cycle
+    # setting, default OFF, was turned on before opening). External
+    # raters have no public link/token: an admin records their
+    # response. Calibration write-back is an explicit admin action
+    # per entry or bulk confirm; finalizing alone writes nothing.
+    # None of the five tables is in _ERP_RESET_TABLES: people
+    # records a wipe must not erase. Starts empty.
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS erp_360_cycles (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            period TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'draft',
+            competencies_json TEXT NOT NULL DEFAULT '[]',
+            min_group_size INTEGER NOT NULL DEFAULT 3,
+            admin_attributed_comments INTEGER NOT NULL DEFAULT 0,
+            results_released INTEGER NOT NULL DEFAULT 0,
+            released_by TEXT NOT NULL DEFAULT '',
+            released_at TEXT NOT NULL DEFAULT '',
+            created_by TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_by TEXT NOT NULL DEFAULT '',
+            updated_at TEXT NOT NULL DEFAULT ''
+        );
+        CREATE TABLE IF NOT EXISTS erp_360_requests (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            cycle_id INTEGER NOT NULL,
+            subject_employee_id INTEGER NOT NULL,
+            rater_employee_id INTEGER,
+            rater_name TEXT NOT NULL DEFAULT '',
+            relationship TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'invited',
+            notes TEXT NOT NULL DEFAULT '',
+            created_by TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_by TEXT NOT NULL DEFAULT '',
+            updated_at TEXT NOT NULL DEFAULT ''
+        );
+        CREATE INDEX IF NOT EXISTS idx_erp_360_requests_cycle
+            ON erp_360_requests (cycle_id, subject_employee_id);
+        CREATE INDEX IF NOT EXISTS idx_erp_360_requests_rater
+            ON erp_360_requests (rater_employee_id, status);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_erp_360_requests_unique_rater
+            ON erp_360_requests (cycle_id, subject_employee_id,
+                                 rater_employee_id)
+            WHERE rater_employee_id IS NOT NULL;
+        CREATE TABLE IF NOT EXISTS erp_360_responses (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            request_id INTEGER NOT NULL UNIQUE,
+            ratings_json TEXT NOT NULL DEFAULT '[]',
+            overall_comment TEXT NOT NULL DEFAULT '',
+            submitted_at TEXT NOT NULL,
+            created_by TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_by TEXT NOT NULL DEFAULT '',
+            updated_at TEXT NOT NULL DEFAULT ''
+        );
+        CREATE TABLE IF NOT EXISTS erp_calibration_sessions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            review_cycle_id INTEGER,
+            period TEXT NOT NULL DEFAULT '',
+            department TEXT NOT NULL DEFAULT '',
+            work_site TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'draft',
+            facilitator_employee_id INTEGER,
+            facilitator_name TEXT NOT NULL DEFAULT '',
+            targets_json TEXT NOT NULL DEFAULT '',
+            notes TEXT NOT NULL DEFAULT '',
+            finalized_by TEXT NOT NULL DEFAULT '',
+            finalized_at TEXT NOT NULL DEFAULT '',
+            created_by TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_by TEXT NOT NULL DEFAULT '',
+            updated_at TEXT NOT NULL DEFAULT ''
+        );
+        CREATE TABLE IF NOT EXISTS erp_calibration_entries (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id INTEGER NOT NULL,
+            employee_id INTEGER NOT NULL,
+            review_id INTEGER,
+            department_snapshot TEXT NOT NULL DEFAULT '',
+            original_rating INTEGER,
+            calibrated_rating INTEGER,
+            rationale TEXT NOT NULL DEFAULT '',
+            changed_by TEXT NOT NULL DEFAULT '',
+            changed_at TEXT NOT NULL DEFAULT '',
+            written_back_by TEXT NOT NULL DEFAULT '',
+            written_back_at TEXT NOT NULL DEFAULT '',
+            created_by TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_by TEXT NOT NULL DEFAULT '',
+            updated_at TEXT NOT NULL DEFAULT '',
+            UNIQUE (session_id, employee_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_erp_calibration_entries_session
+            ON erp_calibration_entries (session_id);
+        """
+    )
+
+    # Phase 2 module 12 (SOPs 9.55-9.56): garnishment withholding
+    # + remittance tracking. Extends the Wave 4 garnishment
+    # register (erp_acct_payroll_garnishments, SOP 9.40) in place:
+    # case/issuing-authority aliases, payee, per-period cap, total
+    # owed (NULL = ongoing until released), priority (labelled
+    # default 100; lower withholds first), and an admin-entered
+    # protected-earnings floor (NULL = none entered; the ERP
+    # asserts NO legal floor). Withholding IS wired into pay runs
+    # (garnishment_deduction_cents on runs/lines, scheduled before
+    # the EWA repayment so a court/agency order takes precedence
+    # over a voluntary advance), with one erp_garnishment_
+    # withholdings row per order per line (scheduled -> applied
+    # when the run is paid; released rows are kept, never deleted).
+    # erp_garnishment_remittances is the remittance log: recording
+    # one posts Dr 2210 Garnishment Payable / Cr default cash;
+    # voiding posts the reversal. Neither new table is erp_acct_*
+    # (accounting backup set unchanged, like the EWA tables) and
+    # neither is in _ERP_RESET_TABLES: withholding/remittance
+    # history is a payroll record a wipe must not erase. GL 2210
+    # is added INSERT OR IGNORE like 1150/2350/2360.
+    _p2m12_g_cols = [r["name"] for r in conn.execute(
+        "PRAGMA table_info(erp_acct_payroll_garnishments)").fetchall()]
+    for _p2m12_col, _p2m12_ddl in (
+            ("case_number", "TEXT NOT NULL DEFAULT ''"),
+            ("issuing_authority", "TEXT NOT NULL DEFAULT ''"),
+            ("payee_name", "TEXT NOT NULL DEFAULT ''"),
+            ("payee_address", "TEXT NOT NULL DEFAULT ''"),
+            ("per_period_cap_cents", "INTEGER"),
+            ("total_owed_cents", "INTEGER"),
+            ("priority", "INTEGER NOT NULL DEFAULT 100"),
+            ("protected_earnings_floor_cents", "INTEGER")):
+        if _p2m12_col not in _p2m12_g_cols:
+            conn.execute(
+                "ALTER TABLE erp_acct_payroll_garnishments"
+                " ADD COLUMN %s %s" % (_p2m12_col, _p2m12_ddl))
+    for _p2m12_table in ("erp_acct_payruns", "erp_acct_payrun_lines"):
+        _p2m12_cols = [r["name"] for r in conn.execute(
+            "PRAGMA table_info(%s)" % _p2m12_table).fetchall()]
+        if "garnishment_deduction_cents" not in _p2m12_cols:
+            conn.execute(
+                "ALTER TABLE %s ADD COLUMN"
+                " garnishment_deduction_cents"
+                " INTEGER NOT NULL DEFAULT 0" % _p2m12_table)
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS erp_garnishment_withholdings (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            order_id INTEGER NOT NULL,
+            employee_id INTEGER NOT NULL,
+            payrun_id INTEGER,
+            payrun_line_id INTEGER,
+            amount_cents INTEGER NOT NULL,
+            disposable_earnings_cents INTEGER,
+            basis_note TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'scheduled',
+            applied_at TEXT NOT NULL DEFAULT '',
+            created_by TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_by TEXT NOT NULL DEFAULT '',
+            updated_at TEXT NOT NULL DEFAULT ''
+        );
+        CREATE INDEX IF NOT EXISTS idx_erp_garn_wh_order
+            ON erp_garnishment_withholdings (order_id, status);
+        CREATE INDEX IF NOT EXISTS idx_erp_garn_wh_run
+            ON erp_garnishment_withholdings (payrun_id, status);
+        CREATE INDEX IF NOT EXISTS idx_erp_garn_wh_line
+            ON erp_garnishment_withholdings (payrun_line_id, status);
+        CREATE TABLE IF NOT EXISTS erp_garnishment_remittances (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            order_id INTEGER NOT NULL,
+            amount_cents INTEGER NOT NULL,
+            remitted_on TEXT NOT NULL,
+            method TEXT NOT NULL,
+            reference TEXT NOT NULL DEFAULT '',
+            covers_note TEXT NOT NULL DEFAULT '',
+            covers_payrun_ids_json TEXT NOT NULL DEFAULT '[]',
+            status TEXT NOT NULL DEFAULT 'recorded',
+            journal_entry_id INTEGER,
+            void_journal_entry_id INTEGER,
+            void_reason TEXT NOT NULL DEFAULT '',
+            voided_by TEXT NOT NULL DEFAULT '',
+            voided_at TEXT NOT NULL DEFAULT '',
+            recorded_by TEXT NOT NULL DEFAULT '',
+            created_by TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_by TEXT NOT NULL DEFAULT '',
+            updated_at TEXT NOT NULL DEFAULT ''
+        );
+        CREATE INDEX IF NOT EXISTS idx_erp_garn_remit_order
+            ON erp_garnishment_remittances (order_id, status);
+        """
+    )
+    conn.execute(
+        "INSERT OR IGNORE INTO erp_acct_accounts (code, name, type,"
+        " parent_id, qb_id, active, created_at) VALUES"
+        " ('2210', 'Garnishment Payable', 'liability', NULL, NULL,"
+        " 1, ?)", (datetime.now(timezone.utc).isoformat(),))
+
+    # Phase 2 module 13 (SOPs 12.73-12.74): HR analytics.
+    # Read-only metrics over existing registers; the only new
+    # table is admin-entered benchmarks. source_note is REQUIRED
+    # in code (and NOT NULL here): no industry figure is ever
+    # seeded or invented. One ACTIVE benchmark per metric_key,
+    # enforced in code. NOT in _ERP_RESET_TABLES: entered
+    # benchmarks with their sources are config/history a wipe
+    # must not erase.
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS erp_hr_benchmarks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            metric_key TEXT NOT NULL,
+            value REAL NOT NULL,
+            unit TEXT NOT NULL DEFAULT '',
+            source_note TEXT NOT NULL,
+            entered_by TEXT NOT NULL DEFAULT '',
+            entered_at TEXT NOT NULL,
+            active INTEGER NOT NULL DEFAULT 1,
+            created_by TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_by TEXT NOT NULL DEFAULT '',
+            updated_at TEXT NOT NULL DEFAULT ''
+        );
+        CREATE INDEX IF NOT EXISTS idx_erp_hr_benchmarks_metric
+            ON erp_hr_benchmarks (metric_key, active);
+        """
+    )
+    # Phase 2 module 14 (SOPs 12.75-12.76): learning content
+    # library. PRIOR DECISION, standing: the ERP does NOT host
+    # video/course content. erp_learning_catalog is a catalog of
+    # EXTERNAL/vendor content (a link out, provider, format,
+    # optional duration/cost); erp_learning_assignments tracks who
+    # was assigned what, by when, and how completion was recorded
+    # (self_attested by the employee, or admin_verified after an
+    # admin checked evidence outside the ERP -- the ERP itself
+    # never verifies learning). This sits BESIDE the existing
+    # training records / learning paths / e-learning lessons
+    # (SOPs 12.21/12.28/12.33), which stay the internal course +
+    # completion register; nothing here writes to them, and a
+    # learning assignment never auto-marks anyone trained.
+    # certificate_document_id optionally links the employee's own
+    # personnel-file document (erp_hr_documents, SOP 12.67) so its
+    # expiry can surface in the compliance view. Both tables
+    # start EMPTY -- no course is seeded or invented -- and are
+    # NOT in _ERP_RESET_TABLES: assignments are people records a
+    # wipe must never erase.
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS erp_learning_catalog (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            title TEXT NOT NULL,
+            provider TEXT NOT NULL DEFAULT '',
+            url TEXT NOT NULL DEFAULT '',
+            format TEXT NOT NULL DEFAULT 'course',
+            duration_minutes INTEGER,
+            category TEXT NOT NULL DEFAULT '',
+            cost_cents INTEGER,
+            description TEXT NOT NULL DEFAULT '',
+            active INTEGER NOT NULL DEFAULT 1,
+            added_by TEXT NOT NULL DEFAULT '',
+            created_by TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_by TEXT NOT NULL DEFAULT '',
+            updated_at TEXT NOT NULL DEFAULT ''
+        );
+        CREATE INDEX IF NOT EXISTS idx_erp_learning_catalog_active
+            ON erp_learning_catalog (active, category);
+        CREATE TABLE IF NOT EXISTS erp_learning_assignments (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            catalog_id INTEGER NOT NULL,
+            employee_id INTEGER NOT NULL,
+            assigned_by TEXT NOT NULL DEFAULT '',
+            assigned_at TEXT NOT NULL,
+            due_on TEXT,
+            status TEXT NOT NULL DEFAULT 'assigned',
+            completed_at TEXT,
+            completion_source TEXT NOT NULL DEFAULT '',
+            score REAL,
+            certificate_document_id INTEGER,
+            notes TEXT NOT NULL DEFAULT '',
+            created_by TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_by TEXT NOT NULL DEFAULT '',
+            updated_at TEXT NOT NULL DEFAULT ''
+        );
+        CREATE INDEX IF NOT EXISTS idx_erp_learning_assign_catalog
+            ON erp_learning_assignments (catalog_id);
+        CREATE INDEX IF NOT EXISTS idx_erp_learning_assign_employee
+            ON erp_learning_assignments (employee_id, status);
+        CREATE INDEX IF NOT EXISTS idx_erp_learning_assign_due
+            ON erp_learning_assignments (status, due_on);
+        """
+    )
+    # Phase 2 module 15 (SOPs 12.77-12.78): shift-swap
+    # marketplace over erp_published_shifts. erp_shift_swaps is
+    # one posting: an employee offers their own future published
+    # shift as a give-away or a trade; claimed_by / wanted_shift_id
+    # fill in when another employee claims or proposes a trade.
+    # Statuses: open -> claimed (trade proposed, poster has not
+    # accepted yet) -> pending_approval -> approved (the shift(s)
+    # are reassigned in the approval transaction; the original
+    # assignment stays in offered_by / claimed_by and the
+    # original_* columns) or denied / cancelled. 'expired' (an
+    # active swap whose shift has started) and 'completed' (an
+    # approved swap whose shift has started) are computed at read
+    # time in local time, never stored. erp_shift_swap_config is
+    # a singleton and starts ABSENT: manager approval required
+    # and role/site differences warn are the labelled defaults,
+    # never seeded rows. Swaps point at published shifts a wipe
+    # removes, so erp_shift_swaps IS in _ERP_RESET_TABLES (like
+    # erp_store_rota_requests); the config survives like the
+    # staffing config. Nothing here sends a notification, touches
+    # the timeclock, or posts payroll.
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS erp_shift_swap_config (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            approval_required INTEGER NOT NULL DEFAULT 1,
+            role_site_mode TEXT NOT NULL DEFAULT 'warn',
+            notes TEXT NOT NULL DEFAULT '',
+            created_by TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL DEFAULT '',
+            updated_by TEXT NOT NULL DEFAULT '',
+            updated_at TEXT NOT NULL DEFAULT ''
+        );
+        CREATE TABLE IF NOT EXISTS erp_shift_swaps (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            offered_shift_id INTEGER NOT NULL,
+            offered_by INTEGER NOT NULL,
+            swap_type TEXT NOT NULL DEFAULT 'give_away',
+            wanted_shift_id INTEGER,
+            claimed_by INTEGER,
+            claimed_at TEXT NOT NULL DEFAULT '',
+            poster_accepted_at TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'open',
+            reason TEXT NOT NULL DEFAULT '',
+            original_offered_employee_id INTEGER,
+            original_wanted_employee_id INTEGER,
+            decided_by TEXT NOT NULL DEFAULT '',
+            decided_at TEXT NOT NULL DEFAULT '',
+            denial_reason TEXT NOT NULL DEFAULT '',
+            cancel_reason TEXT NOT NULL DEFAULT '',
+            auto_approved INTEGER NOT NULL DEFAULT 0,
+            created_by TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_by TEXT NOT NULL DEFAULT '',
+            updated_at TEXT NOT NULL DEFAULT ''
+        );
+        CREATE INDEX IF NOT EXISTS idx_erp_shift_swaps_status
+            ON erp_shift_swaps (status, offered_shift_id);
+        CREATE INDEX IF NOT EXISTS idx_erp_shift_swaps_offered_by
+            ON erp_shift_swaps (offered_by, status);
+        CREATE INDEX IF NOT EXISTS idx_erp_shift_swaps_claimed_by
+            ON erp_shift_swaps (claimed_by, status);
+        CREATE UNIQUE INDEX IF NOT EXISTS
+            idx_erp_shift_swaps_one_active
+            ON erp_shift_swaps (offered_shift_id)
+            WHERE status IN ('open', 'claimed',
+                             'pending_approval');
+        """
+    )
+    # Phase 2 module 16 (SOPs 9.57-9.58): paycards -- enrollment
+    # register + payroll split tracking. PURCHASE FLAG: actual
+    # paycard issuance/loading requires a paycard provider account
+    # (a user purchase decision). The ERP only tracks enrollment,
+    # the split allocation of net pay, and admin-recorded provider
+    # load confirmations; it never issues a card or moves money.
+    # card_last4 is EXACTLY 4 digits, validated at the endpoint --
+    # a full card number is refused and never stored. employee_id
+    # is the payroll employee (erp_acct_employees.id, the row pay
+    # runs pay). Statuses: enrolled (recorded, splits do not apply
+    # yet) -> active (splits apply at disbursement) -> suspended
+    # (paused, no split) -> closed (history). One OPEN enrollment
+    # (enrolled/active/suspended) per employee, enforced by the
+    # partial unique index plus a 409 at the endpoint. Split:
+    # split_type percent_bps / fixed_cents / remainder with
+    # split_value + priority (paycard_first / other_first -- which
+    # side the value is calculated for first; the other side gets
+    # what is left). 'remainder' means the paycard is the remainder
+    # allocation: split_value is the fixed cents paid first to the
+    # employee's existing method (direct deposit/check/cash) and
+    # the paycard receives the rest, so priority is other_first.
+    # erp_paycard_loads records provider load confirmations an
+    # admin types in (amount/date/reference); voided rows stay as
+    # history. Both tables are payroll/people records: NOT in
+    # _ERP_RESET_TABLES (asserted below), Poppy-excluded.
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS erp_paycard_enrollments (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            employee_id INTEGER NOT NULL,
+            provider_name TEXT NOT NULL,
+            card_last4 TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'enrolled',
+            enrolled_on TEXT NOT NULL,
+            split_type TEXT NOT NULL,
+            split_value INTEGER NOT NULL,
+            priority TEXT NOT NULL DEFAULT 'paycard_first',
+            notes TEXT NOT NULL DEFAULT '',
+            created_by TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_by TEXT NOT NULL DEFAULT '',
+            updated_at TEXT NOT NULL DEFAULT ''
+        );
+        CREATE INDEX IF NOT EXISTS idx_erp_paycard_enroll_employee
+            ON erp_paycard_enrollments (employee_id, status);
+        CREATE UNIQUE INDEX IF NOT EXISTS
+            idx_erp_paycard_one_open
+            ON erp_paycard_enrollments (employee_id)
+            WHERE status IN ('enrolled', 'active', 'suspended');
+        CREATE TABLE IF NOT EXISTS erp_paycard_loads (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            enrollment_id INTEGER NOT NULL,
+            payrun_id INTEGER,
+            amount_cents INTEGER NOT NULL,
+            loaded_on TEXT NOT NULL,
+            reference TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'recorded',
+            notes TEXT NOT NULL DEFAULT '',
+            recorded_by TEXT NOT NULL DEFAULT '',
+            voided_by TEXT NOT NULL DEFAULT '',
+            voided_at TEXT NOT NULL DEFAULT '',
+            void_reason TEXT NOT NULL DEFAULT '',
+            created_by TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_by TEXT NOT NULL DEFAULT '',
+            updated_at TEXT NOT NULL DEFAULT ''
+        );
+        CREATE INDEX IF NOT EXISTS idx_erp_paycard_loads_enroll
+            ON erp_paycard_loads (enrollment_id, status);
+        CREATE INDEX IF NOT EXISTS idx_erp_paycard_loads_payrun
+            ON erp_paycard_loads (payrun_id, status);
+        """
+    )
+    # Phase 2 module 17 (SOPs 12.79-12.80): labor forecasting
+    # by department. One admin-entered labor model per
+    # department/site: a demand driver (revenue cents per labor
+    # hour, units per labor hour, or fixed hours per day) with
+    # an optional morning/afternoon/evening daypart split that
+    # must sum to 100 when set. Starts EMPTY -- no productivity
+    # ratio is ever seeded, and a department with no row reads
+    # "not configured" with required hours null. Department is
+    # the free-text department on the employee record (no
+    # department master list exists); site is the employee work
+    # site (store / corporate / warehouse) or '' for all sites,
+    # and the save endpoint refuses mixing an all-sites model
+    # with per-site models for one department. Advisory only:
+    # nothing here publishes a schedule or touches payroll.
+    # Admin config like the staffing config, so NOT in
+    # _ERP_RESET_TABLES (asserted below); Poppy-excluded.
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS erp_labor_forecast_config (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            department TEXT NOT NULL,
+            site TEXT NOT NULL DEFAULT '',
+            driver TEXT NOT NULL,
+            driver_value REAL NOT NULL,
+            daypart_morning_pct REAL,
+            daypart_afternoon_pct REAL,
+            daypart_evening_pct REAL,
+            notes TEXT NOT NULL DEFAULT '',
+            created_by TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_by TEXT NOT NULL DEFAULT '',
+            updated_at TEXT NOT NULL DEFAULT ''
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS
+            idx_erp_labor_fc_config_dept_site
+            ON erp_labor_forecast_config (lower(department), site);
+        """
+    )
+    # Phase 2 module 18 (SOP 12.81): HR service-delivery depth on
+    # the existing help desk (erp_hr_help_cases, SOP 12.34) -- SLA
+    # timers, priority, escalation. The case table gains priority
+    # (low/normal/high/urgent, default normal), an assignee
+    # employee link beside the existing assigned_to staff email,
+    # first_response_at / resolved_at (backfilled below from the
+    # existing answered_at / closed_at where present -- derived
+    # from real timestamps, never invented), a waiting_on_employee
+    # pause (waiting_since + accumulated sla_paused_seconds) and
+    # the current escalation_level. erp_hr_sla_config is one
+    # admin-entered row per category+priority: first-response and
+    # resolution targets in hours, an optional business-hours
+    # clock (admin-entered local start/end hour + ISO weekdays),
+    # and the escalation target / priority to raise to. It starts
+    # EMPTY -- unset means no SLA clock (null), never a default
+    # target; the UI only prefills labelled suggestions.
+    # erp_hr_ticket_escalations is the append-only escalation
+    # history (manual or auto_sla_breach from the explicit admin
+    # escalation check -- there is no cron). People/config records:
+    # NOT in _ERP_RESET_TABLES (asserted below); Poppy-excluded.
+    _p2m18_cols = [r["name"] for r in conn.execute(
+        "PRAGMA table_info(erp_hr_help_cases)").fetchall()]
+    for _col, _ddl in (
+            ("priority", "TEXT NOT NULL DEFAULT 'normal'"),
+            ("assigned_employee_id", "INTEGER"),
+            ("first_response_at", "TEXT NOT NULL DEFAULT ''"),
+            ("resolved_at", "TEXT NOT NULL DEFAULT ''"),
+            ("waiting_since", "TEXT NOT NULL DEFAULT ''"),
+            ("sla_paused_seconds",
+             "INTEGER NOT NULL DEFAULT 0"),
+            ("escalation_level", "INTEGER NOT NULL DEFAULT 0"),
+            ("sla_priority", "TEXT NOT NULL DEFAULT ''")):
+        if _p2m18_cols and _col not in _p2m18_cols:
+            conn.execute(
+                "ALTER TABLE erp_hr_help_cases ADD COLUMN %s %s"
+                % (_col, _ddl))
+    if _p2m18_cols:
+        conn.execute(
+            "UPDATE erp_hr_help_cases SET first_response_at ="
+            " answered_at WHERE first_response_at = ''"
+            " AND answered_at != ''")
+        conn.execute(
+            "UPDATE erp_hr_help_cases SET resolved_at = closed_at"
+            " WHERE resolved_at = '' AND closed_at != ''")
+        # The SLA clock is pinned to the priority at intake (or
+        # last triage): escalation raises priority but must not
+        # silently drop or move the promised clock.
+        conn.execute(
+            "UPDATE erp_hr_help_cases SET sla_priority = priority"
+            " WHERE sla_priority = ''")
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS erp_hr_sla_config (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            category TEXT NOT NULL,
+            priority TEXT NOT NULL,
+            first_response_hours REAL NOT NULL,
+            resolution_hours REAL NOT NULL,
+            business_hours_only INTEGER NOT NULL DEFAULT 0,
+            business_start_hour INTEGER NOT NULL DEFAULT 9,
+            business_end_hour INTEGER NOT NULL DEFAULT 17,
+            business_days TEXT NOT NULL DEFAULT '1,2,3,4,5',
+            escalate_to TEXT NOT NULL DEFAULT '',
+            escalate_to_employee_id INTEGER,
+            escalate_priority TEXT NOT NULL DEFAULT '',
+            created_by TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_by TEXT NOT NULL DEFAULT '',
+            updated_at TEXT NOT NULL DEFAULT '',
+            UNIQUE (category, priority)
+        );
+        CREATE TABLE IF NOT EXISTS erp_hr_ticket_escalations (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ticket_id INTEGER NOT NULL,
+            level INTEGER NOT NULL,
+            escalated_to TEXT NOT NULL DEFAULT '',
+            escalated_to_employee_id INTEGER,
+            reason TEXT NOT NULL,
+            breach_key TEXT NOT NULL DEFAULT '',
+            note TEXT NOT NULL DEFAULT '',
+            from_priority TEXT NOT NULL DEFAULT '',
+            to_priority TEXT NOT NULL DEFAULT '',
+            escalated_by TEXT NOT NULL DEFAULT '',
+            escalated_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_erp_hr_ticket_esc_ticket
+            ON erp_hr_ticket_escalations (ticket_id, id);
+        """
+    )
+    # Phase 2 module 19 (SOPs 12.82-12.83): succession depth +
+    # talent pools. Extends the existing succession register
+    # (erp_hr_succession, SOP 12.30) and positions (SOP 12.27) in
+    # place: a position gains is_critical (admin-marked; nothing
+    # is critical until an admin says so), critical_impact and
+    # incumbent_risk_of_loss ('' = not assessed, never a default
+    # risk); a succession row gains the successor's risk_of_loss
+    # ('' = not assessed), free-text development_actions and an
+    # optional link to one of that successor's own external
+    # learning assignments (erp_learning_assignments, P2M14).
+    # erp_talent_pools / erp_talent_pool_members are the new
+    # pool register: named pools with a purpose and an optional
+    # owner employee; members carry an admin-assessed readiness
+    # (ready_now / ready_1yr / ready_2yr / developing). Pool
+    # membership is confidential admin planning data: the
+    # employee is NOT notified and nothing here sends anything.
+    # People records: NOT in _ERP_RESET_TABLES (asserted below);
+    # Poppy-excluded. Starts empty.
+    for _p2m19_table, _p2m19_cols in (
+            ("erp_hr_positions", (
+                ("is_critical", "INTEGER NOT NULL DEFAULT 0"),
+                ("critical_impact", "TEXT NOT NULL DEFAULT ''"),
+                ("incumbent_risk_of_loss",
+                 "TEXT NOT NULL DEFAULT ''"))),
+            ("erp_hr_succession", (
+                ("risk_of_loss", "TEXT NOT NULL DEFAULT ''"),
+                ("development_actions", "TEXT NOT NULL DEFAULT ''"),
+                ("learning_assignment_id", "INTEGER")))):
+        _p2m19_existing = [r["name"] for r in conn.execute(
+            "PRAGMA table_info(%s)" % _p2m19_table).fetchall()]
+        for _col, _ddl in _p2m19_cols:
+            if _p2m19_existing and _col not in _p2m19_existing:
+                conn.execute(
+                    "ALTER TABLE %s ADD COLUMN %s %s"
+                    % (_p2m19_table, _col, _ddl))
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS erp_talent_pools (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            purpose TEXT NOT NULL DEFAULT '',
+            owner_employee_id INTEGER,
+            active INTEGER NOT NULL DEFAULT 1,
+            created_by TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_by TEXT NOT NULL DEFAULT '',
+            updated_at TEXT NOT NULL DEFAULT ''
+        );
+        CREATE TABLE IF NOT EXISTS erp_talent_pool_members (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            pool_id INTEGER NOT NULL,
+            employee_id INTEGER NOT NULL,
+            readiness TEXT NOT NULL DEFAULT 'developing',
+            notes TEXT NOT NULL DEFAULT '',
+            added_by TEXT NOT NULL DEFAULT '',
+            added_at TEXT NOT NULL,
+            created_by TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_by TEXT NOT NULL DEFAULT '',
+            updated_at TEXT NOT NULL DEFAULT '',
+            UNIQUE (pool_id, employee_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_erp_talent_pool_members_pool
+            ON erp_talent_pool_members (pool_id);
+        CREATE INDEX IF NOT EXISTS idx_erp_talent_pool_members_emp
+            ON erp_talent_pool_members (employee_id);
+        """
+    )
     conn.commit()
     conn.close()
 
@@ -29930,6 +31246,9 @@ def _hr_employee_payload(conn, row, with_items=False):
         "updated_by": row["updated_by"] or "",
         "updated_at": row["updated_at"] or "",
         "onboarding_done": done, "onboarding_total": len(items),
+        # Phase 2 module 6 (SOP 12.67): food-handler card status
+        # derived from the personnel file on every read.
+        "food_handler": _hr_food_handler_status(conn, row["id"]),
     }
     if with_items:
         payload["onboarding"] = items
@@ -32014,7 +33333,11 @@ def hr_pay_time_record(record_id):
 # a record that it was done. Offboarding never changes the existing
 # deactivate behaviour.
 HR_APPLICANT_STAGES = ("applied", "screening", "interview", "offer",
-                       "hired", "rejected")
+                       "hired", "rejected", "withdrawn")
+# Terminal stages: no further stage moves (a rejected/withdrawn
+# applicant who comes back is a new application, so the history of
+# the closed one stays honest). Hired is sealed separately.
+HR_APPLICANT_TERMINAL = ("rejected", "withdrawn")
 HR_APPLICANT_NEXT = {"applied": "screening", "screening": "interview",
                      "interview": "offer"}
 HR_OFFBOARDING_ITEMS = ("Revoke ERP access", "Final pay settled",
@@ -32028,6 +33351,30 @@ def _hr_applicant_row(conn, applicant_id):
         return None
     return conn.execute("SELECT * FROM erp_hr_applicants WHERE id = ?",
                         (applicant_id,)).fetchone()
+
+
+def _hr_record_stage_history(conn, applicant_id, from_stage, to_stage,
+                             reason, actor, now):
+    """Append one stage-history row (Phase 2 module 5). Called by
+    every path that sets an applicant's stage -- create (from ""),
+    the stage endpoint, hire, and offer send -- so the pipeline
+    history is complete from this module on. Moves made before this
+    module have no rows; the UI says so rather than inventing them."""
+    conn.execute(
+        "INSERT INTO erp_hr_applicant_stage_history (applicant_id,"
+        " from_stage, to_stage, reason, changed_by, changed_at)"
+        " VALUES (?, ?, ?, ?, ?, ?)",
+        (applicant_id, from_stage or "", to_stage,
+         (reason or "").strip(), actor or "", now))
+
+
+def _hr_stage_history_payload(row):
+    return {"id": row["id"], "applicant_id": row["applicant_id"],
+            "from_stage": row["from_stage"] or "",
+            "to_stage": row["to_stage"],
+            "reason": row["reason"] or "",
+            "changed_by": row["changed_by"] or "",
+            "changed_at": row["changed_at"]}
 
 
 def _hr_applicant_payload(row, conn=None):
@@ -32054,7 +33401,10 @@ def _hr_applicant_payload(row, conn=None):
         "role_id": role_id, "role_description": role_description,
         "requisition_id": requisition_id,
         "email": row["email"] or "", "phone": row["phone"] or "",
-        "stage": row["stage"], "notes": row["notes"] or "",
+        "stage": row["stage"],
+        "stage_reason": (row["stage_reason"] or "")
+        if "stage_reason" in row.keys() else "",
+        "notes": row["notes"] or "",
         "source": row["source"] or "",
         "applied_date": row["applied_date"] or "",
         "hired_employee_id": row["hired_employee_id"],
@@ -32345,6 +33695,13 @@ def _hr_position_payload(conn, row):
         "holder": ({"id": holder["id"], "name": holder["name"]}
                    if holder else None),
         "vacant": holder is None,
+        "is_critical": bool(row["is_critical"])
+        if "is_critical" in row.keys() else False,
+        "critical_impact": row["critical_impact"] or ""
+        if "critical_impact" in row.keys() else "",
+        "incumbent_risk_of_loss":
+        row["incumbent_risk_of_loss"] or ""
+        if "incumbent_risk_of_loss" in row.keys() else "",
         "created_by": row["created_by"] or "",
         "created_at": row["created_at"],
         "updated_by": row["updated_by"] or "",
@@ -32592,6 +33949,8 @@ def hr_create_applicant():
     applicant_id = cur.lastrowid
     _erp_staff_audit(conn, actor, "hr.applicant_created", "hr_applicant",
                      applicant_id, "applicant %s (%s)" % (vals["name"], role_row["title"]))
+    _hr_record_stage_history(conn, applicant_id, "", "applied", "",
+                             actor, now)
     conn.commit()
     row = _hr_applicant_row(conn, applicant_id)
     payload = _hr_applicant_payload(row, conn)
@@ -32718,8 +34077,11 @@ def hr_update_applicant(applicant_id):
 @app.post("/api/erp/hr/applicants/<int:applicant_id>/stage")
 def hr_change_applicant_stage(applicant_id):
     """Move an applicant to the next stage (forward-only), or to
-    rejected from any stage. A move to hired is refused here -- use
-    the hire action. A hired applicant is sealed (409)."""
+    rejected/withdrawn from any live stage. An optional reason/note
+    (500 chars) is stored on the stage-history row and, for
+    rejected/withdrawn, as the applicant's stage_reason. A move to
+    hired is refused here -- use the hire action. A hired applicant
+    is sealed (409); rejected/withdrawn are terminal (400)."""
     actor, err = _require_erp_admin()
     if err:
         return err
@@ -32728,6 +34090,12 @@ def hr_change_applicant_stage(applicant_id):
     if target not in HR_APPLICANT_STAGES:
         return jsonify(error="stage must be one of: %s"
                        % ", ".join(HR_APPLICANT_STAGES)), 400
+    reason = data.get("reason", data.get("note", ""))
+    if reason is None:
+        reason = ""
+    if not isinstance(reason, str) or len(reason.strip()) > 500:
+        return jsonify(error="reason must be 500 characters or fewer"), 400
+    reason = reason.strip()
     conn = db()
     row = _hr_applicant_row(conn, applicant_id)
     if not row:
@@ -32743,18 +34111,31 @@ def hr_change_applicant_stage(applicant_id):
     if target == row["stage"]:
         conn.close()
         return jsonify(error="applicant is already at stage %s" % target), 400
-    if target != "rejected" and HR_APPLICANT_NEXT.get(row["stage"]) != target:
+    if row["stage"] in HR_APPLICANT_TERMINAL:
+        conn.close()
+        return jsonify(error="a %s applicant is closed; add a new"
+                       " application if they apply again"
+                       % row["stage"]), 400
+    if target not in HR_APPLICANT_TERMINAL \
+            and HR_APPLICANT_NEXT.get(row["stage"]) != target:
         conn.close()
         return jsonify(error="stage can only move forward to %s"
                        % (HR_APPLICANT_NEXT.get(row["stage"]) or "hired")
-                       + " (or to rejected)"), 400
+                       + " (or to rejected/withdrawn)"), 400
     now = datetime.now(timezone.utc).isoformat()
-    conn.execute("UPDATE erp_hr_applicants SET stage = ?, updated_by = ?,"
-                 " updated_at = ? WHERE id = ?",
-                 (target, actor, now, applicant_id))
+    conn.execute("UPDATE erp_hr_applicants SET stage = ?,"
+                 " stage_reason = ?, updated_by = ?, updated_at = ?"
+                 " WHERE id = ?",
+                 (target,
+                  reason if target in HR_APPLICANT_TERMINAL else "",
+                  actor, now, applicant_id))
+    _hr_record_stage_history(conn, applicant_id, row["stage"], target,
+                             reason, actor, now)
     _erp_staff_audit(conn, actor, "hr.applicant_stage_changed",
                      "hr_applicant", applicant_id,
-                     "%s: %s -> %s" % (row["name"] or "", row["stage"], target))
+                     "%s: %s -> %s%s" % (row["name"] or "", row["stage"],
+                                          target,
+                                          " (%s)" % reason if reason else ""))
     conn.commit()
     payload = _hr_applicant_payload(_hr_applicant_row(conn, applicant_id), conn)
     conn.close()
@@ -32821,9 +34202,11 @@ def hr_hire_applicant(applicant_id):
     _hr_seed_onboarding(conn, employee_id, now,
                         _hr_role_onboarding_labels(conn, row["role"] or ""))
     conn.execute("UPDATE erp_hr_applicants SET stage = 'hired',"
-                 " hired_employee_id = ?, updated_by = ?, updated_at = ?"
-                 " WHERE id = ?",
+                 " stage_reason = '', hired_employee_id = ?,"
+                 " updated_by = ?, updated_at = ? WHERE id = ?",
                  (employee_id, actor, now, applicant_id))
+    _hr_record_stage_history(conn, applicant_id, row["stage"], "hired",
+                             "", actor, now)
     _erp_staff_audit(conn, actor, "hr.employee_created", "hr_employee",
                      employee_id, "hired from applicant #%d (%s)%s"
                      % (applicant_id, row["name"] or "",
@@ -32855,6 +34238,8 @@ def hr_delete_applicant(applicant_id):
         conn.close()
         return jsonify(error="a hired applicant's record is kept as the"
                        " hiring record and cannot be deleted"), 409
+    conn.execute("DELETE FROM erp_hr_applicant_stage_history"
+                 " WHERE applicant_id = ?", (applicant_id,))
     conn.execute("DELETE FROM erp_hr_applicants WHERE id = ?",
                  (applicant_id,))
     _erp_staff_audit(conn, actor, "hr.applicant_deleted", "hr_applicant",
@@ -32878,8 +34263,14 @@ def hr_delete_applicant(applicant_id):
 # hire -- the Hire action still creates the employee. No resume/CV
 # upload exists anywhere in this module.
 HR_REQUISITION_STATUSES = ("draft", "open", "closed", "cancelled")
-HR_INTERVIEW_STATUSES = ("scheduled", "done", "cancelled")
-HR_OFFER_STATUSES = ("draft", "sent", "accepted", "declined", "withdrawn")
+# Interview statuses: "done" is the original completed wording and
+# stays valid/stored as-is; "completed" is accepted as the same
+# outcome for new records, and "no_show" is new (Phase 2 module 5).
+HR_INTERVIEW_STATUSES = ("scheduled", "done", "completed", "no_show",
+                         "cancelled")
+HR_INTERVIEW_TYPES = ("phone", "video", "in_person")
+HR_OFFER_STATUSES = ("draft", "sent", "accepted", "declined",
+                     "withdrawn", "expired")
 HR_OFFER_PAY_BASES = ("hourly", "salary")
 
 
@@ -32908,6 +34299,8 @@ def _hr_requisition_payload(conn, row):
                                        row["scope_store_id"]),
         "title": row["title"] or "",
         "description": row["description"] or "",
+        "location": (row["location"] or "")
+        if "location" in row.keys() else "",
         "openings": row["openings"],
         "status": row["status"],
         "posted_at": row["posted_at"] or "",
@@ -32974,19 +34367,121 @@ def _hr_interview_row(conn, interview_id):
                         (interview_id,)).fetchone()
 
 
-def _hr_interview_payload(row):
-    return {
+def _hr_row_col(row, name, default=""):
+    """Column value or default when the row predates the column
+    (Phase 2 module 5 columns land by guarded ALTER)."""
+    try:
+        value = row[name]
+    except (KeyError, IndexError, TypeError):
+        return default
+    return default if value is None else value
+
+
+def _hr_interview_payload(row, conn=None):
+    try:
+        employee_ids = json.loads(
+            _hr_row_col(row, "interviewer_employee_ids", "[]") or "[]")
+        if not isinstance(employee_ids, list):
+            employee_ids = []
+    except (TypeError, ValueError):
+        employee_ids = []
+    payload = {
         "id": row["id"], "applicant_id": row["applicant_id"],
         "scheduled_at": row["scheduled_at"] or "",
+        "duration_minutes": _hr_row_col(row, "duration_minutes", None),
         "interviewer": row["interviewer"] or "",
+        "interviewer_employee_ids": employee_ids,
+        "interview_type": _hr_row_col(row, "interview_type"),
         "location": row["location"] or "",
+        "remote_link": _hr_row_col(row, "remote_link"),
         "outcome": row["outcome"] or "",
+        "feedback": _hr_row_col(row, "feedback"),
+        "score": _hr_row_col(row, "score", None),
+        "notes": _hr_row_col(row, "notes"),
         "status": row["status"],
         "created_by": row["created_by"] or "",
         "created_at": row["created_at"],
         "updated_by": row["updated_by"] or "",
         "updated_at": row["updated_at"] or "",
     }
+    if conn is not None:
+        applicant = _hr_applicant_row(conn, row["applicant_id"])
+        payload["applicant_name"] = applicant["name"] if applicant else ""
+        payload["applicant_role"] = (applicant["role"] or "") \
+            if applicant else ""
+        payload["applicant_stage"] = applicant["stage"] \
+            if applicant else ""
+    return payload
+
+
+def _hr_validate_interview_extras(conn, data):
+    """Validate the Phase 2 module 5 interview fields present in
+    data. Returns (values, error): values maps column -> cleaned
+    value for the keys supplied, so create and update share it.
+    duration_minutes blank = unset (NULL, shown as --); score is a
+    whole 1-5 or blank (NULL = not scored, never 0);
+    interviewer_employee_ids must reference existing employees."""
+    values = {}
+    if "duration_minutes" in data:
+        raw = data.get("duration_minutes")
+        if raw in (None, ""):
+            values["duration_minutes"] = None
+        elif isinstance(raw, bool) or not isinstance(raw, int) \
+                or raw < 1 or raw > 1440:
+            return None, ("duration_minutes must be a whole number"
+                          " of minutes, 1-1440, or blank")
+        else:
+            values["duration_minutes"] = raw
+    if "interview_type" in data or "type" in data:
+        itype = data.get("interview_type", data.get("type")) or ""
+        if not isinstance(itype, str) \
+                or itype.strip() not in ("",) + HR_INTERVIEW_TYPES:
+            return None, ("interview_type must be phone, video,"
+                          " in_person or blank")
+        values["interview_type"] = itype.strip()
+    for key, limit in (("remote_link", 500), ("feedback", 2000),
+                       ("notes", 2000)):
+        if key in data:
+            text = data.get(key) or ""
+            if not isinstance(text, str) or len(text.strip()) > limit:
+                return None, ("%s must be %d characters or fewer"
+                              % (key, limit))
+            values[key] = text.strip()
+    if values.get("remote_link") and not values["remote_link"].startswith(
+            ("http://", "https://")):
+        return None, "remote_link must start with http:// or https://"
+    if "score" in data:
+        raw = data.get("score")
+        if raw in (None, ""):
+            values["score"] = None
+        elif isinstance(raw, bool) or not isinstance(raw, int) \
+                or raw < 1 or raw > 5:
+            return None, "score must be a whole number 1-5, or blank"
+        else:
+            values["score"] = raw
+    if "interviewer_employee_ids" in data:
+        raw = data.get("interviewer_employee_ids")
+        if raw in (None, ""):
+            raw = []
+        if not isinstance(raw, list) or len(raw) > 20:
+            return None, "interviewer_employee_ids must be a list of ids"
+        ids = []
+        for item in raw:
+            if isinstance(item, bool):
+                return None, "interviewer_employee_ids must be employee ids"
+            try:
+                emp_id = int(item)
+            except (TypeError, ValueError):
+                return None, "interviewer_employee_ids must be employee ids"
+            if emp_id not in ids:
+                ids.append(emp_id)
+        for emp_id in ids:
+            if not conn.execute(
+                    "SELECT id FROM erp_hr_employees WHERE id = ?",
+                    (emp_id,)).fetchone():
+                return None, "unknown interviewer employee id: %d" % emp_id
+        values["interviewer_employee_ids"] = json.dumps(ids)
+    return values, None
 
 
 def _hr_offer_row(conn, offer_id):
@@ -33002,18 +34497,50 @@ def _hr_offer_payload(row):
     return {
         "id": row["id"], "applicant_id": row["applicant_id"],
         "requisition_id": row["requisition_id"],
+        "offered_title": _hr_row_col(row, "offered_title"),
         "pay_cents": row["pay_cents"],
         "pay_basis": row["pay_basis"] or "",
         "start_date": row["start_date"] or "",
         "terms": row["terms"] or "",
+        "letter_text": _hr_row_col(row, "letter_text"),
+        "notes": _hr_row_col(row, "notes"),
+        "expires_at": _hr_row_col(row, "expires_at"),
         "status": row["status"],
         "sent_at": row["sent_at"] or "",
         "decided_at": row["decided_at"] or "",
+        # responded_at is the same fact as decided_at (when the
+        # candidate answered); one stored column, two names.
+        "responded_at": row["decided_at"] or "",
         "created_by": row["created_by"] or "",
         "created_at": row["created_at"],
         "updated_by": row["updated_by"] or "",
         "updated_at": row["updated_at"] or "",
     }
+
+
+def _hr_validate_offer_extras(data):
+    """Validate the Phase 2 module 5 offer fields present in data
+    (offered_title / notes / expires_at). Returns (values, error)."""
+    values = {}
+    if "offered_title" in data:
+        title = data.get("offered_title") or ""
+        if not isinstance(title, str) or len(title.strip()) > 100:
+            return None, "offered_title must be 100 characters or fewer"
+        values["offered_title"] = title.strip()
+    if "notes" in data:
+        notes = data.get("notes") or ""
+        if not isinstance(notes, str) or len(notes.strip()) > 2000:
+            return None, "notes must be 2000 characters or fewer"
+        values["notes"] = notes.strip()
+    if "expires_at" in data:
+        expires = data.get("expires_at") or ""
+        if not isinstance(expires, str):
+            return None, "expires_at must be YYYY-MM-DD or blank"
+        expires = expires.strip()
+        if expires and not _hr_valid_hire_date(expires):
+            return None, "expires_at must be YYYY-MM-DD or blank"
+        values["expires_at"] = expires
+    return values, None
 
 
 @app.get("/api/erp/hr/requisitions")
@@ -33092,15 +34619,20 @@ def hr_create_requisition():
     if openings is None or openings < 1:
         conn.close()
         return jsonify(error="openings must be a whole number, 1 or more"), 400
+    location = data.get("location") or ""
+    if not isinstance(location, str) or len(location.strip()) > 200:
+        conn.close()
+        return jsonify(error="location must be 200 characters or fewer"), 400
+    location = location.strip()
     now = datetime.now(timezone.utc).isoformat()
     cur = conn.execute(
         "INSERT INTO erp_hr_requisitions (role_id, headcount_target_id,"
-        " scope_type, scope_store_id, title, description, openings,"
-        " status, posted_at, closed_at, created_by, created_at,"
-        " updated_by, updated_at)"
-        " VALUES (?, ?, ?, ?, ?, ?, ?, 'draft', '', '', ?, ?, '', '')",
+        " scope_type, scope_store_id, title, description, location,"
+        " openings, status, posted_at, closed_at, created_by,"
+        " created_at, updated_by, updated_at)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'draft', '', '', ?, ?, '', '')",
         (role_row["id"], target_id, scope_type, scope_store_id, title,
-         description, openings, actor, now))
+         description, location, openings, actor, now))
     req_id = cur.lastrowid
     _erp_staff_audit(conn, actor, "hr.requisition_created",
                      "hr_requisition", req_id,
@@ -33170,6 +34702,19 @@ def hr_update_requisition(req_id):
             args.append(openings)
             changes.append("openings: %s -> %s"
                            % (row["openings"], openings))
+    if "location" in data:
+        location = data.get("location") or ""
+        if not isinstance(location, str) or len(location.strip()) > 200:
+            conn.close()
+            return jsonify(error="location must be 200 characters"
+                           " or fewer"), 400
+        location = location.strip()
+        old_location = (row["location"] or "") \
+            if "location" in row.keys() else ""
+        if location != old_location:
+            sets.append("location = ?")
+            args.append(location)
+            changes.append("location updated")
     if sets:
         now = datetime.now(timezone.utc).isoformat()
         sets.append("updated_by = ?")
@@ -33323,14 +34868,24 @@ def hr_schedule_interview(applicant_id):
     if len(outcome) > 2000:
         conn.close()
         return jsonify(error="outcome must be 2000 characters or fewer"), 400
+    extras, xerr = _hr_validate_interview_extras(conn, data)
+    if xerr:
+        conn.close()
+        return jsonify(error=xerr), 400
     now = datetime.now(timezone.utc).isoformat()
     cur = conn.execute(
         "INSERT INTO erp_hr_interviews (applicant_id, scheduled_at,"
-        " interviewer, location, outcome, status, created_by,"
-        " created_at, updated_by, updated_at)"
-        " VALUES (?, ?, ?, ?, ?, 'scheduled', ?, ?, '', '')",
+        " interviewer, location, outcome, status, duration_minutes,"
+        " interview_type, remote_link, interviewer_employee_ids,"
+        " feedback, score, notes, created_by, created_at, updated_by,"
+        " updated_at) VALUES (?, ?, ?, ?, ?, 'scheduled', ?, ?, ?, ?,"
+        " ?, ?, ?, ?, ?, '', '')",
         (applicant_id, scheduled_at, interviewer, location, outcome,
-         actor, now))
+         extras.get("duration_minutes"),
+         extras.get("interview_type", ""), extras.get("remote_link", ""),
+         extras.get("interviewer_employee_ids", "[]"),
+         extras.get("feedback", ""), extras.get("score"),
+         extras.get("notes", ""), actor, now))
     interview_id = cur.lastrowid
     _erp_staff_audit(conn, actor, "hr.interview_scheduled",
                      "hr_interview", interview_id,
@@ -33411,6 +34966,19 @@ def hr_update_interview(interview_id):
             sets.append("status = ?")
             args.append(status)
             changes.append("status: %s -> %s" % (row["status"], status))
+    extras, xerr = _hr_validate_interview_extras(conn, data)
+    if xerr:
+        conn.close()
+        return jsonify(error=xerr), 400
+    for key in ("duration_minutes", "interview_type", "remote_link",
+                "interviewer_employee_ids", "feedback", "score",
+                "notes"):
+        if key in extras and extras[key] != _hr_row_col(
+                row, key, None if key in ("duration_minutes", "score")
+                else "[]" if key == "interviewer_employee_ids" else ""):
+            sets.append("%s = ?" % key)
+            args.append(extras[key])
+            changes.append("%s updated" % key)
     if sets:
         now = datetime.now(timezone.utc).isoformat()
         sets.append("updated_by = ?")
@@ -33518,14 +35086,21 @@ def hr_create_offer(applicant_id):
     if len(terms) > 5000:
         conn.close()
         return jsonify(error="terms must be 5000 characters or fewer"), 400
+    extras, xerr = _hr_validate_offer_extras(data)
+    if xerr:
+        conn.close()
+        return jsonify(error=xerr), 400
     now = datetime.now(timezone.utc).isoformat()
     cur = conn.execute(
         "INSERT INTO erp_hr_offers (applicant_id, requisition_id,"
-        " pay_cents, pay_basis, start_date, terms, status, sent_at,"
-        " decided_at, created_by, created_at, updated_by, updated_at)"
-        " VALUES (?, ?, ?, ?, ?, ?, 'draft', '', '', ?, ?, '', '')",
+        " pay_cents, pay_basis, start_date, terms, offered_title,"
+        " notes, expires_at, status, sent_at, decided_at, created_by,"
+        " created_at, updated_by, updated_at) VALUES (?, ?, ?, ?, ?,"
+        " ?, ?, ?, ?, 'draft', '', '', ?, ?, '', '')",
         (applicant_id, requisition_id, pay_cents, pay_basis, start_date,
-         terms, actor, now))
+         terms, extras.get("offered_title", ""),
+         extras.get("notes", ""), extras.get("expires_at", ""),
+         actor, now))
     offer_id = cur.lastrowid
     _erp_staff_audit(conn, actor, "hr.offer_created", "hr_offer",
                      offer_id, "created draft offer for %s"
@@ -33557,7 +35132,7 @@ def hr_send_offer(offer_id):
     if not applicant:
         conn.close()
         return jsonify(error="applicant not found"), 404
-    if applicant["stage"] in ("hired", "rejected"):
+    if applicant["stage"] in ("hired", "rejected", "withdrawn"):
         conn.close()
         return jsonify(error="cannot send an offer to a %s applicant"
                        % applicant["stage"]), 400
@@ -33575,8 +35150,12 @@ def hr_send_offer(offer_id):
                  (now, actor, now, offer_id))
     if applicant["stage"] != "offer":
         conn.execute("UPDATE erp_hr_applicants SET stage = 'offer',"
-                     " updated_by = ?, updated_at = ? WHERE id = ?",
+                     " stage_reason = '', updated_by = ?,"
+                     " updated_at = ? WHERE id = ?",
                      (actor, now, row["applicant_id"]))
+        _hr_record_stage_history(conn, row["applicant_id"],
+                                 applicant["stage"], "offer",
+                                 "offer sent", actor, now)
     _erp_staff_audit(conn, actor, "hr.offer_sent", "hr_offer", offer_id,
                      "sent offer to %s (applicant moved to offer stage)"
                      % (applicant["name"] or ""))
@@ -33645,6 +35224,450 @@ def hr_withdraw_offer(offer_id):
     payload = _hr_offer_payload(_hr_offer_row(conn, offer_id))
     conn.close()
     return jsonify(payload)
+
+
+# Phase 2 module 5 (SOPs 12.65-12.66): recruiting distribution
+# depth. Pipeline board + stage history, upcoming interviews, offer
+# letters, and job-board distribution PREPARATION (export/feed).
+# Honest limits, stated in the UI and SOPs: interview records send
+# no calendar invites; marking an offer sent sends no email (staff
+# send the letter by hand); accepting an offer does not create an
+# employee (the Hire action does); posting exports/feeds submit
+# nothing to Indeed/LinkedIn or any board -- staff paste/upload by
+# hand or through a provider. All admin-only like the rest of HR.
+def _hr_plain_text(value):
+    """Rich-text section -> plain text for letters/postings: block
+    tags become line breaks, other tags drop, entities unescape."""
+    text = value or ""
+    text = re.sub(r"(?i)<\s*br\s*/?\s*>", "\n", text)
+    text = re.sub(r"(?i)</\s*(p|div|li|h[1-6])\s*>", "\n", text)
+    text = re.sub(r"<[^>]+>", "", text)
+    text = html.unescape(text)
+    lines = [ln.strip() for ln in text.splitlines()]
+    out = []
+    for ln in lines:
+        if ln or (out and out[-1]):
+            out.append(ln)
+    return "\n".join(out).strip()
+
+
+@app.get("/api/erp/hr/recruiting/pipeline")
+def hr_recruiting_pipeline():
+    """Pipeline board data: every stage with its count and its
+    applicants (newest applied first), including empty stages so
+    the board shape is stable."""
+    _, err = _require_erp_admin()
+    if err:
+        return err
+    conn = db()
+    rows = conn.execute(
+        "SELECT * FROM erp_hr_applicants"
+        " ORDER BY applied_date DESC, id DESC").fetchall()
+    stages = []
+    for stage in HR_APPLICANT_STAGES:
+        members = [_hr_applicant_payload(r, conn) for r in rows
+                   if r["stage"] == stage]
+        stages.append({"stage": stage, "count": len(members),
+                       "applicants": members})
+    conn.close()
+    return jsonify(stages=stages, total=len(rows))
+
+
+@app.get("/api/erp/hr/applicants/<int:applicant_id>/stage-history")
+def hr_applicant_stage_history(applicant_id):
+    """Stage moves for one applicant, oldest first. Empty means no
+    moves were recorded (the applicant predates stage history, or
+    has not moved) -- never backfilled or invented."""
+    _, err = _require_erp_admin()
+    if err:
+        return err
+    conn = db()
+    if not _hr_applicant_row(conn, applicant_id):
+        conn.close()
+        return jsonify(error="applicant not found"), 404
+    rows = conn.execute(
+        "SELECT * FROM erp_hr_applicant_stage_history"
+        " WHERE applicant_id = ? ORDER BY id",
+        (applicant_id,)).fetchall()
+    out = [_hr_stage_history_payload(r) for r in rows]
+    conn.close()
+    return jsonify(history=out)
+
+
+@app.get("/api/erp/hr/interviews/upcoming")
+def hr_upcoming_interviews():
+    """Scheduled interviews from today (UTC date) onward, earliest
+    first, with applicant name/role/stage. Records only -- no
+    calendar invite is sent by scheduling or by this list."""
+    _, err = _require_erp_admin()
+    if err:
+        return err
+    today = datetime.now(timezone.utc).date().isoformat()
+    conn = db()
+    rows = conn.execute(
+        "SELECT * FROM erp_hr_interviews WHERE status = 'scheduled'"
+        " AND scheduled_at >= ? ORDER BY scheduled_at, id",
+        (today,)).fetchall()
+    out = [_hr_interview_payload(r, conn) for r in rows]
+    conn.close()
+    return jsonify(interviews=out, from_date=today)
+
+
+@app.post("/api/erp/hr/offers/<int:offer_id>/update")
+def hr_update_offer(offer_id):
+    """Edit a DRAFT offer (sent/decided offers are the record of
+    what went out -- withdraw and create a new draft instead).
+    Editing clears any generated letter_text so a stale letter is
+    never sent; regenerate it after editing."""
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    conn = db()
+    row = _hr_offer_row(conn, offer_id)
+    if not row:
+        conn.close()
+        return jsonify(error="offer not found"), 404
+    if row["status"] != "draft":
+        conn.close()
+        return jsonify(error="only a draft offer can be edited"
+                       " (currently %s)" % row["status"]), 400
+    sets, args, changes = [], [], []
+    if "requisition_id" in data:
+        req_id = data.get("requisition_id")
+        if req_id not in (None, ""):
+            try:
+                req_id = int(req_id)
+            except (TypeError, ValueError):
+                conn.close()
+                return jsonify(error="requisition not found"), 400
+            if not _hr_requisition_row(conn, req_id):
+                conn.close()
+                return jsonify(error="requisition not found"), 400
+        else:
+            req_id = None
+        if req_id != row["requisition_id"]:
+            sets.append("requisition_id = ?")
+            args.append(req_id)
+            changes.append("requisition updated")
+    if "pay_cents" in data:
+        pay_cents = _hr_parse_rate(data.get("pay_cents"))
+        if pay_cents is False:
+            conn.close()
+            return jsonify(error="pay_cents must be a whole number"
+                           " of cents, 0 or more"), 400
+        if pay_cents != row["pay_cents"]:
+            sets.append("pay_cents = ?")
+            args.append(pay_cents)
+            changes.append("pay updated")
+    if "pay_basis" in data:
+        pay_basis = (data.get("pay_basis") or "").strip() \
+            if isinstance(data.get("pay_basis"), str) else None
+        if pay_basis not in ("", "hourly", "salary"):
+            conn.close()
+            return jsonify(error="pay_basis must be hourly or salary"), 400
+        if pay_basis != (row["pay_basis"] or ""):
+            sets.append("pay_basis = ?")
+            args.append(pay_basis)
+            changes.append("pay basis updated")
+    if "start_date" in data:
+        start_date = data.get("start_date") or ""
+        if not isinstance(start_date, str):
+            conn.close()
+            return jsonify(error="start date must be YYYY-MM-DD"), 400
+        start_date = start_date.strip()
+        if start_date and not _hr_valid_hire_date(start_date):
+            conn.close()
+            return jsonify(error="start date must be YYYY-MM-DD"), 400
+        if start_date != (row["start_date"] or ""):
+            sets.append("start_date = ?")
+            args.append(start_date)
+            changes.append("start date updated")
+    if "terms" in data:
+        terms = data.get("terms") or ""
+        if not isinstance(terms, str) or len(terms.strip()) > 5000:
+            conn.close()
+            return jsonify(error="terms must be 5000 characters"
+                           " or fewer"), 400
+        terms = terms.strip()
+        if terms != (row["terms"] or ""):
+            sets.append("terms = ?")
+            args.append(terms)
+            changes.append("terms updated")
+    extras, xerr = _hr_validate_offer_extras(data)
+    if xerr:
+        conn.close()
+        return jsonify(error=xerr), 400
+    for key in ("offered_title", "notes", "expires_at"):
+        if key in extras and extras[key] != _hr_row_col(row, key):
+            sets.append("%s = ?" % key)
+            args.append(extras[key])
+            changes.append("%s updated" % key)
+    if sets:
+        if _hr_row_col(row, "letter_text"):
+            sets.append("letter_text = ''")
+            changes.append("letter cleared (regenerate)")
+        now = datetime.now(timezone.utc).isoformat()
+        sets.append("updated_by = ?")
+        args.append(actor)
+        sets.append("updated_at = ?")
+        args.append(now)
+        args.append(offer_id)
+        conn.execute("UPDATE erp_hr_offers SET %s WHERE id = ?"
+                     % ", ".join(sets), args)
+        _erp_staff_audit(conn, actor, "hr.offer_updated", "hr_offer",
+                         offer_id,
+                         "offer #%d: %s" % (offer_id, "; ".join(changes)))
+        conn.commit()
+    payload = _hr_offer_payload(_hr_offer_row(conn, offer_id))
+    conn.close()
+    return jsonify(payload)
+
+
+def _hr_offer_letter_text(conn, row):
+    """Offer letter from the stored offer + applicant + role/
+    requisition facts ONLY. Anything not on record is a visible
+    [to confirm: ...] placeholder -- terms are never invented, so
+    a letter with placeholders is not ready to send."""
+    applicant = _hr_applicant_row(conn, row["applicant_id"])
+    name = applicant["name"] if applicant else ""
+    role_row = None
+    if applicant is not None:
+        role_id = applicant["role_id"] \
+            if "role_id" in applicant.keys() else None
+        if role_id:
+            role_row = _hr_role_row(conn, role_id)
+    requisition = _hr_requisition_row(conn, row["requisition_id"]) \
+        if row["requisition_id"] else None
+    title = _hr_row_col(row, "offered_title") \
+        or (applicant["role"] or "" if applicant else "") \
+        or "[to confirm: job title]"
+    if row["pay_cents"] is None:
+        pay = "[to confirm: pay]"
+    elif (row["pay_basis"] or "") == "hourly":
+        pay = "$%s per hour" % format(row["pay_cents"] / 100, ",.2f")
+    elif (row["pay_basis"] or "") == "salary":
+        pay = "$%s (salary basis)" % format(row["pay_cents"] / 100,
+                                            ",.2f")
+    else:
+        pay = "$%s [to confirm: pay basis]" % format(
+            row["pay_cents"] / 100, ",.2f")
+    start = row["start_date"] or "[to confirm: start date]"
+    expires = _hr_row_col(row, "expires_at") \
+        or "[to confirm: respond-by date]"
+    location = ""
+    if requisition is not None:
+        location = _hr_row_col(requisition, "location") \
+            or _hc_scope_label(conn, requisition["scope_type"],
+                               requisition["scope_store_id"])
+    location = location or "[to confirm: work location]"
+    reports_to = _hr_role_col(role_row, "reports_to") \
+        if role_row is not None else ""
+    reports_to = reports_to or "[to confirm: reports to]"
+    terms = _hr_plain_text(row["terms"] or "") \
+        or "[to confirm: offer terms]"
+    today = datetime.now(timezone.utc).date().isoformat()
+    return (
+        "Pop-A-Licious\n"
+        "Offer of employment\n\n"
+        "Date: %s\n\n"
+        "Dear %s,\n\n"
+        "Pop-A-Licious is pleased to offer you the position below.\n\n"
+        "Position: %s\n"
+        "Pay: %s\n"
+        "Start date: %s\n"
+        "Work location: %s\n"
+        "Reports to: %s\n"
+        "Please respond by: %s\n\n"
+        "Terms:\n%s\n\n"
+        "To accept, sign below and return this letter. Accepting "
+        "this offer does not by itself start employment paperwork; "
+        "Pop-A-Licious will confirm your first day and next steps.\n\n"
+        "Candidate signature: ______________________  Date: __________\n"
+        "Print name: ______________________\n\n"
+        "For Pop-A-Licious: ______________________  Date: __________\n"
+        % (today, name or "[to confirm: candidate name]", title, pay,
+           start, location, reports_to, expires, terms))
+
+
+@app.post("/api/erp/hr/offers/<int:offer_id>/letter")
+def hr_generate_offer_letter(offer_id):
+    """Generate (or regenerate) the offer letter text from the
+    stored fields and save it on the offer. Missing fields appear
+    as [to confirm: ...] placeholders. Generating sends nothing."""
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    conn = db()
+    row = _hr_offer_row(conn, offer_id)
+    if not row:
+        conn.close()
+        return jsonify(error="offer not found"), 404
+    letter = _hr_offer_letter_text(conn, row)
+    now = datetime.now(timezone.utc).isoformat()
+    conn.execute("UPDATE erp_hr_offers SET letter_text = ?,"
+                 " updated_by = ?, updated_at = ? WHERE id = ?",
+                 (letter, actor, now, offer_id))
+    _erp_staff_audit(conn, actor, "hr.offer_letter_generated",
+                     "hr_offer", offer_id,
+                     "generated offer letter for offer #%d" % offer_id)
+    conn.commit()
+    payload = _hr_offer_payload(_hr_offer_row(conn, offer_id))
+    conn.close()
+    return jsonify(payload)
+
+
+@app.post("/api/erp/hr/offers/<int:offer_id>/expire")
+def hr_expire_offer(offer_id):
+    """draft/sent -> expired (the respond-by date passed, or the
+    offer lapsed). A decided/withdrawn offer cannot expire."""
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    conn = db()
+    row = _hr_offer_row(conn, offer_id)
+    if not row:
+        conn.close()
+        return jsonify(error="offer not found"), 404
+    if row["status"] not in ("draft", "sent"):
+        conn.close()
+        return jsonify(error="only a draft or sent offer can expire"
+                       " (currently %s)" % row["status"]), 400
+    now = datetime.now(timezone.utc).isoformat()
+    conn.execute("UPDATE erp_hr_offers SET status = 'expired',"
+                 " updated_by = ?, updated_at = ? WHERE id = ?",
+                 (actor, now, offer_id))
+    _erp_staff_audit(conn, actor, "hr.offer_expired", "hr_offer",
+                     offer_id, "offer expired")
+    conn.commit()
+    payload = _hr_offer_payload(_hr_offer_row(conn, offer_id))
+    conn.close()
+    return jsonify(payload)
+
+
+def _hr_posting_export(conn, row):
+    """Structured + plain-text job posting for one OPEN requisition,
+    built from the requisition and its linked role's public posting
+    fields. Preparation only: nothing is submitted anywhere."""
+    posting = _hr_role_posting(conn, _hr_role_row(conn, row["role_id"]))
+    location = _hr_row_col(row, "location") \
+        or _hc_scope_label(conn, row["scope_type"],
+                           row["scope_store_id"])
+    sections = {
+        "description": _hr_plain_text(posting["role_description"]),
+        "whats_in_it_for_you": _hr_plain_text(
+            posting["whats_in_it_for_you"]),
+        "what_you_bring": _hr_plain_text(posting["what_you_bring"]),
+        "job_duties": _hr_plain_text(posting["job_duties"]),
+    }
+    structured = {
+        "requisition_id": row["id"],
+        "title": row["title"] or posting["role_title"],
+        "position": posting["position"],
+        "category": posting["job_category"],
+        "reports_to": posting["reports_to"],
+        "salary_range": posting["base_salary_range"],
+        "shift": posting["shift"],
+        "employment_type": posting["employment_type"],
+        "location": location,
+        "openings": row["openings"],
+        "requisition_description": _hr_plain_text(row["description"]),
+        "sections": sections,
+        "status": row["status"],
+        "posted_at": row["posted_at"] or "",
+    }
+    lines = [structured["title"]]
+    for label, value in (
+            ("Position", structured["position"]),
+            ("Category", structured["category"]),
+            ("Reports to", structured["reports_to"]),
+            ("Salary range", structured["salary_range"]),
+            ("Shift", structured["shift"]),
+            ("Employment type", structured["employment_type"]),
+            ("Location", structured["location"]),
+            ("Openings", str(structured["openings"]))):
+        if value:
+            lines.append("%s: %s" % (label, value))
+    if structured["requisition_description"]:
+        lines += ["", structured["requisition_description"]]
+    for label, key in (("Description", "description"),
+                       ("What's in it for you", "whats_in_it_for_you"),
+                       ("What you bring to the table", "what_you_bring"),
+                       ("Job duties and functions", "job_duties")):
+        if sections[key]:
+            lines += ["", label, sections[key]]
+    return {"posting": structured, "plain_text": "\n".join(lines),
+            "preparation_only": True, "submitted": False,
+            "label": "job-board distribution preparation -- "
+                     "not submitted to any job board"}
+
+
+@app.get("/api/erp/hr/requisitions/<int:req_id>/posting-export")
+def hr_requisition_posting_export(req_id):
+    """Posting export for one OPEN requisition: structured JSON +
+    plain text suitable for pasting into Indeed/LinkedIn by hand.
+    Draft/closed requisitions are refused (400) so a stale posting
+    is never exported as live."""
+    _, err = _require_erp_admin()
+    if err:
+        return err
+    conn = db()
+    row = _hr_requisition_row(conn, req_id)
+    if not row:
+        conn.close()
+        return jsonify(error="requisition not found"), 404
+    if row["status"] != "open":
+        conn.close()
+        return jsonify(error="only an open requisition can be"
+                       " exported (currently %s)" % row["status"]), 400
+    out = _hr_posting_export(conn, row)
+    conn.close()
+    return jsonify(out)
+
+
+@app.get("/api/erp/hr/recruiting/posting-feed")
+def hr_recruiting_posting_feed():
+    """Job feed of OPEN postings only, ?format=json (default) or
+    xml. Preparation only -- the ERP submits nothing to any board;
+    staff upload/paste it by hand or through a provider."""
+    _, err = _require_erp_admin()
+    if err:
+        return err
+    fmt = (request.args.get("format") or "json").strip().lower()
+    if fmt not in ("json", "xml"):
+        return jsonify(error="format must be json or xml"), 400
+    conn = db()
+    rows = conn.execute(
+        "SELECT * FROM erp_hr_requisitions WHERE status = 'open'"
+        " ORDER BY id").fetchall()
+    exports = [_hr_posting_export(conn, r) for r in rows]
+    conn.close()
+    if fmt == "xml":
+        parts = ['<?xml version="1.0" encoding="UTF-8"?>',
+                 "<!-- job-board distribution preparation --"
+                 " not submitted to any job board -->",
+                 "<jobs>"]
+        for exp in exports:
+            post = exp["posting"]
+            parts.append("  <job>")
+            for key in ("requisition_id", "title", "position",
+                        "category", "reports_to", "salary_range",
+                        "shift", "employment_type", "location",
+                        "openings", "posted_at"):
+                parts.append("    <%s>%s</%s>" % (
+                    key, html.escape(str(post[key])), key))
+            parts.append("    <description>%s</description>"
+                         % html.escape(exp["plain_text"]))
+            parts.append("  </job>")
+        parts.append("</jobs>")
+        return Response("\n".join(parts) + "\n",
+                        mimetype="application/xml")
+    return jsonify(
+        label="job-board distribution preparation -- "
+              "not submitted to any job board",
+        preparation_only=True, submitted=False,
+        jobs=[exp["posting"] for exp in exports],
+        plain_texts=[exp["plain_text"] for exp in exports])
 
 
 # Benefits administration (SOP 12.23, Nov 2026): benefit plans,
@@ -33756,10 +35779,54 @@ def _hr_enrollment_window_payload(row):
             "opens_at": row["start_date"] or "",
             "closes_at": row["end_date"] or "",
             "status": row["status"],
+            # Phase 2 module 4: plan year / effective date / notes
+            # (guarded ALTERs; older rows read as unset, never
+            # invented).
+            "plan_year": row["plan_year"]
+            if "plan_year" in row.keys() else None,
+            "effective_date": (row["effective_date"] or "")
+            if "effective_date" in row.keys() else "",
+            "notes": (row["notes"] or "")
+            if "notes" in row.keys() else "",
             "created_by": row["created_by"] or "",
             "created_at": row["created_at"],
             "updated_by": row["updated_by"] or "",
             "updated_at": row["updated_at"] or ""}
+
+
+def _hr_window_extra_fields(data, base=None):
+    """Validate a window's plan_year / effective_date / notes
+    (Phase 2 module 4). Returns the cleaned dict, or
+    (error_response, status). All three are optional and stay
+    unset (NULL / '') when not given -- never defaulted."""
+    def pick(key, default):
+        if key in data:
+            return data.get(key)
+        if base is not None and key in base.keys():
+            return base[key]
+        return default
+    plan_year = pick("plan_year", None)
+    if plan_year in (None, ""):
+        plan_year = None
+    else:
+        if isinstance(plan_year, bool):
+            return jsonify(error="plan_year must be a year like 2027"), 400
+        try:
+            plan_year = int(plan_year)
+        except (TypeError, ValueError):
+            return jsonify(error="plan_year must be a year like 2027"), 400
+        if plan_year < 2000 or plan_year > 2100:
+            return jsonify(error="plan_year must be a year like 2027"), 400
+    effective = pick("effective_date", "") or ""
+    effective = effective.strip() if isinstance(effective, str) else ""
+    if effective and not _hr_valid_hire_date(effective):
+        return jsonify(error="effective_date must be YYYY-MM-DD"), 400
+    notes = pick("notes", "") or ""
+    notes = notes.strip() if isinstance(notes, str) else ""
+    if len(notes) > 5000:
+        return jsonify(error="notes must be 5000 characters or fewer"), 400
+    return {"plan_year": plan_year, "effective_date": effective,
+            "notes": notes}
 
 
 def _hr_benefit_plan_fields(data, conn, exclude_id=None, partial=False):
@@ -34294,19 +36361,28 @@ def hr_create_enrollment_window():
         return err
     data = request.get_json(force=True) or {}
     conn = db()
-    start = data.get("start_date") or data.get("opens_at") or ""
-    end = data.get("end_date") or data.get("closes_at") or ""
+    start = data.get("start_date") or data.get("opens_at") \
+        or data.get("opens_on") or ""
+    end = data.get("end_date") or data.get("closes_at") \
+        or data.get("closes_on") or ""
     name, start, end, verr = _hr_validate_window_fields(
         conn, data.get("name"), start, end)
     if verr:
         conn.close()
         return jsonify(error=verr), 400
+    extra = _hr_window_extra_fields(data)
+    if isinstance(extra, tuple):
+        conn.close()
+        return extra
     now = datetime.now(timezone.utc).isoformat()
     cur = conn.execute(
         "INSERT INTO erp_hr_enrollment_windows (name, start_date,"
-        " end_date, status, created_by, created_at, updated_by,"
-        " updated_at) VALUES (?, ?, ?, 'draft', ?, ?, ?, ?)",
-        (name, start, end, actor, now, actor, now))
+        " end_date, status, plan_year, effective_date, notes,"
+        " created_by, created_at, updated_by, updated_at)"
+        " VALUES (?, ?, ?, 'draft', ?, ?, ?, ?, ?, ?, ?)",
+        (name, start, end, extra["plan_year"],
+         extra["effective_date"], extra["notes"], actor, now,
+         actor, now))
     _erp_staff_audit(conn, actor, "hr.enrollment_window_created",
                      "hr_enrollment_window", cur.lastrowid, "%s" % name)
     conn.commit()
@@ -34314,6 +36390,57 @@ def hr_create_enrollment_window():
     out = _hr_enrollment_window_payload(row)
     conn.close()
     return jsonify(out), 201
+
+
+@app.post("/api/erp/hr/enrollment-windows/<int:window_id>/update")
+def hr_update_enrollment_window(window_id):
+    """Edit a DRAFT window (name, dates, plan year, effective date,
+    notes; omitted fields keep their value). An open or closed
+    window is history for the elections made in it and refuses
+    edits (409) -- close it and add a new window instead."""
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    conn = db()
+    row = _hr_benefit_window_row(conn, window_id)
+    if not row:
+        conn.close()
+        return jsonify(error="enrollment window not found"), 404
+    if row["status"] != "draft":
+        conn.close()
+        return jsonify(error="only a draft window can be edited"
+                             " (this one is %s)" % row["status"]), 409
+    start = data.get("start_date") or data.get("opens_at") \
+        or data.get("opens_on") or row["start_date"]
+    end = data.get("end_date") or data.get("closes_at") \
+        or data.get("closes_on") or row["end_date"]
+    name, start, end, verr = _hr_validate_window_fields(
+        conn, data.get("name", row["name"]), start, end,
+        exclude_id=window_id)
+    if verr:
+        conn.close()
+        return jsonify(error=verr), 400
+    extra = _hr_window_extra_fields(data, base=row)
+    if isinstance(extra, tuple):
+        conn.close()
+        return extra
+    now = datetime.now(timezone.utc).isoformat()
+    conn.execute(
+        "UPDATE erp_hr_enrollment_windows SET name = ?,"
+        " start_date = ?, end_date = ?, plan_year = ?,"
+        " effective_date = ?, notes = ?, updated_by = ?,"
+        " updated_at = ? WHERE id = ?",
+        (name, start, end, extra["plan_year"],
+         extra["effective_date"], extra["notes"], actor, now,
+         window_id))
+    _erp_staff_audit(conn, actor, "hr.enrollment_window_updated",
+                     "hr_enrollment_window", window_id, "%s" % name)
+    conn.commit()
+    out = _hr_enrollment_window_payload(_hr_benefit_window_row(
+        conn, window_id))
+    conn.close()
+    return jsonify(out)
 
 
 @app.post("/api/erp/hr/enrollment-windows/<int:window_id>/open")
@@ -34398,6 +36525,9 @@ def hr_delete_enrollment_window(window_id):
     n = conn.execute(
         "SELECT COUNT(*) FROM erp_hr_benefits WHERE window_id = ?",
         (window_id,)).fetchone()[0]
+    n += conn.execute(
+        "SELECT COUNT(*) FROM erp_benefits_elections"
+        " WHERE window_id = ?", (window_id,)).fetchone()[0]
     if n:
         conn.close()
         return jsonify(error="cannot delete a window with %d benefit"
@@ -34643,6 +36773,8 @@ def public_apply_careers(req_id):
     _erp_staff_audit(conn, email, "hr.applicant_created", "hr_applicant",
                      applicant_id, "career page application %s (%s)"
                      % (name, role_title))
+    _hr_record_stage_history(conn, applicant_id, "", "applied",
+                             "applied via career page", email, now)
     conn.commit()
     conn.close()
     return jsonify(ok=True, applicant_id=applicant_id), 201
@@ -35281,6 +37413,22 @@ def _hr_get_succession(conn, succession_id):
                         (succession_id,)).fetchone()
 
 
+def _p2m19_learning_link(conn, assignment_id):
+    """One learning assignment as a small link dict, or None."""
+    if not assignment_id:
+        return None
+    row = conn.execute(
+        "SELECT a.id, a.status, a.due_on, c.title AS catalog_title"
+        " FROM erp_learning_assignments a"
+        " LEFT JOIN erp_learning_catalog c ON c.id = a.catalog_id"
+        " WHERE a.id = ?", (assignment_id,)).fetchone()
+    if not row:
+        return None
+    return {"id": row["id"], "status": row["status"],
+            "due_on": row["due_on"],
+            "title": row["catalog_title"] or ""}
+
+
 def _hr_succession_payload(conn, row):
     pos = _hr_position_row(conn, row["position_id"])
     holder = (_hr_position_holder(conn, row["position_id"])
@@ -35308,6 +37456,17 @@ def _hr_succession_payload(conn, row):
         "readiness_label": HR_SUCCESSION_READINESS_LABELS.get(
             row["readiness"], row["readiness"]),
         "notes": row["notes"] or "",
+        "risk_of_loss": row["risk_of_loss"] or ""
+        if "risk_of_loss" in row.keys() else "",
+        "development_actions": row["development_actions"] or ""
+        if "development_actions" in row.keys() else "",
+        "learning_assignment_id":
+        row["learning_assignment_id"]
+        if "learning_assignment_id" in row.keys() else None,
+        "learning_assignment": _p2m19_learning_link(
+            conn, row["learning_assignment_id"])
+        if "learning_assignment_id" in row.keys()
+        and row["learning_assignment_id"] else None,
         "created_by": row["created_by"] or "",
         "created_at": row["created_at"],
         "updated_by": row["updated_by"] or "",
@@ -35352,6 +37511,37 @@ def _hr_succession_fields(data, conn, partial=False, row=None):
         if len(notes) > 5000:
             return None, "notes must be 5000 characters or fewer"
         values["notes"] = notes
+    if "risk_of_loss" in data:
+        risk = (data.get("risk_of_loss") or "").strip()
+        if risk not in ("", "low", "medium", "high"):
+            return None, ("risk_of_loss must be low, medium, high"
+                          " or blank (not assessed)")
+        values["risk_of_loss"] = risk
+    if "development_actions" in data:
+        actions = (data.get("development_actions") or "").strip()
+        if len(actions) > 5000:
+            return None, ("development_actions must be 5000"
+                          " characters or fewer")
+        values["development_actions"] = actions
+    if "learning_assignment_id" in data:
+        laid = data.get("learning_assignment_id")
+        if laid in (None, ""):
+            values["learning_assignment_id"] = None
+        else:
+            try:
+                laid = int(laid)
+            except (TypeError, ValueError):
+                return None, ("learning_assignment_id must reference"
+                              " a learning assignment")
+            la = conn.execute(
+                "SELECT id, employee_id FROM"
+                " erp_learning_assignments WHERE id = ?",
+                (laid,)).fetchone()
+            if not la:
+                return None, "learning assignment not found"
+            values["learning_assignment_id"] = laid
+            values["_learning_assignment_employee_id"] = \
+                la["employee_id"]
     # Cross-checks against the merged row (update may change only one
     # side of the pair, so resolve both from row + values).
     merged_pos = values.get("position_id",
@@ -35370,6 +37560,11 @@ def _hr_succession_fields(data, conn, partial=False, row=None):
         if dup and (not row or dup["id"] != row["id"]):
             return None, ("this employee is already named as a"
                           " successor for this position")
+    la_emp = values.pop("_learning_assignment_employee_id", None)
+    if la_emp is not None and merged_succ is not None \
+            and la_emp != merged_succ:
+        return None, ("the linked learning assignment belongs to a"
+                      " different employee than the successor")
     return values, None
 
 
@@ -35427,11 +37622,15 @@ def hr_create_succession():
     now = datetime.now(timezone.utc).isoformat()
     cur = conn.execute(
         "INSERT INTO erp_hr_succession (position_id,"
-        " successor_employee_id, readiness, notes, created_by,"
+        " successor_employee_id, readiness, notes, risk_of_loss,"
+        " development_actions, learning_assignment_id, created_by,"
         " created_at, updated_by, updated_at)"
-        " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (fields["position_id"], fields["successor_employee_id"],
          fields.get("readiness", "not_ready"), fields.get("notes", ""),
+         fields.get("risk_of_loss", ""),
+         fields.get("development_actions", ""),
+         fields.get("learning_assignment_id"),
          actor, now, actor, now))
     succession_id = cur.lastrowid
     _erp_staff_audit(conn, actor, "hr.succession_created",
@@ -35522,6 +37721,731 @@ def hr_delete_succession(succession_id):
     conn.commit()
     conn.close()
     return jsonify(ok=True)
+
+
+# ------------------------------------------------------------------
+# Phase 2 module 19 (SOPs 12.82-12.83): succession depth + talent
+# pools. Admin-only throughout, like the rest of succession.
+#
+# Talent pools are named, confidential planning groups (purpose +
+# optional owner employee). Members carry an admin-assessed
+# readiness (ready_now / ready_1yr / ready_2yr / developing).
+# The employee is NOT notified of pool membership and nothing
+# here sends a notification -- there is no fake "notified" state.
+#
+# Succession depth extends the SOP 12.30 register: an admin marks
+# a position critical (is_critical) and may assess the impact if
+# it falls vacant and the incumbent's risk of loss ('' = not
+# assessed). Each successor row may carry the successor's own
+# risk of loss, development actions, and a link to one of that
+# successor's learning assignments. Bench strength counts, per
+# critical position, ACTIVE successors at ready_now: buckets
+# 0 / 1 / 2+, coverage % (critical positions with at least one
+# ready-now successor; null when no position is marked critical
+# -- never 0% invented from nothing), the single-point-of-
+# failure list (critical, no ready-now successor) and roles at
+# risk (SPOF, or incumbent risk high with fewer than two
+# ready-now successors). Non-critical positions are listed too
+# so an admin can mark them, but they never enter the coverage
+# math.
+#
+# Readiness evidence is facts only: latest submitted/acknowledged
+# performance rating (null when none), latest calibrated rating
+# (null when none), whether a released 360 aggregate is available
+# for the person (availability + cycle context only; the
+# aggregate itself stays in the 360 section under its own
+# suppression rules), completed learning counts, and tenure from
+# hire_date (null when no hire date is recorded). No computed
+# "potential score" is invented; readiness / risk / impact stay
+# separate, labelled admin assessments.
+_P2M19_POOL_READINESS = ("ready_now", "ready_1yr", "ready_2yr",
+                         "developing")
+_P2M19_POOL_READINESS_LABELS = {
+    "ready_now": "Ready now",
+    "ready_1yr": "Ready in 1 year",
+    "ready_2yr": "Ready in 2 years",
+    "developing": "Developing",
+}
+_P2M19_LEVELS = ("", "low", "medium", "high")
+
+
+def _p2m19_now():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _p2m19_pool_row(conn, pool_id):
+    try:
+        pool_id = int(pool_id)
+    except (TypeError, ValueError):
+        return None
+    return conn.execute("SELECT * FROM erp_talent_pools WHERE id = ?",
+                        (pool_id,)).fetchone()
+
+
+def _p2m19_member_payload(conn, row):
+    emp = _hr_get_employee(conn, row["employee_id"])
+    return {
+        "id": row["id"], "pool_id": row["pool_id"],
+        "employee_id": row["employee_id"],
+        "employee_name": (emp["name"] if emp else
+                          "Employee #%s (deleted)"
+                          % row["employee_id"]),
+        "employee_active": bool(emp["active"]) if emp else False,
+        "employee_role": (emp["role"] or "") if emp else "",
+        "readiness": row["readiness"],
+        "readiness_label": _P2M19_POOL_READINESS_LABELS.get(
+            row["readiness"], row["readiness"]),
+        "notes": row["notes"] or "",
+        "added_by": row["added_by"] or "",
+        "added_at": row["added_at"],
+        "updated_by": row["updated_by"] or "",
+        "updated_at": row["updated_at"] or "",
+    }
+
+
+def _p2m19_pool_payload(conn, row, with_members=True):
+    owner = (_hr_get_employee(conn, row["owner_employee_id"])
+             if row["owner_employee_id"] else None)
+    members = []
+    if with_members:
+        members = [_p2m19_member_payload(conn, r) for r in conn.execute(
+            "SELECT * FROM erp_talent_pool_members WHERE pool_id = ?"
+            " ORDER BY lower(COALESCE((SELECT name FROM"
+            " erp_hr_employees WHERE id = employee_id), '')), id",
+            (row["id"],)).fetchall()]
+    by_readiness = {k: 0 for k in _P2M19_POOL_READINESS}
+    for m in members:
+        if m["readiness"] in by_readiness:
+            by_readiness[m["readiness"]] += 1
+    return {
+        "id": row["id"], "name": row["name"],
+        "purpose": row["purpose"] or "",
+        "owner_employee_id": row["owner_employee_id"],
+        "owner_name": owner["name"] if owner else None,
+        "active": bool(row["active"]),
+        "member_count": len(members),
+        "members_by_readiness": by_readiness,
+        "members": members,
+        "employee_notified": False,
+        "created_by": row["created_by"] or "",
+        "created_at": row["created_at"],
+        "updated_by": row["updated_by"] or "",
+        "updated_at": row["updated_at"] or "",
+    }
+
+
+def _p2m19_pool_fields(data, conn, partial=False, row=None):
+    values = {}
+    if not partial or "name" in data:
+        name = (data.get("name") or "").strip()
+        if not name:
+            return None, "a talent pool needs a name"
+        if len(name) > 200:
+            return None, "name must be 200 characters or fewer"
+        dup = conn.execute(
+            "SELECT id FROM erp_talent_pools WHERE lower(name) = ?",
+            (name.lower(),)).fetchone()
+        if dup and (not row or dup["id"] != row["id"]):
+            return None, "a talent pool with this name already exists"
+        values["name"] = name
+    if "purpose" in data:
+        purpose = (data.get("purpose") or "").strip()
+        if len(purpose) > 2000:
+            return None, "purpose must be 2000 characters or fewer"
+        values["purpose"] = purpose
+    if "owner_employee_id" in data:
+        oid = data.get("owner_employee_id")
+        if oid in (None, ""):
+            values["owner_employee_id"] = None
+        else:
+            emp = _hr_get_employee(conn, oid)
+            if not emp:
+                return None, "owner employee not found"
+            if not emp["active"]:
+                return None, "pool owner must be an active employee"
+            values["owner_employee_id"] = emp["id"]
+    if "active" in data:
+        if not isinstance(data.get("active"), bool):
+            return None, "active must be true or false"
+        values["active"] = 1 if data["active"] else 0
+    return values, None
+
+
+@app.get("/api/erp/hr/talent-pools")
+def hr_talent_pools_list():
+    """Admin: talent pools with members. Membership is
+    confidential planning data; employees are not notified."""
+    _, err = _require_erp_admin()
+    if err:
+        return err
+    conn = db()
+    rows = conn.execute(
+        "SELECT * FROM erp_talent_pools"
+        " ORDER BY active DESC, lower(name), id").fetchall()
+    out = [_p2m19_pool_payload(conn, r) for r in rows]
+    conn.close()
+    return jsonify(
+        pools=out,
+        note="Talent pool membership is confidential admin "
+             "planning data. Employees are not notified.")
+
+
+@app.post("/api/erp/hr/talent-pools")
+def hr_talent_pool_create():
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    conn = db()
+    fields, error = _p2m19_pool_fields(data, conn)
+    if error:
+        conn.close()
+        return jsonify(error=error), (409 if "already exists"
+                                      in error else 400)
+    now = _p2m19_now()
+    cur = conn.execute(
+        "INSERT INTO erp_talent_pools (name, purpose,"
+        " owner_employee_id, active, created_by, created_at,"
+        " updated_by, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (fields["name"], fields.get("purpose", ""),
+         fields.get("owner_employee_id"), fields.get("active", 1),
+         actor, now, actor, now))
+    pool_id = cur.lastrowid
+    _erp_staff_audit(conn, actor, "hr.talent_pool_created",
+                     "talent_pool", pool_id,
+                     "talent pool created: %s" % fields["name"])
+    conn.commit()
+    payload = _p2m19_pool_payload(
+        conn, _p2m19_pool_row(conn, pool_id))
+    conn.close()
+    return jsonify(payload), 201
+
+
+@app.get("/api/erp/hr/talent-pools/<int:pool_id>")
+def hr_talent_pool_get(pool_id):
+    _, err = _require_erp_admin()
+    if err:
+        return err
+    conn = db()
+    row = _p2m19_pool_row(conn, pool_id)
+    if not row:
+        conn.close()
+        return jsonify(error="talent pool not found"), 404
+    payload = _p2m19_pool_payload(conn, row)
+    conn.close()
+    return jsonify(payload)
+
+
+@app.post("/api/erp/hr/talent-pools/<int:pool_id>/update")
+def hr_talent_pool_update(pool_id):
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    conn = db()
+    row = _p2m19_pool_row(conn, pool_id)
+    if not row:
+        conn.close()
+        return jsonify(error="talent pool not found"), 404
+    fields, error = _p2m19_pool_fields(data, conn, partial=True,
+                                       row=row)
+    if error:
+        conn.close()
+        return jsonify(error=error), (409 if "already exists"
+                                      in error else 400)
+    if fields:
+        now = _p2m19_now()
+        sets = ["%s = ?" % k for k in fields]
+        args = list(fields.values())
+        sets += ["updated_by = ?", "updated_at = ?"]
+        args += [actor, now, pool_id]
+        conn.execute("UPDATE erp_talent_pools SET %s WHERE id = ?"
+                     % ", ".join(sets), args)
+        _erp_staff_audit(conn, actor, "hr.talent_pool_updated",
+                         "talent_pool", pool_id,
+                         "talent pool updated: %s" % row["name"])
+        conn.commit()
+    payload = _p2m19_pool_payload(
+        conn, _p2m19_pool_row(conn, pool_id))
+    conn.close()
+    return jsonify(payload)
+
+
+@app.delete("/api/erp/hr/talent-pools/<int:pool_id>")
+def hr_talent_pool_delete(pool_id):
+    """Delete a pool and its member rows. Employees are not
+    affected (and were never notified of membership)."""
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    conn = db()
+    row = _p2m19_pool_row(conn, pool_id)
+    if not row:
+        conn.close()
+        return jsonify(error="talent pool not found"), 404
+    conn.execute("DELETE FROM erp_talent_pool_members"
+                 " WHERE pool_id = ?", (pool_id,))
+    conn.execute("DELETE FROM erp_talent_pools WHERE id = ?",
+                 (pool_id,))
+    _erp_staff_audit(conn, actor, "hr.talent_pool_deleted",
+                     "talent_pool", pool_id,
+                     "talent pool deleted: %s" % row["name"])
+    conn.commit()
+    conn.close()
+    return jsonify(ok=True)
+
+
+@app.post("/api/erp/hr/talent-pools/<int:pool_id>/members")
+def hr_talent_pool_member_add(pool_id):
+    """Add a member (409 if already in the pool). The employee
+    is not notified."""
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    conn = db()
+    pool = _p2m19_pool_row(conn, pool_id)
+    if not pool:
+        conn.close()
+        return jsonify(error="talent pool not found"), 404
+    if not pool["active"]:
+        conn.close()
+        return jsonify(error="this talent pool is inactive --"
+                             " reactivate it before adding"
+                             " members"), 400
+    eid = data.get("employee_id")
+    if eid in (None, ""):
+        conn.close()
+        return jsonify(error="a pool member must name an"
+                             " employee"), 400
+    emp = _hr_get_employee(conn, eid)
+    if not emp:
+        conn.close()
+        return jsonify(error="employee not found"), 400
+    if not emp["active"]:
+        conn.close()
+        return jsonify(error="pool member must be an active"
+                             " employee"), 400
+    readiness = (data.get("readiness") or "developing").strip()
+    if readiness not in _P2M19_POOL_READINESS:
+        conn.close()
+        return jsonify(error="readiness must be one of: "
+                             + ", ".join(_P2M19_POOL_READINESS)), 400
+    notes = (data.get("notes") or "").strip()
+    if len(notes) > 5000:
+        conn.close()
+        return jsonify(error="notes must be 5000 characters or"
+                             " fewer"), 400
+    dup = conn.execute(
+        "SELECT id FROM erp_talent_pool_members"
+        " WHERE pool_id = ? AND employee_id = ?",
+        (pool_id, emp["id"])).fetchone()
+    if dup:
+        conn.close()
+        return jsonify(error="this employee is already a member"
+                             " of this pool"), 409
+    now = _p2m19_now()
+    cur = conn.execute(
+        "INSERT INTO erp_talent_pool_members (pool_id,"
+        " employee_id, readiness, notes, added_by, added_at,"
+        " created_by, created_at, updated_by, updated_at)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (pool_id, emp["id"], readiness, notes, actor, now,
+         actor, now, actor, now))
+    member_id = cur.lastrowid
+    _erp_staff_audit(conn, actor, "hr.talent_pool_member_added",
+                     "talent_pool", pool_id,
+                     "employee #%d added to talent pool %s"
+                     " (employee not notified)"
+                     % (emp["id"], pool["name"]))
+    conn.commit()
+    row = conn.execute(
+        "SELECT * FROM erp_talent_pool_members WHERE id = ?",
+        (member_id,)).fetchone()
+    payload = _p2m19_member_payload(conn, row)
+    conn.close()
+    return jsonify(payload), 201
+
+
+@app.post("/api/erp/hr/talent-pools/<int:pool_id>/members/"
+          "<int:member_id>/update")
+def hr_talent_pool_member_update(pool_id, member_id):
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    conn = db()
+    row = conn.execute(
+        "SELECT * FROM erp_talent_pool_members"
+        " WHERE id = ? AND pool_id = ?",
+        (member_id, pool_id)).fetchone()
+    if not row:
+        conn.close()
+        return jsonify(error="pool member not found"), 404
+    fields = {}
+    if "readiness" in data:
+        readiness = (data.get("readiness") or "").strip()
+        if readiness not in _P2M19_POOL_READINESS:
+            conn.close()
+            return jsonify(error="readiness must be one of: "
+                                 + ", ".join(
+                                     _P2M19_POOL_READINESS)), 400
+        fields["readiness"] = readiness
+    if "notes" in data:
+        notes = (data.get("notes") or "").strip()
+        if len(notes) > 5000:
+            conn.close()
+            return jsonify(error="notes must be 5000 characters"
+                                 " or fewer"), 400
+        fields["notes"] = notes
+    if fields:
+        now = _p2m19_now()
+        sets = ["%s = ?" % k for k in fields]
+        args = list(fields.values())
+        sets += ["updated_by = ?", "updated_at = ?"]
+        args += [actor, now, member_id]
+        conn.execute(
+            "UPDATE erp_talent_pool_members SET %s WHERE id = ?"
+            % ", ".join(sets), args)
+        _erp_staff_audit(conn, actor,
+                         "hr.talent_pool_member_updated",
+                         "talent_pool", pool_id,
+                         "pool member #%d updated" % member_id)
+        conn.commit()
+    row = conn.execute(
+        "SELECT * FROM erp_talent_pool_members WHERE id = ?",
+        (member_id,)).fetchone()
+    payload = _p2m19_member_payload(conn, row)
+    conn.close()
+    return jsonify(payload)
+
+
+@app.delete("/api/erp/hr/talent-pools/<int:pool_id>/members/"
+            "<int:member_id>")
+def hr_talent_pool_member_remove(pool_id, member_id):
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    conn = db()
+    row = conn.execute(
+        "SELECT * FROM erp_talent_pool_members"
+        " WHERE id = ? AND pool_id = ?",
+        (member_id, pool_id)).fetchone()
+    if not row:
+        conn.close()
+        return jsonify(error="pool member not found"), 404
+    conn.execute("DELETE FROM erp_talent_pool_members WHERE id = ?",
+                 (member_id,))
+    _erp_staff_audit(conn, actor, "hr.talent_pool_member_removed",
+                     "talent_pool", pool_id,
+                     "employee #%d removed from talent pool"
+                     % row["employee_id"])
+    conn.commit()
+    conn.close()
+    return jsonify(ok=True)
+
+
+def _p2m19_evidence(conn, employee_id):
+    """Readiness evidence facts for one employee. Every value is
+    read from an existing register or is null -- nothing is
+    computed into a potential score."""
+    emp = _hr_get_employee(conn, employee_id)
+    if not emp:
+        return None
+    review = conn.execute(
+        "SELECT r.id, r.rating, r.status, c.name AS cycle_name,"
+        " c.period AS cycle_period FROM erp_hr_reviews r"
+        " LEFT JOIN erp_hr_review_cycles c ON c.id = r.cycle_id"
+        " WHERE r.employee_id = ? AND r.rating IS NOT NULL"
+        " AND r.status IN ('submitted', 'acknowledged')"
+        " ORDER BY r.id DESC LIMIT 1", (employee_id,)).fetchone()
+    performance = None
+    if review:
+        performance = {
+            "rating": review["rating"], "review_id": review["id"],
+            "status": review["status"],
+            "cycle_name": review["cycle_name"] or "",
+            "cycle_period": review["cycle_period"] or "",
+        }
+    calib = conn.execute(
+        "SELECT e.calibrated_rating, e.original_rating,"
+        " s.name AS session_name FROM erp_calibration_entries e"
+        " LEFT JOIN erp_calibration_sessions s"
+        " ON s.id = e.session_id"
+        " WHERE e.employee_id = ?"
+        " AND e.calibrated_rating IS NOT NULL"
+        " ORDER BY e.id DESC LIMIT 1", (employee_id,)).fetchone()
+    calibration = None
+    if calib:
+        calibration = {
+            "calibrated_rating": calib["calibrated_rating"],
+            "original_rating": calib["original_rating"],
+            "session_name": calib["session_name"] or "",
+        }
+    # 360: availability of a released aggregate only. The
+    # aggregate itself is read in the 360 section, under its
+    # suppression rules; here we report whether one exists.
+    f360 = {"aggregate_available": False, "cycle_name": None,
+            "results_released": False, "response_count": None,
+            "note": "no submitted 360 feedback for this person"}
+    cycle = conn.execute(
+        "SELECT c.* FROM erp_360_cycles c"
+        " JOIN erp_360_requests q ON q.cycle_id = c.id"
+        " JOIN erp_360_responses r ON r.request_id = q.id"
+        " WHERE q.subject_employee_id = ?"
+        " AND q.status = 'submitted'"
+        " ORDER BY c.id DESC LIMIT 1", (employee_id,)).fetchone()
+    if cycle:
+        results = _f360_subject_results(conn, cycle, employee_id,
+                                        "admin")
+        overall = results["overall_others"]
+        available = bool(cycle["results_released"]
+                         and not overall.get("suppressed")
+                         and (overall.get("response_count") or 0) > 0)
+        f360 = {
+            "aggregate_available": available,
+            "cycle_name": cycle["name"],
+            "results_released": bool(cycle["results_released"]),
+            "response_count": overall.get("response_count"),
+            "note": ("released aggregate available in 360 reviews"
+                     if available else
+                     "submitted 360 feedback exists but no released"
+                     " aggregate is available (unreleased or"
+                     " suppressed)"),
+        }
+    learn_counts = {}
+    for r in conn.execute(
+            "SELECT status, COUNT(*) AS n"
+            " FROM erp_learning_assignments"
+            " WHERE employee_id = ? GROUP BY status",
+            (employee_id,)).fetchall():
+        learn_counts[r["status"]] = r["n"]
+    training_done = conn.execute(
+        "SELECT COUNT(*) AS n FROM erp_hr_training_completions"
+        " WHERE employee_id = ?", (employee_id,)).fetchone()["n"]
+    learning = {
+        "completed_assignments": learn_counts.get("completed", 0),
+        "open_assignments": (learn_counts.get("assigned", 0)
+                             + learn_counts.get("in_progress", 0)),
+        "training_completions": training_done,
+        "completed_total": (learn_counts.get("completed", 0)
+                            + training_done),
+    }
+    tenure_years = None
+    hire_date = (emp["hire_date"] or "").strip()
+    if hire_date:
+        try:
+            hired = datetime.strptime(hire_date, "%Y-%m-%d").date()
+            days = (datetime.now(timezone.utc).date()
+                    - hired).days
+            if days >= 0:
+                tenure_years = round(days / 365.25, 1)
+        except ValueError:
+            tenure_years = None
+    return {
+        "employee_id": emp["id"], "employee_name": emp["name"],
+        "employee_active": bool(emp["active"]),
+        "hire_date": hire_date or None,
+        "tenure_years": tenure_years,
+        "latest_performance_rating": performance,
+        "latest_calibrated_rating": calibration,
+        "feedback_360": f360,
+        "learning": learning,
+        "note": "Facts from existing registers only. No potential"
+                " score is computed; readiness, risk and impact"
+                " are separate admin assessments.",
+    }
+
+
+@app.get("/api/erp/hr/succession/<int:succession_id>/evidence")
+def hr_succession_evidence(succession_id):
+    """Admin: readiness evidence panel for one successor."""
+    _, err = _require_erp_admin()
+    if err:
+        return err
+    conn = db()
+    row = _hr_get_succession(conn, succession_id)
+    if not row:
+        conn.close()
+        return jsonify(error="succession plan not found"), 404
+    payload = _hr_succession_payload(conn, row)
+    evidence = _p2m19_evidence(conn, row["successor_employee_id"])
+    conn.close()
+    return jsonify(succession=payload, evidence=evidence)
+
+
+@app.post("/api/erp/hr/succession/positions/<int:position_id>/"
+          "critical")
+def hr_succession_position_critical(position_id):
+    """Admin: mark/unmark a position critical and assess impact
+    if vacant + incumbent risk of loss ('' = not assessed)."""
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    conn = db()
+    pos = _hr_position_row(conn, position_id)
+    if not pos:
+        conn.close()
+        return jsonify(error="position not found"), 404
+    fields = {}
+    if "is_critical" in data:
+        if not isinstance(data.get("is_critical"), bool):
+            conn.close()
+            return jsonify(error="is_critical must be true or"
+                                 " false"), 400
+        fields["is_critical"] = 1 if data["is_critical"] else 0
+    for key in ("critical_impact", "incumbent_risk_of_loss"):
+        if key in data:
+            value = (data.get(key) or "").strip()
+            if value not in _P2M19_LEVELS:
+                conn.close()
+                return jsonify(error="%s must be low, medium,"
+                                     " high or blank (not"
+                                     " assessed)" % key), 400
+            fields[key] = value
+    if not fields:
+        conn.close()
+        return jsonify(error="nothing to update: send"
+                             " is_critical, critical_impact"
+                             " and/or incumbent_risk_of_loss"), 400
+    now = _p2m19_now()
+    sets = ["%s = ?" % k for k in fields]
+    args = list(fields.values())
+    sets += ["updated_by = ?", "updated_at = ?"]
+    args += [actor, now, position_id]
+    conn.execute("UPDATE erp_hr_positions SET %s WHERE id = ?"
+                 % ", ".join(sets), args)
+    _erp_staff_audit(conn, actor, "hr.succession_critical_updated",
+                     "hr_position", position_id,
+                     "position #%d succession criticality updated"
+                     % position_id)
+    conn.commit()
+    payload = _hr_position_payload(
+        conn, _hr_position_row(conn, position_id))
+    conn.close()
+    return jsonify(payload)
+
+
+def _p2m19_bench(conn):
+    positions = conn.execute(
+        "SELECT * FROM erp_hr_positions"
+        " ORDER BY lower(title), id").fetchall()
+    bench = []
+    for pos in positions:
+        payload = _hr_position_payload(conn, pos)
+        succ_rows = conn.execute(
+            "SELECT * FROM erp_hr_succession WHERE position_id = ?"
+            " ORDER BY id", (pos["id"],)).fetchall()
+        successors = []
+        ready_now = 0
+        for srow in succ_rows:
+            sp = _hr_succession_payload(conn, srow)
+            sp["evidence"] = _p2m19_evidence(
+                conn, srow["successor_employee_id"])
+            successors.append(sp)
+            if (srow["readiness"] == "ready_now"
+                    and sp["successor_active"]):
+                ready_now += 1
+        bucket = "0" if ready_now == 0 else (
+            "1" if ready_now == 1 else "2+")
+        reasons = []
+        if payload["is_critical"] and ready_now == 0:
+            reasons.append("critical role with no ready-now"
+                           " successor (single point of failure)")
+        if (payload["is_critical"]
+                and payload["incumbent_risk_of_loss"] == "high"
+                and ready_now < 2):
+            reasons.append("incumbent risk of loss is high with"
+                           " fewer than two ready-now successors")
+        bench.append({
+            "position_id": pos["id"],
+            "position_title": pos["title"],
+            "role_title": payload["role_title"],
+            "incumbent": payload["holder"],
+            "is_critical": payload["is_critical"],
+            "critical_impact": payload["critical_impact"],
+            "incumbent_risk_of_loss":
+                payload["incumbent_risk_of_loss"],
+            "successors": successors,
+            "successor_count": len(successors),
+            "ready_now_count": ready_now,
+            "bench_bucket": bucket,
+            "single_point_of_failure": bool(
+                payload["is_critical"] and ready_now == 0),
+            "at_risk": bool(reasons),
+            "risk_reasons": reasons,
+        })
+    critical = [b for b in bench if b["is_critical"]]
+    buckets = {"0": 0, "1": 0, "2+": 0}
+    for b in critical:
+        buckets[b["bench_bucket"]] += 1
+    covered = sum(1 for b in critical if b["ready_now_count"] >= 1)
+    coverage = (round(covered * 100.0 / len(critical), 1)
+                if critical else None)
+    pools = [_p2m19_pool_payload(conn, r) for r in conn.execute(
+        "SELECT * FROM erp_talent_pools"
+        " ORDER BY active DESC, lower(name), id").fetchall()]
+    summary = {
+        "critical_positions": len(critical),
+        "critical_with_ready_now": covered,
+        "bench_coverage_pct": coverage,
+        "bench_buckets": buckets,
+        "single_point_of_failure_count": sum(
+            1 for b in critical if b["single_point_of_failure"]),
+        "roles_at_risk_count": sum(
+            1 for b in critical if b["at_risk"]),
+        "total_positions": len(bench),
+        "pools": [{
+            "id": p["id"], "name": p["name"],
+            "active": p["active"],
+            "member_count": p["member_count"],
+            "members_by_readiness": p["members_by_readiness"],
+        } for p in pools],
+        "pool_count": len(pools),
+        "active_pool_count": sum(1 for p in pools if p["active"]),
+        "pool_member_rows": sum(p["member_count"] for p in pools),
+        "unique_pool_members": len({
+            m["employee_id"] for p in pools for m in p["members"]}),
+        "note": ("Coverage counts critical positions only; a"
+                 " position is critical only when an admin marks"
+                 " it. Ready-now counts active successors only."
+                 if critical else
+                 "No position is marked critical yet, so bench"
+                 " coverage is not enough data -- mark critical"
+                 " positions to start measuring."),
+    }
+    return bench, summary
+
+
+@app.get("/api/erp/hr/succession/bench")
+def hr_succession_bench():
+    """Admin: bench strength per position + SPOF/at-risk lists
+    + summary (pool sizes, coverage, roles at risk)."""
+    _, err = _require_erp_admin()
+    if err:
+        return err
+    conn = db()
+    bench, summary = _p2m19_bench(conn)
+    conn.close()
+    return jsonify(
+        bench=bench,
+        single_points_of_failure=[
+            b for b in bench if b["single_point_of_failure"]],
+        roles_at_risk=[b for b in bench if b["at_risk"]],
+        summary=summary)
+
+
+@app.get("/api/erp/hr/succession/summary")
+def hr_succession_summary():
+    """Admin: pool sizes, bench coverage, roles at risk."""
+    _, err = _require_erp_admin()
+    if err:
+        return err
+    conn = db()
+    _bench, summary = _p2m19_bench(conn)
+    conn.close()
+    return jsonify(summary=summary)
 
 
 # Career paths (SOP 12.31, Nov 2026). Admin-only via
@@ -38166,18 +41090,138 @@ _HR_DOCUMENT_TYPES = (
     "Direct deposit form", "Offer letter", "NDA", "Training certificate",
     "Other",
 )
+# Phase 2 module 6 (SOP 12.67): personnel-file categories. The
+# category is the filing bucket; doc_type stays the free-text label
+# the admin typed. Legacy rows (category '') are mapped from
+# doc_type IN CODE below -- stored values are never rewritten.
+# Expiry suggestions are labelled suggestions only: no validity
+# period is hardcoded as fact (a food handler card's expiry is the
+# date printed on the card, entered by the admin).
+HR_DOCUMENT_CATEGORIES = (
+    ("offer_letter", "Offer letter",
+     "Expiry only if the letter itself shows one; otherwise leave blank."),
+    ("i9", "I-9",
+     "Expiry only if the document itself shows one; otherwise leave blank."),
+    ("w4", "W-4",
+     "Expiry only if the form itself shows one; otherwise leave blank."),
+    ("food_handler_card", "Food handler card",
+     "Suggestion: enter the expiry date printed on the card. The ERP"
+     " does not assume a validity period."),
+    ("certifications", "Certifications",
+     "Suggestion: enter the expiry date printed on the certificate,"
+     " if it has one; otherwise leave blank."),
+    ("performance", "Performance",
+     "Expiry only if the document itself shows one; otherwise leave blank."),
+    ("discipline", "Discipline",
+     "Expiry only if the document itself shows one; otherwise leave blank."),
+    ("benefits", "Benefits",
+     "Expiry only if the document itself shows one; otherwise leave blank."),
+    ("tax_forms", "Tax forms",
+     "Expiry only if the form itself shows one; otherwise leave blank."),
+    ("other", "Other",
+     "Expiry only if the document itself shows one; otherwise leave blank."),
+)
+_HR_DOC_CATEGORY_KEYS = tuple(c[0] for c in HR_DOCUMENT_CATEGORIES)
+_HR_DOC_CATEGORY_LABELS = {c[0]: c[1] for c in HR_DOCUMENT_CATEGORIES}
+# Legacy free-text doc_type -> category (normalised keys: lower-case,
+# punctuation/underscores folded to spaces). Anything unmapped files
+# as "other" -- shown as such, never guessed into a specific bucket.
+_HR_DOC_TYPE_CATEGORY = {
+    "offer letter": "offer_letter",
+    "i 9": "i9", "i9": "i9", "form i 9": "i9",
+    "w 4": "w4", "w4": "w4", "form w 4": "w4",
+    "food handler card": "food_handler_card",
+    "food handler certificate": "food_handler_card",
+    "food handler": "food_handler_card",
+    "training certificate": "certifications",
+    "certificate": "certifications", "certification": "certifications",
+    "certifications": "certifications",
+    "performance review": "performance", "performance": "performance",
+    "review": "performance",
+    "discipline": "discipline", "disciplinary": "discipline",
+    "written warning": "discipline", "warning": "discipline",
+    "benefits": "benefits", "benefit": "benefits",
+    "w 2": "tax_forms", "w2": "tax_forms", "tax form": "tax_forms",
+    "tax forms": "tax_forms",
+    "other": "other",
+}
+
+
+def _hr_document_category_presets():
+    return [{"key": k, "label": label, "expiry_suggestion": hint}
+            for k, label, hint in HR_DOCUMENT_CATEGORIES]
+
+
+def _hr_doc_normalise_type(doc_type):
+    text = (doc_type or "").strip().lower()
+    for ch in "-_/":
+        text = text.replace(ch, " ")
+    return " ".join(text.split())
+
+
+def _hr_document_effective_category(row):
+    """(category, source) for one document row/dict. source is
+    "stored" (the category column), "mapped" (legacy doc_type mapped
+    in code), or "default_other" (unmapped legacy type)."""
+    keys = row.keys()
+    stored = (row["category"] or "").strip() if "category" in keys else ""
+    if stored in _HR_DOC_CATEGORY_KEYS:
+        return stored, "stored"
+    mapped = _HR_DOC_TYPE_CATEGORY.get(
+        _hr_doc_normalise_type(row["doc_type"] if "doc_type" in keys else ""))
+    if mapped:
+        return mapped, "mapped"
+    return "other", "default_other"
+
+
+def _hr_food_handler_status(conn, employee_id, today=None):
+    """Food-handler card status for one employee, derived from the
+    personnel file (category food_handler_card, legacy doc_types
+    mapped in code). Honest states: "current" (a card whose entered
+    expiry is today or later), "expired" (dated cards only, all
+    past), "on_file_no_expiry" (a card is filed but no expiry was
+    entered, so currency cannot be shown), "none_on_file". Policy:
+    the card is required and must be carried on every shift."""
+    if today is None:
+        today = datetime.now(timezone.utc).date()
+    rows = conn.execute(
+        "SELECT * FROM erp_hr_documents WHERE employee_id = ? ORDER BY id",
+        (employee_id,)).fetchall()
+    cards = [r for r in rows
+             if _hr_document_effective_category(r)[0]
+             == "food_handler_card"]
+    dated = sorted((r["expiry_date"] or "") for r in cards
+                   if (r["expiry_date"] or "").strip())
+    latest = dated[-1] if dated else None
+    if latest and latest >= today.isoformat():
+        status, label = "current", "Current"
+    elif latest:
+        status, label = "expired", "Expired"
+    elif cards:
+        status, label = "on_file_no_expiry", "On file — expiry not recorded"
+    else:
+        status, label = "none_on_file", "None on file"
+    return {"status": status, "label": label,
+            "expires_on": latest, "card_count": len(cards)}
 
 
 def _hr_document_meta(row, employee_name=""):
-    """Metadata for one document -- NEVER includes the blob."""
+    """Metadata for one document -- NEVER includes the blob.
+    expires_on is the API name for the stored expiry_date column
+    (one date, two names -- never two columns to drift)."""
+    category, category_source = _hr_document_effective_category(row)
     return {"id": row["id"], "employee_id": row["employee_id"],
             "employee_name": employee_name,
+            "category": category,
+            "category_label": _HR_DOC_CATEGORY_LABELS[category],
+            "category_source": category_source,
             "doc_type": row["doc_type"] or "",
             "filename": row["filename"] or "",
             "mime_type": row["mime_type"] or "application/octet-stream",
             "size_bytes": row["size_bytes"],
             "received_date": row["received_date"] or "",
             "expiry_date": row["expiry_date"] or None,
+            "expires_on": row["expiry_date"] or None,
             "notes": row["notes"] or "",
             "uploaded_by": row["uploaded_by"] or "",
             "created_at": row["created_at"],
@@ -38186,24 +41230,58 @@ def _hr_document_meta(row, employee_name=""):
 
 
 def _hr_document_meta_fields(data, current=None):
-    """Validate doc_type / received_date / expiry_date / notes.
+    """Validate category / doc_type / received_date / expiry / notes.
     `current` is the existing row for updates (omitted fields keep
     their value); None for uploads (received_date required). Returns
-    the cleaned dict, or (error_response, status) on a bad value."""
+    the cleaned dict, or (error_response, status) on a bad value.
+
+    Category (SOP 12.67) is required on new uploads from the UI;
+    the API derives it from doc_type when a legacy caller omits it
+    (mapped in code, "other" when unmapped) so every stored row
+    carries a category. An explicitly blank or unknown category is
+    a 400. expires_on is accepted as an alias of expiry_date; the
+    two disagreeing is a 400."""
     if current is None:
         doc_type = (data.get("doc_type") or "").strip()
         received = (data.get("received_date") or "").strip()
-        expiry = data.get("expiry_date") or ""
         notes = (data.get("notes") or "").strip()
     else:
         doc_type = (data.get("doc_type", current["doc_type"]) or "").strip()
         received = (data.get("received_date",
                              current["received_date"]) or "").strip()
-        expiry = data.get("expiry_date", current["expiry_date"]) or ""
         notes = (data.get("notes", current["notes"]) or "").strip()
-    if not isinstance(expiry, str):
-        return jsonify(error="expiry_date must be YYYY-MM-DD"), 400
-    expiry = expiry.strip()
+    # Expiry: expires_on (new name) and expiry_date (stored name).
+    expiry = None
+    for key in ("expires_on", "expiry_date"):
+        if key in data:
+            value = data.get(key) or ""
+            if not isinstance(value, str):
+                return jsonify(error="expires_on must be YYYY-MM-DD"), 400
+            value = value.strip()
+            if expiry is not None and value != expiry:
+                return jsonify(
+                    error="expires_on and expiry_date disagree"), 400
+            expiry = value
+    if expiry is None:
+        expiry = "" if current is None else (current["expiry_date"] or "")
+    # Category.
+    if "category" in data:
+        category = data.get("category")
+        if not isinstance(category, str) or not category.strip():
+            return jsonify(error="category is required"), 400
+        category = category.strip()
+        if category not in _HR_DOC_CATEGORY_KEYS:
+            return jsonify(
+                error="category must be one of: "
+                      + ", ".join(_HR_DOC_CATEGORY_KEYS)), 400
+    elif current is not None and "doc_type" not in data:
+        category = _hr_document_effective_category(current)[0]
+    else:
+        # New upload from a legacy caller, or doc_type changed on
+        # update: derive from the (new) doc_type, never keep a stale
+        # bucket for a re-typed document.
+        category = _HR_DOC_TYPE_CATEGORY.get(
+            _hr_doc_normalise_type(doc_type), "other")
     if not doc_type or len(doc_type) > 100:
         return jsonify(error="doc_type must be 1-100 characters"), 400
     if not received:
@@ -38211,12 +41289,16 @@ def _hr_document_meta_fields(data, current=None):
     if not _hr_valid_hire_date(received):
         return jsonify(error="received_date must be YYYY-MM-DD"), 400
     if expiry and not _hr_valid_hire_date(expiry):
-        return jsonify(error="expiry_date must be YYYY-MM-DD"), 400
+        return jsonify(error="expires_on must be YYYY-MM-DD"), 400
+    if category == "food_handler_card" and not expiry:
+        return jsonify(
+            error="expires_on is required for a food handler card"
+                  " (enter the date printed on the card)"), 400
     if len(notes) > 5000:
         return jsonify(error="notes must be 5000 characters or fewer"), 400
-    return {"doc_type": doc_type, "received_date": received,
+    return {"category": category, "doc_type": doc_type,
+            "received_date": received,
             "expiry_date": expiry, "notes": notes}
-
 
 def _hr_get_document(conn, document_id):
     try:
@@ -38274,11 +41356,12 @@ def hr_upload_document(employee_id):
         conn.close()
         return jsonify(error="employee not found"), 404
     cur = conn.execute(
-        "INSERT INTO erp_hr_documents (employee_id, doc_type, filename,"
-        " mime_type, size_bytes, data_b64, received_date, expiry_date,"
-        " notes, uploaded_by, created_at, updated_by, updated_at)"
-        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        (employee_id, fields["doc_type"], filename, mime_type, len(decoded),
+        "INSERT INTO erp_hr_documents (employee_id, category, doc_type,"
+        " filename, mime_type, size_bytes, data_b64, received_date,"
+        " expiry_date, notes, uploaded_by, created_at, updated_by,"
+        " updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (employee_id, fields["category"], fields["doc_type"], filename,
+         mime_type, len(decoded),
          base64.b64encode(decoded).decode("ascii"), fields["received_date"],
          fields["expiry_date"], fields["notes"], actor, now, actor, now))
     _erp_staff_audit(conn, actor, "hr.document_uploaded", "hr_document",
@@ -38293,11 +41376,18 @@ def hr_upload_document(employee_id):
 
 @app.get("/api/erp/hr/employees/<int:employee_id>/documents")
 def hr_list_documents(employee_id):
-    """Metadata for one employee's HR documents, oldest first. The
-    blob is NEVER returned here."""
+    """Metadata for one employee's HR documents, oldest first,
+    optionally filtered with ?category=<key>. The blob is NEVER
+    returned here. category_counts covers ALL of the employee's
+    documents (before the filter) so the UI can label its filter."""
     _, err = _require_erp_admin()
     if err:
         return err
+    category = (request.args.get("category") or "").strip()
+    if category and category not in _HR_DOC_CATEGORY_KEYS:
+        return jsonify(
+            error="category must be one of: "
+                  + ", ".join(_HR_DOC_CATEGORY_KEYS)), 400
     conn = db()
     emp = _hr_get_employee(conn, employee_id)
     if not emp:
@@ -38306,10 +41396,18 @@ def hr_list_documents(employee_id):
     rows = conn.execute(
         "SELECT * FROM erp_hr_documents WHERE employee_id = ? ORDER BY id",
         (employee_id,)).fetchall()
+    food_handler = _hr_food_handler_status(conn, employee_id)
     conn.close()
-    return jsonify(documents=[_hr_document_meta(r, emp["name"])
-                              for r in rows])
-
+    docs = [_hr_document_meta(r, emp["name"]) for r in rows]
+    counts = {key: 0 for key in _HR_DOC_CATEGORY_KEYS}
+    for d in docs:
+        counts[d["category"]] += 1
+    if category:
+        docs = [d for d in docs if d["category"] == category]
+    return jsonify(documents=docs,
+                   categories=_hr_document_category_presets(),
+                   category_counts=counts,
+                   food_handler=food_handler)
 
 @app.get("/api/erp/hr/documents/<int:document_id>")
 def hr_get_document(document_id):
@@ -38376,17 +41474,18 @@ def hr_update_document(document_id):
     # no-op save records no version.
     _hr_doc_old = {k: row[k] for k in
                    ("doc_type", "received_date", "expiry_date", "notes")}
+    _hr_doc_old["category"] = _hr_document_effective_category(row)[0]
     if _hr_doc_old != fields:
         _hr_doc_snap = dict(_hr_doc_old)
         _hr_doc_snap["filename"] = row["filename"]
         _doc_version_snapshot(conn, "hr_document", document_id,
                               _hr_doc_snap, actor)
     conn.execute(
-        "UPDATE erp_hr_documents SET doc_type = ?, received_date = ?,"
-        " expiry_date = ?, notes = ?, updated_by = ?, updated_at = ?"
-        " WHERE id = ?",
-        (fields["doc_type"], fields["received_date"], fields["expiry_date"],
-         fields["notes"], actor, now, document_id))
+        "UPDATE erp_hr_documents SET category = ?, doc_type = ?,"
+        " received_date = ?, expiry_date = ?, notes = ?,"
+        " updated_by = ?, updated_at = ? WHERE id = ?",
+        (fields["category"], fields["doc_type"], fields["received_date"],
+         fields["expiry_date"], fields["notes"], actor, now, document_id))
     _erp_staff_audit(conn, actor, "hr.document_updated", "hr_document",
                      document_id, "%s (%s)" % (row["filename"],
                                                fields["doc_type"]))
@@ -38420,20 +41519,33 @@ def hr_delete_document(document_id):
 
 @app.get("/api/erp/hr/documents/expiring")
 def hr_expiring_documents():
-    """Documents expiring in the next 30 days, plus already-expired
-    ones flagged separately, sorted by expiry_date. Each item carries
-    days_until_expiry (negative when expired)."""
+    """Expiring-documents report (SOP 12.67): documents expiring
+    within ?days=N (default 30, 0-3650) plus already-expired ones,
+    sorted by expiry, with counts and the food-handler status of
+    every active employee. Each item carries days_until_expiry
+    (negative when expired)."""
     _, err = _require_erp_admin()
     if err:
         return err
+    raw_days = request.args.get("days")
+    if raw_days is None or raw_days == "":
+        days = 30
+    else:
+        try:
+            days = int(raw_days)
+        except (TypeError, ValueError):
+            return jsonify(error="days must be a whole number"), 400
+        if days < 0 or days > 3650:
+            return jsonify(error="days must be between 0 and 3650"), 400
     today = datetime.now(timezone.utc).date()
-    horizon = (today + timedelta(days=30)).isoformat()
+    horizon = (today + timedelta(days=days)).isoformat()
     conn = db()
     rows = conn.execute(
         "SELECT d.*, e.name AS employee_name FROM erp_hr_documents d"
         " JOIN erp_hr_employees e ON e.id = d.employee_id"
         " WHERE d.expiry_date <> '' AND d.expiry_date <= ?"
         " ORDER BY d.expiry_date, d.id", (horizon,)).fetchall()
+    food_handler = _hr_food_handler_report(conn, today)
     conn.close()
     expired = []
     expiring = []
@@ -38446,7 +41558,51 @@ def hr_expiring_documents():
             delta = 0
         item["days_until_expiry"] = delta
         (expired if delta < 0 else expiring).append(item)
-    return jsonify(expiring=expiring, expired=expired)
+    return jsonify(
+        expiring=expiring, expired=expired, window_days=days,
+        counts={"expiring": len(expiring), "expired": len(expired)},
+        categories=_hr_document_category_presets(),
+        food_handler=food_handler)
+
+
+def _hr_food_handler_report(conn, today=None):
+    """Per-active-employee food-handler status + counts (SOP 12.67).
+    Inactive employees are excluded: the card policy is about who
+    can work a shift."""
+    if today is None:
+        today = datetime.now(timezone.utc).date()
+    employees = conn.execute(
+        "SELECT id, name FROM erp_hr_employees WHERE active = 1"
+        " ORDER BY name, id").fetchall()
+    out = []
+    counts = {"current": 0, "expired": 0, "on_file_no_expiry": 0,
+              "none_on_file": 0}
+    for emp in employees:
+        status = _hr_food_handler_status(conn, emp["id"], today)
+        counts[status["status"]] += 1
+        out.append({"employee_id": emp["id"],
+                    "employee_name": emp["name"], **status})
+    return {"employees": out, "counts": counts,
+            "policy_note": "A food handler card is required and must"
+                           " be carried on every shift; a manager may"
+                           " ask to see it at any time."}
+
+
+@app.get("/api/erp/hr/documents/food-handler-status")
+def hr_food_handler_status():
+    """Food-handler card status per active employee (admin only)."""
+    _, err = _require_erp_admin()
+    if err:
+        return err
+    conn = db()
+    report = _hr_food_handler_report(conn)
+    conn.close()
+    return jsonify(food_handler=report)
+
+
+# Phase 2 module 6 pay-stub + W-2 endpoints live at the end of
+# this file, after Phase 2 module 4: they read paid pay-run
+# tables, so they sit outside this Wave B section.
 
 
 # ---------------- General file store (S3, SOP 10.16) ----------------
@@ -38987,6 +42143,17 @@ def hr_me():
         conn, "schedules", emp_id)
     documents, documents_available = _hr_me_optional_category(
         conn, "documents", emp_id)
+    # Phase 2 module 6 (SOP 12.67): own documents are metadata only
+    # in My HR -- the file blob never leaves through /me (downloads
+    # stay admin-only), and each row carries its personnel-file
+    # category + expires_on.
+    if documents_available:
+        _doc_keys = {"id", "employee_id", "doc_type", "filename",
+                     "mime_type", "size_bytes", "received_date",
+                     "expiry_date", "notes", "uploaded_by",
+                     "created_at", "updated_by", "updated_at"}
+        documents = [_hr_document_meta(d, emp["name"])
+                     for d in documents if _doc_keys <= set(d)]
     # Learning paths (SOP 12.28): the employee's own path progress,
     # read-only -- computed from their completions, server-side
     # filtered to their own employee row. No admin data leaks here.
@@ -39835,9 +43002,19 @@ def hr_feed_time_records_payrun():
     if clash:
         conn.close()
         return jsonify(error="employee %s %s already has a pay run overlapping this period" % (emp["first_name"], emp["last_name"])), 400
+    # P2M7: optional work_state override for this whole fed line
+    # (split feeds when hours were worked in more than one state).
+    ws_override = None
+    if data.get("work_state"):
+        ws_override, ws_error = _erp_validate_work_state(
+            data.get("work_state"))
+        if ws_error:
+            conn.close()
+            return jsonify(error=ws_error), 400
     ytd_before = _acct_payroll_ytd_cents(conn, emp["id"], tax_year)
-    calc, error = _acct_payroll_compute_line(conn, emp, gross, ytd_before,
-                                             tax_year)
+    calc, error = _acct_payroll_compute_line(
+        conn, emp, gross, ytd_before, tax_year,
+        work_state_override=ws_override)
     if error:
         conn.close()
         return jsonify(error=error), 400
@@ -39848,14 +43025,14 @@ def hr_feed_time_records_payrun():
             " status, gross_cents, federal_withheld_cents, ss_cents,"
             " medicare_cents, employer_tax_cents, employer_ss_cents,"
             " employer_medicare_cents, net_cents, journal_entry_id, approved_by,"
-            " approved_at, paid_at, created_at)"
+            " approved_at, paid_at, state_withheld_cents, created_at)"
             " VALUES (?, ?, ?, 'draft', ?, ?, ?, ?, ?, ?, ?, ?, NULL, '', NULL,"
-            " NULL, ?)",
+            " NULL, ?, ?)",
             (start, end, pay_date, calc["gross_cents"],
              calc["federal_cents"], calc["ss_cents"],
              calc["medicare_cents"], calc["employer_tax_cents"],
              calc["employer_ss_cents"], calc["employer_medicare_cents"],
-             calc["net_cents"], now))
+             calc["net_cents"], calc["state_cents"] or 0, now))
         run = conn.execute("SELECT * FROM erp_acct_payruns WHERE id = ?",
                            (cur.lastrowid,)).fetchone()
     else:
@@ -39866,11 +43043,13 @@ def hr_feed_time_records_payrun():
             " employer_tax_cents = employer_tax_cents + ?,"
             " employer_ss_cents = employer_ss_cents + ?,"
             " employer_medicare_cents = employer_medicare_cents + ?,"
-            " net_cents = net_cents + ? WHERE id = ?",
+            " net_cents = net_cents + ?,"
+            " state_withheld_cents = state_withheld_cents + ?"
+            " WHERE id = ?",
             (calc["gross_cents"], calc["federal_cents"], calc["ss_cents"],
              calc["medicare_cents"], calc["employer_tax_cents"],
              calc["employer_ss_cents"], calc["employer_medicare_cents"],
-             calc["net_cents"], run["id"]))
+             calc["net_cents"], calc["state_cents"] or 0, run["id"]))
         run = conn.execute("SELECT * FROM erp_acct_payruns WHERE id = ?",
                            (run["id"],)).fetchone()
     rec_ids = [r["id"] for r in rows]
@@ -39887,6 +43066,9 @@ def hr_feed_time_records_payrun():
         "federal_cents": calc["federal_cents"],
         "ss_cents": calc["ss_cents"],
         "medicare_cents": calc["medicare_cents"],
+        "work_state": calc["work_state"],
+        "state_cents": calc["state_cents"],
+        "state_withholding_status": calc["state_withholding_status"],
         "net_cents": calc["net_cents"],
         "ytd_gross_cents": ytd_before + gross,
         "source": "hr_event_time",
@@ -39897,13 +43079,18 @@ def hr_feed_time_records_payrun():
         "INSERT INTO erp_acct_payrun_lines (payrun_id, employee_id,"
         " hours, regular_hours, ot_hours, source, timeclock_ids,"
         " gross_cents, federal_cents, ss_cents, medicare_cents,"
-        " net_cents, pay_stub_json, created_at)"
-        " VALUES (?, ?, ?, ?, ?, 'hr_event_time', ?, ?, ?, ?, ?, ?, ?, ?)",
+        " net_cents, pay_stub_json, work_state, state_cents,"
+        " state_withholding_status, created_at)"
+        " VALUES (?, ?, ?, ?, ?, 'hr_event_time', ?, ?, ?, ?, ?, ?, ?,"
+        " ?, ?, ?, ?)",
         (run["id"], emp["id"], total_hours, regular, ot,
          json.dumps(rec_ids), calc["gross_cents"], calc["federal_cents"],
          calc["ss_cents"], calc["medicare_cents"], calc["net_cents"],
-         json.dumps(stub), now))
+         json.dumps(stub), calc["work_state"], calc["state_cents"],
+         calc["state_withholding_status"], now))
     line_id = cur.lastrowid
+    _garnishment_schedule_deduction(conn, actor, run["id"], line_id)
+    _ewa_schedule_deduction(conn, actor, run["id"], line_id)
     for rec_id in rec_ids:
         conn.execute(
             "UPDATE erp_hr_time_records SET payrun_line_id = ? WHERE id = ?",
@@ -43185,9 +46372,201 @@ def hr_submit_quiz_attempt(quiz_id):
 # (SOP 8.28): assigned_to must be an existing staff email, an empty
 # string clears it; assigning an open case moves it to assigned,
 # clearing the assignee of an assigned case moves it back to open.
-HR_HELP_CASE_CATEGORIES = ("pay", "benefits", "time off", "policy",
-                           "other")
-HR_HELP_CASE_STATUSES = ("open", "assigned", "answered", "closed")
+HR_HELP_CASE_CATEGORIES = ("pay", "benefits", "time off",
+                           "scheduling", "policy", "it", "other")
+HR_HELP_CASE_STATUSES = ("open", "assigned", "answered",
+                         "waiting_on_employee", "closed")
+# Phase 2 module 18 (SOP 12.81): HR service-delivery depth.
+# Categories keep the existing names (pay is the payroll
+# category; time off stays) and add scheduling + it. Priority is
+# new. SLA targets are admin-entered per category+priority in
+# erp_hr_sla_config; NO config row means NO SLA clock (sla null
+# in the payload), never an invented target. The suggestions
+# below are UI prefill only, labelled as suggestions, and are
+# never saved or applied until an admin saves them.
+_P2M18_PRIORITIES = ("low", "normal", "high", "urgent")
+_P2M18_SUGGESTIONS = {
+    "urgent": {"first_response_hours": 4, "resolution_hours": 24},
+    "high": {"first_response_hours": 8, "resolution_hours": 48},
+    "normal": {"first_response_hours": 24,
+               "resolution_hours": 120},
+    "low": {"first_response_hours": 48, "resolution_hours": 240},
+}
+
+
+def _p2m18_col(row, name, default=None):
+    try:
+        keys = row.keys()
+    except AttributeError:
+        return default
+    return row[name] if name in keys else default
+
+
+def _p2m18_add_business_hours(start_utc, hours, start_hour,
+                              end_hour, days):
+    """start + `hours` business hours. Business hours are local
+    (America/Los_Angeles, _LA_TZ): the admin-entered start/end
+    hour on the admin-entered ISO weekdays (Mon=1..Sun=7). Time
+    outside that window does not count; a start outside the
+    window begins counting at the next window opening."""
+    cursor = start_utc.astimezone(_LA_TZ)
+    remaining = float(hours) * 3600.0
+    for _ in range(3700):
+        if cursor.isoweekday() in days:
+            day_start = cursor.replace(hour=start_hour, minute=0,
+                                       second=0, microsecond=0)
+            day_end = cursor.replace(hour=0, minute=0, second=0,
+                                     microsecond=0) + timedelta(
+                                         hours=end_hour)
+            if cursor < day_start:
+                cursor = day_start
+            if cursor < day_end:
+                avail = (day_end - cursor).total_seconds()
+                if remaining <= avail:
+                    return (cursor + timedelta(
+                        seconds=remaining)).astimezone(timezone.utc)
+                remaining -= avail
+        cursor = (cursor.replace(hour=0, minute=0, second=0,
+                                 microsecond=0)
+                  + timedelta(days=1))
+    return None
+
+
+def _p2m18_sla_config_for(conn, category, priority):
+    try:
+        return conn.execute(
+            "SELECT * FROM erp_hr_sla_config WHERE category = ?"
+            " AND priority = ?", (category, priority)).fetchone()
+    except Exception:
+        return None
+
+
+def _p2m18_clock(created, due, actual, eff_now):
+    """One SLA clock: met / breached / at_risk / on_track.
+    At risk = unmet, unbreached, and within the last 25% of the
+    window. remaining_hours is due minus the effective now
+    (negative once overdue); null once the clock is met."""
+    if actual:
+        return {"state": "met" if actual <= due else "breached",
+                "due_at": due.isoformat(),
+                "actual_at": actual.isoformat(),
+                "remaining_hours": None}
+    remaining = (due - eff_now).total_seconds() / 3600.0
+    window = max((due - created).total_seconds() / 3600.0, 0.001)
+    if eff_now > due:
+        state = "breached"
+    elif remaining <= 0.25 * window:
+        state = "at_risk"
+    else:
+        state = "on_track"
+    return {"state": state, "due_at": due.isoformat(),
+            "actual_at": None,
+            "remaining_hours": round(remaining, 2)}
+
+
+def _p2m18_sla_for_case(conn, row, now=None):
+    """Computed SLA for one case, or None when no config row
+    matches its category+priority (unset = no clock, honest).
+    While waiting_on_employee the clock is paused: state is
+    judged as of waiting_since and the displayed due times move
+    out by the current pause; finished pauses shift the dues by
+    sla_paused_seconds."""
+    category = row["category"] or "other"
+    priority = _p2m18_col(row, "sla_priority") \
+        or _p2m18_col(row, "priority") or "normal"
+    cfg = _p2m18_sla_config_for(conn, category, priority)
+    if not cfg:
+        return None
+    created = _mkt_sla_parse_iso(row["created_at"])
+    if not created:
+        return None
+    now = now or datetime.now(timezone.utc)
+    paused = int(_p2m18_col(row, "sla_paused_seconds") or 0)
+    waiting_since = _mkt_sla_parse_iso(
+        _p2m18_col(row, "waiting_since") or "")
+    is_waiting = bool(waiting_since
+                      and row["status"] == "waiting_on_employee")
+    eff_now = waiting_since if is_waiting else now
+    shift = timedelta(seconds=paused)
+    days = set()
+    for part in (cfg["business_days"] or "").split(","):
+        part = part.strip()
+        if part.isdigit() and 1 <= int(part) <= 7:
+            days.add(int(part))
+    def due(hours):
+        if cfg["business_hours_only"] and days:
+            base = _p2m18_add_business_hours(
+                created, hours, cfg["business_start_hour"],
+                cfg["business_end_hour"], days)
+            if base is None:
+                return None
+        else:
+            base = created + timedelta(hours=float(hours))
+        return base + shift
+    first_due = due(cfg["first_response_hours"])
+    res_due = due(cfg["resolution_hours"])
+    if not first_due or not res_due:
+        return None
+    first_actual = _mkt_sla_parse_iso(
+        _p2m18_col(row, "first_response_at")
+        or row["answered_at"] or "")
+    res_actual = _mkt_sla_parse_iso(
+        _p2m18_col(row, "resolved_at") or row["closed_at"] or "")
+    first = _p2m18_clock(created, first_due, first_actual, eff_now)
+    resolution = _p2m18_clock(created, res_due, res_actual,
+                              eff_now)
+    for clock in (first, resolution):
+        if clock["actual_at"] is None and is_waiting:
+            clock["due_at"] = (
+                _mkt_sla_parse_iso(clock["due_at"])
+                + (now - waiting_since)).isoformat()
+    states = (first["state"], resolution["state"])
+    if "breached" in states:
+        overall = "breached"
+    elif states == ("met", "met"):
+        overall = "met"
+    elif "at_risk" in states:
+        overall = "at_risk"
+    else:
+        overall = "on_track"
+    return {
+        "config_id": cfg["id"], "category": category,
+        "priority": priority,
+        "first_response_hours": cfg["first_response_hours"],
+        "resolution_hours": cfg["resolution_hours"],
+        "business_hours_only": bool(cfg["business_hours_only"]),
+        "business_start_hour": cfg["business_start_hour"],
+        "business_end_hour": cfg["business_end_hour"],
+        "business_days": sorted(days),
+        "paused": is_waiting,
+        "paused_seconds": paused,
+        "state": overall,
+        "first_response": first,
+        "resolution": resolution,
+    }
+
+
+def _p2m18_config_payload(row):
+    return {
+        "id": row["id"], "category": row["category"],
+        "priority": row["priority"],
+        "first_response_hours": row["first_response_hours"],
+        "resolution_hours": row["resolution_hours"],
+        "business_hours_only": bool(row["business_hours_only"]),
+        "business_start_hour": row["business_start_hour"],
+        "business_end_hour": row["business_end_hour"],
+        "business_days": [int(x) for x in
+                          (row["business_days"] or "").split(",")
+                          if x.strip().isdigit()],
+        "escalate_to": row["escalate_to"] or "",
+        "escalate_to_employee_id":
+            row["escalate_to_employee_id"],
+        "escalate_priority": row["escalate_priority"] or "",
+        "created_by": row["created_by"] or "",
+        "created_at": row["created_at"],
+        "updated_by": row["updated_by"] or "",
+        "updated_at": row["updated_at"] or "",
+    }
 
 
 def _hr_get_help_case(conn, case_id):
@@ -43208,6 +46587,10 @@ def _hr_help_case_payload(conn, row):
             (row["assigned_to"],)).fetchone()
         if srow:
             assigned_name = srow["name"] or ""
+    assigned_emp = None
+    _aeid = _p2m18_col(row, "assigned_employee_id")
+    if _aeid:
+        assigned_emp = _hr_get_employee(conn, _aeid)
     return {
         "id": row["id"], "employee_id": row["employee_id"],
         "employee_name": (emp["name"] if emp else ""),
@@ -43226,6 +46609,21 @@ def _hr_help_case_payload(conn, row):
         "created_at": row["created_at"],
         "updated_by": row["updated_by"] or "",
         "updated_at": row["updated_at"] or "",
+        "priority": _p2m18_col(row, "priority") or "normal",
+        "sla_priority": _p2m18_col(row, "sla_priority")
+            or _p2m18_col(row, "priority") or "normal",
+        "assigned_employee_id": _aeid,
+        "assigned_employee_name":
+            (assigned_emp["name"] if assigned_emp else ""),
+        "first_response_at":
+            _p2m18_col(row, "first_response_at")
+            or row["answered_at"] or "",
+        "resolved_at": _p2m18_col(row, "resolved_at")
+            or row["closed_at"] or "",
+        "waiting_since": _p2m18_col(row, "waiting_since") or "",
+        "escalation_level":
+            int(_p2m18_col(row, "escalation_level") or 0),
+        "sla": _p2m18_sla_for_case(conn, row),
     }
 
 
@@ -43244,9 +46642,12 @@ def _hr_help_case_fields(data, conn):
     category = (data.get("category") or "other").strip().lower()
     if category not in HR_HELP_CASE_CATEGORIES:
         return None, ("category must be pay, benefits, time off,"
-                      " policy, or other")
+                      " scheduling, policy, it, or other")
+    priority = (data.get("priority") or "normal").strip().lower()
+    if priority not in _P2M18_PRIORITIES:
+        return None, "priority must be low, normal, high, or urgent"
     return {"subject": subject, "question": question,
-            "category": category}, None
+            "category": category, "priority": priority}, None
 
 
 @app.get("/api/erp/hr/help-cases")
@@ -43259,11 +46660,18 @@ def hr_list_help_cases():
         return err
     status = (request.args.get("status") or "").strip()
     category = (request.args.get("category") or "").strip().lower()
+    priority = (request.args.get("priority") or "").strip().lower()
+    sla_state = (request.args.get("sla_state") or "").strip().lower()
     q = (request.args.get("q") or "").strip().lower()
     if status and status not in HR_HELP_CASE_STATUSES:
         return jsonify(error="unknown status"), 400
     if category and category not in HR_HELP_CASE_CATEGORIES:
         return jsonify(error="unknown category"), 400
+    if priority and priority not in _P2M18_PRIORITIES:
+        return jsonify(error="unknown priority"), 400
+    if sla_state and sla_state not in ("on_track", "at_risk",
+                                       "breached", "met", "none"):
+        return jsonify(error="unknown sla_state"), 400
     conn = db()
     rows = conn.execute(
         "SELECT * FROM erp_hr_help_cases ORDER BY id DESC").fetchall()
@@ -43273,7 +46681,14 @@ def hr_list_help_cases():
             continue
         if category and (r["category"] or "other") != category:
             continue
+        if priority and ((_p2m18_col(r, "priority") or "normal")
+                         != priority):
+            continue
         d = _hr_help_case_payload(conn, r)
+        if sla_state:
+            _st = d["sla"]["state"] if d["sla"] else "none"
+            if _st != sla_state:
+                continue
         if q and q not in d["subject"].lower() \
                 and q not in d["question"].lower() \
                 and q not in d["employee_name"].lower():
@@ -43351,13 +46766,16 @@ def hr_create_help_case():
     now = datetime.now(timezone.utc).isoformat()
     cur = conn.execute(
         "INSERT INTO erp_hr_help_cases (employee_id, subject,"
-        " question, category, status, assigned_to, answer,"
-        " answered_by, answered_at, closed_by, closed_at,"
+        " question, category, priority, sla_priority, status,"
+        " assigned_to,"
+        " answer, answered_by, answered_at, closed_by, closed_at,"
         " created_by, created_at, updated_by, updated_at)"
-        " VALUES (?, ?, ?, ?, 'open', '', '', '', '', '', '',"
+        " VALUES (?, ?, ?, ?, ?, ?, 'open', '', '', '', '', '',"
+        " '',"
         " ?, ?, ?, ?)",
         (employee_id, fields["subject"], fields["question"],
-         fields["category"], actor, now, actor, now))
+         fields["category"], fields["priority"],
+         fields["priority"], actor, now, actor, now))
     case_id = cur.lastrowid
     _erp_staff_audit(conn, actor, "hr.help_case_created",
                      "hr_help_case", case_id,
@@ -43404,7 +46822,8 @@ def hr_assign_help_case(case_id):
     if err:
         return err
     data = request.get_json(force=True) or {}
-    if "assigned_to" not in data:
+    if "assigned_to" not in data \
+            and "assigned_employee_id" not in data:
         return jsonify(error="assigned_to is required"), 400
     assigned_to = (data.get("assigned_to") or "").strip()
     conn = db()
@@ -43424,16 +46843,38 @@ def hr_assign_help_case(case_id):
             return jsonify(error="assigned_to must be an existing"
                            " staff email"), 400
         assigned_to = srow["email"]
+    assigned_emp_id = _p2m18_col(row, "assigned_employee_id")
+    if "assigned_employee_id" in data:
+        raw_emp = data.get("assigned_employee_id")
+        if raw_emp in (None, ""):
+            assigned_emp_id = None
+        else:
+            emp = _hr_get_employee(conn, raw_emp)
+            if not emp:
+                conn.close()
+                return jsonify(error="assigned employee not"
+                               " found"), 404
+            assigned_emp_id = emp["id"]
+            if not assigned_to and emp["email"]:
+                srow = conn.execute(
+                    "SELECT email FROM staff"
+                    " WHERE LOWER(email) = LOWER(?)",
+                    (emp["email"],)).fetchone()
+                if srow:
+                    assigned_to = srow["email"]
     now = datetime.now(timezone.utc).isoformat()
     status = row["status"]
-    if assigned_to and status == "open":
+    if (assigned_to or assigned_emp_id) and status == "open":
         status = "assigned"
-    elif not assigned_to and status == "assigned":
+    elif not assigned_to and not assigned_emp_id \
+            and status == "assigned":
         status = "open"
     conn.execute(
-        "UPDATE erp_hr_help_cases SET assigned_to = ?, status = ?,"
+        "UPDATE erp_hr_help_cases SET assigned_to = ?,"
+        " assigned_employee_id = ?, status = ?,"
         " updated_by = ?, updated_at = ? WHERE id = ?",
-        (assigned_to, status, actor, now, case_id))
+        (assigned_to, assigned_emp_id, status, actor, now,
+         case_id))
     _erp_staff_audit(conn, actor, "hr.help_case_assigned",
                      "hr_help_case", case_id,
                      "help case #%d assigned to %s"
@@ -43470,12 +46911,22 @@ def hr_answer_help_case(case_id):
     if row["status"] == "closed":
         conn.close()
         return jsonify(error="a closed case cannot be answered"), 400
-    now = datetime.now(timezone.utc).isoformat()
+    now_dt = datetime.now(timezone.utc)
+    now = now_dt.isoformat()
+    _paused = int(_p2m18_col(row, "sla_paused_seconds") or 0)
+    _waiting = _mkt_sla_parse_iso(
+        _p2m18_col(row, "waiting_since") or "")
+    if _waiting and row["status"] == "waiting_on_employee":
+        _paused += max(int((now_dt - _waiting).total_seconds()), 0)
+    _first = _p2m18_col(row, "first_response_at") or now
     conn.execute(
         "UPDATE erp_hr_help_cases SET answer = ?, answered_by = ?,"
-        " answered_at = ?, status = 'answered', updated_by = ?,"
+        " answered_at = ?, first_response_at = ?,"
+        " waiting_since = '', sla_paused_seconds = ?,"
+        " status = 'answered', updated_by = ?,"
         " updated_at = ? WHERE id = ?",
-        (answer, actor, now, actor, now, case_id))
+        (answer, actor, now, _first, _paused, actor, now,
+         case_id))
     _erp_staff_audit(conn, actor, "hr.help_case_answered",
                      "hr_help_case", case_id,
                      "help case #%d answered" % case_id)
@@ -43503,12 +46954,19 @@ def hr_close_help_case(case_id):
     if row["status"] == "closed":
         conn.close()
         return jsonify(error="case is already closed"), 400
-    now = datetime.now(timezone.utc).isoformat()
+    now_dt = datetime.now(timezone.utc)
+    now = now_dt.isoformat()
+    _paused = int(_p2m18_col(row, "sla_paused_seconds") or 0)
+    _waiting = _mkt_sla_parse_iso(
+        _p2m18_col(row, "waiting_since") or "")
+    if _waiting and row["status"] == "waiting_on_employee":
+        _paused += max(int((now_dt - _waiting).total_seconds()), 0)
     conn.execute(
         "UPDATE erp_hr_help_cases SET status = 'closed',"
-        " closed_by = ?, closed_at = ?, updated_by = ?,"
-        " updated_at = ? WHERE id = ?",
-        (actor, now, actor, now, case_id))
+        " closed_by = ?, closed_at = ?, resolved_at = ?,"
+        " waiting_since = '', sla_paused_seconds = ?,"
+        " updated_by = ?, updated_at = ? WHERE id = ?",
+        (actor, now, now, _paused, actor, now, case_id))
     _erp_staff_audit(conn, actor, "hr.help_case_closed",
                      "hr_help_case", case_id,
                      "help case #%d closed" % case_id)
@@ -43538,6 +46996,9 @@ def hr_delete_help_case(case_id):
         conn.close()
         return jsonify(error="a closed case is history and cannot"
                        " be deleted"), 409
+    conn.execute(
+        "DELETE FROM erp_hr_ticket_escalations"
+        " WHERE ticket_id = ?", (case_id,))
     conn.execute("DELETE FROM erp_hr_help_cases WHERE id = ?",
                  (case_id,))
     _erp_staff_audit(conn, actor, "hr.help_case_deleted",
@@ -43546,6 +47007,690 @@ def hr_delete_help_case(case_id):
     conn.commit()
     conn.close()
     return jsonify(ok=True)
+
+
+# ---- Phase 2 module 18: HR SLA config, triage, pause,
+# escalation, metrics (SOP 12.81). All admin-only. There is no
+# cron: auto-escalation happens only inside the explicit
+# escalation-check run an admin starts, and every escalation
+# (manual or auto) is an audited history row. ----
+
+def _p2m18_hours_value(data, field):
+    raw = data.get(field)
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None, "%s must be a number of hours above 0" % field
+    if raw <= 0 or raw > 2160:
+        return None, ("%s must be above 0 and at most 2160"
+                      % field)
+    return float(raw), None
+
+
+@app.get("/api/erp/hr/help-cases/sla-config")
+def hr_help_sla_config_list():
+    """Admin: saved SLA targets plus labelled suggestions.
+    Suggestions are prefill only -- nothing is saved or applied
+    until an admin posts a config row."""
+    _, err = _require_erp_admin()
+    if err:
+        return err
+    conn = db()
+    rows = conn.execute(
+        "SELECT * FROM erp_hr_sla_config"
+        " ORDER BY category, priority").fetchall()
+    out = [_p2m18_config_payload(r) for r in rows]
+    conn.close()
+    return jsonify(configs=out,
+                   categories=list(HR_HELP_CASE_CATEGORIES),
+                   priorities=list(_P2M18_PRIORITIES),
+                   suggestions=_P2M18_SUGGESTIONS,
+                   suggestions_note="Suggested starting points"
+                   " only -- not saved, not in force, and no SLA"
+                   " clock runs for a category+priority until an"
+                   " admin saves a row here.")
+
+
+@app.post("/api/erp/hr/help-cases/sla-config")
+def hr_help_sla_config_save():
+    """Admin: create or update the SLA target for one
+    category+priority (upsert)."""
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    category = (data.get("category") or "").strip().lower()
+    priority = (data.get("priority") or "").strip().lower()
+    if category not in HR_HELP_CASE_CATEGORIES:
+        return jsonify(error="unknown category"), 400
+    if priority not in _P2M18_PRIORITIES:
+        return jsonify(error="unknown priority"), 400
+    first_h, verr = _p2m18_hours_value(data,
+                                       "first_response_hours")
+    if verr:
+        return jsonify(error=verr), 400
+    res_h, verr = _p2m18_hours_value(data, "resolution_hours")
+    if verr:
+        return jsonify(error=verr), 400
+    if res_h < first_h:
+        return jsonify(error="resolution_hours must be at least"
+                       " first_response_hours"), 400
+    business_only = 1 if data.get("business_hours_only") else 0
+    start_h = data.get("business_start_hour", 9)
+    end_h = data.get("business_end_hour", 17)
+    if isinstance(start_h, bool) or not isinstance(start_h, int) \
+            or isinstance(end_h, bool) \
+            or not isinstance(end_h, int) \
+            or not (0 <= start_h < end_h <= 24):
+        return jsonify(error="business hours must be whole hours"
+                       " with start before end (0-24)"), 400
+    days_raw = data.get("business_days", [1, 2, 3, 4, 5])
+    if not isinstance(days_raw, list) or not days_raw or any(
+            isinstance(d, bool) or not isinstance(d, int)
+            or d < 1 or d > 7 for d in days_raw):
+        return jsonify(error="business_days must be a non-empty"
+                       " list of weekdays 1 (Mon) to 7 (Sun)"), 400
+    days = ",".join(str(d) for d in sorted(set(days_raw)))
+    escalate_priority = (data.get("escalate_priority")
+                         or "").strip().lower()
+    if escalate_priority and escalate_priority not in _P2M18_PRIORITIES:
+        return jsonify(error="unknown escalate_priority"), 400
+    escalate_to = (data.get("escalate_to") or "").strip()
+    conn = db()
+    if escalate_to:
+        srow = conn.execute(
+            "SELECT email FROM staff WHERE LOWER(email) = LOWER(?)",
+            (escalate_to,)).fetchone()
+        if not srow:
+            conn.close()
+            return jsonify(error="escalate_to must be an existing"
+                           " staff email"), 400
+        escalate_to = srow["email"]
+    escalate_emp_id = data.get("escalate_to_employee_id")
+    if escalate_emp_id in (None, ""):
+        escalate_emp_id = None
+    else:
+        emp = _hr_get_employee(conn, escalate_emp_id)
+        if not emp:
+            conn.close()
+            return jsonify(error="escalation employee not"
+                           " found"), 404
+        escalate_emp_id = emp["id"]
+        if not escalate_to and emp["email"]:
+            srow = conn.execute(
+                "SELECT email FROM staff"
+                " WHERE LOWER(email) = LOWER(?)",
+                (emp["email"],)).fetchone()
+            if srow:
+                escalate_to = srow["email"]
+    now = datetime.now(timezone.utc).isoformat()
+    existing = _p2m18_sla_config_for(conn, category, priority)
+    if existing:
+        conn.execute(
+            "UPDATE erp_hr_sla_config SET first_response_hours = ?,"
+            " resolution_hours = ?, business_hours_only = ?,"
+            " business_start_hour = ?, business_end_hour = ?,"
+            " business_days = ?, escalate_to = ?,"
+            " escalate_to_employee_id = ?, escalate_priority = ?,"
+            " updated_by = ?, updated_at = ? WHERE id = ?",
+            (first_h, res_h, business_only, start_h, end_h, days,
+             escalate_to, escalate_emp_id, escalate_priority,
+             actor, now, existing["id"]))
+        cfg_id = existing["id"]
+    else:
+        cur = conn.execute(
+            "INSERT INTO erp_hr_sla_config (category, priority,"
+            " first_response_hours, resolution_hours,"
+            " business_hours_only, business_start_hour,"
+            " business_end_hour, business_days, escalate_to,"
+            " escalate_to_employee_id, escalate_priority,"
+            " created_by, created_at, updated_by, updated_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (category, priority, first_h, res_h, business_only,
+             start_h, end_h, days, escalate_to, escalate_emp_id,
+             escalate_priority, actor, now, actor, now))
+        cfg_id = cur.lastrowid
+    _erp_staff_audit(
+        conn, actor, "hr.help_sla_config_saved", "hr_sla_config",
+        cfg_id, "SLA target %s/%s: first %sh, resolution %sh%s"
+        % (category, priority, first_h, res_h,
+           ", business hours" if business_only else ""))
+    conn.commit()
+    row = conn.execute("SELECT * FROM erp_hr_sla_config"
+                       " WHERE id = ?", (cfg_id,)).fetchone()
+    out = _p2m18_config_payload(row)
+    conn.close()
+    return jsonify(out)
+
+
+@app.delete("/api/erp/hr/help-cases/sla-config/<int:config_id>")
+def hr_help_sla_config_delete(config_id):
+    """Admin: remove one SLA target. Cases of that
+    category+priority simply have no SLA clock afterwards."""
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    conn = db()
+    row = conn.execute("SELECT * FROM erp_hr_sla_config"
+                       " WHERE id = ?", (config_id,)).fetchone()
+    if not row:
+        conn.close()
+        return jsonify(error="SLA config not found"), 404
+    conn.execute("DELETE FROM erp_hr_sla_config WHERE id = ?",
+                 (config_id,))
+    _erp_staff_audit(conn, actor, "hr.help_sla_config_deleted",
+                     "hr_sla_config", config_id,
+                     "SLA target %s/%s removed"
+                     % (row["category"], row["priority"]))
+    conn.commit()
+    conn.close()
+    return jsonify(ok=True)
+
+
+@app.post("/api/erp/hr/help-cases/<int:case_id>/triage")
+def hr_triage_help_case(case_id):
+    """Admin: change category and/or priority on an open case.
+    Changing either re-points the case at that category+priority
+    SLA config (if one exists) from its original created_at --
+    the clock does not restart."""
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    if "category" not in data and "priority" not in data:
+        return jsonify(error="category or priority is"
+                       " required"), 400
+    conn = db()
+    row = _hr_get_help_case(conn, case_id)
+    if not row:
+        conn.close()
+        return jsonify(error="help case not found"), 404
+    if row["status"] == "closed":
+        conn.close()
+        return jsonify(error="a closed case cannot be"
+                       " triaged"), 400
+    category = row["category"] or "other"
+    priority = _p2m18_col(row, "priority") or "normal"
+    if "category" in data:
+        category = (data.get("category") or "").strip().lower()
+        if category not in HR_HELP_CASE_CATEGORIES:
+            conn.close()
+            return jsonify(error="unknown category"), 400
+    if "priority" in data:
+        priority = (data.get("priority") or "").strip().lower()
+        if priority not in _P2M18_PRIORITIES:
+            conn.close()
+            return jsonify(error="unknown priority"), 400
+    now = datetime.now(timezone.utc).isoformat()
+    conn.execute(
+        "UPDATE erp_hr_help_cases SET category = ?, priority = ?,"
+        " sla_priority = ?, updated_by = ?, updated_at = ?"
+        " WHERE id = ?",
+        (category, priority, priority, actor, now, case_id))
+    _erp_staff_audit(conn, actor, "hr.help_case_triaged",
+                     "hr_help_case", case_id,
+                     "help case #%d triaged to %s/%s"
+                     % (case_id, category, priority))
+    conn.commit()
+    out = _hr_help_case_payload(conn, _hr_get_help_case(conn,
+                                                        case_id))
+    conn.close()
+    return jsonify(out)
+
+
+@app.post("/api/erp/hr/help-cases/<int:case_id>/wait")
+def hr_wait_help_case(case_id):
+    """Admin: pause/resume the SLA clock. waiting=true moves an
+    open/assigned/answered case to waiting_on_employee;
+    waiting=false resumes it (answered if it has an answer,
+    else assigned/open by assignee) and banks the paused time."""
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    if not isinstance(data.get("waiting"), bool):
+        return jsonify(error="waiting (true/false) is"
+                       " required"), 400
+    conn = db()
+    row = _hr_get_help_case(conn, case_id)
+    if not row:
+        conn.close()
+        return jsonify(error="help case not found"), 404
+    if row["status"] == "closed":
+        conn.close()
+        return jsonify(error="a closed case cannot wait"), 400
+    now_dt = datetime.now(timezone.utc)
+    now = now_dt.isoformat()
+    if data["waiting"]:
+        if row["status"] == "waiting_on_employee":
+            conn.close()
+            return jsonify(error="case is already waiting on"
+                           " the employee"), 400
+        conn.execute(
+            "UPDATE erp_hr_help_cases"
+            " SET status = 'waiting_on_employee',"
+            " waiting_since = ?, updated_by = ?, updated_at = ?"
+            " WHERE id = ?", (now, actor, now, case_id))
+        action = "hr.help_case_waiting"
+        detail = "help case #%d waiting on employee (SLA paused)" \
+            % case_id
+    else:
+        if row["status"] != "waiting_on_employee":
+            conn.close()
+            return jsonify(error="case is not waiting on the"
+                           " employee"), 400
+        waiting = _mkt_sla_parse_iso(
+            _p2m18_col(row, "waiting_since") or "")
+        paused = int(_p2m18_col(row, "sla_paused_seconds") or 0)
+        if waiting:
+            paused += max(int((now_dt - waiting).total_seconds()),
+                          0)
+        if row["answer"]:
+            status = "answered"
+        elif row["assigned_to"] or _p2m18_col(
+                row, "assigned_employee_id"):
+            status = "assigned"
+        else:
+            status = "open"
+        conn.execute(
+            "UPDATE erp_hr_help_cases SET status = ?,"
+            " waiting_since = '', sla_paused_seconds = ?,"
+            " updated_by = ?, updated_at = ? WHERE id = ?",
+            (status, paused, actor, now, case_id))
+        action = "hr.help_case_resumed"
+        detail = "help case #%d resumed (SLA clock running)" \
+            % case_id
+    _erp_staff_audit(conn, actor, action, "hr_help_case",
+                     case_id, detail)
+    conn.commit()
+    out = _hr_help_case_payload(conn, _hr_get_help_case(conn,
+                                                        case_id))
+    conn.close()
+    return jsonify(out)
+
+
+def _p2m18_next_priority(priority):
+    idx = _P2M18_PRIORITIES.index(priority) \
+        if priority in _P2M18_PRIORITIES else 1
+    return _P2M18_PRIORITIES[min(idx + 1,
+                                 len(_P2M18_PRIORITIES) - 1)]
+
+
+def _p2m18_escalate(conn, row, actor, reason, target_email,
+                    target_emp_id, note, breach_key="",
+                    wanted_priority=""):
+    """Escalate one case: history row + reassign (when a target
+    is known) + raise priority (config escalate_priority when it
+    is higher, else one step up, capped at urgent; an explicit
+    wanted_priority wins). Caller commits. Returns a summary."""
+    case_id = row["id"]
+    category = row["category"] or "other"
+    from_priority = _p2m18_col(row, "priority") or "normal"
+    cfg = _p2m18_sla_config_for(conn, category, from_priority)
+    if wanted_priority:
+        to_priority = wanted_priority
+    elif cfg and cfg["escalate_priority"] and \
+            _P2M18_PRIORITIES.index(cfg["escalate_priority"]) > \
+            _P2M18_PRIORITIES.index(from_priority):
+        to_priority = cfg["escalate_priority"]
+    else:
+        to_priority = _p2m18_next_priority(from_priority)
+    if not target_email and cfg:
+        target_email = cfg["escalate_to"] or ""
+    if not target_emp_id and cfg:
+        target_emp_id = cfg["escalate_to_employee_id"]
+    if target_emp_id and not target_email:
+        emp = _hr_get_employee(conn, target_emp_id)
+        if emp and emp["email"]:
+            srow = conn.execute(
+                "SELECT email FROM staff"
+                " WHERE LOWER(email) = LOWER(?)",
+                (emp["email"],)).fetchone()
+            if srow:
+                target_email = srow["email"]
+    level = int(conn.execute(
+        "SELECT COUNT(*) AS n FROM erp_hr_ticket_escalations"
+        " WHERE ticket_id = ?", (case_id,)).fetchone()["n"]) + 1
+    now = datetime.now(timezone.utc).isoformat()
+    cur = conn.execute(
+        "INSERT INTO erp_hr_ticket_escalations (ticket_id, level,"
+        " escalated_to, escalated_to_employee_id, reason,"
+        " breach_key, note, from_priority, to_priority,"
+        " escalated_by, escalated_at)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (case_id, level, target_email or "", target_emp_id,
+         reason, breach_key, note or "", from_priority,
+         to_priority, actor, now))
+    status = row["status"]
+    assigned_to = target_email or row["assigned_to"] or ""
+    assigned_emp_id = target_emp_id or _p2m18_col(
+        row, "assigned_employee_id")
+    if status == "open" and (assigned_to or assigned_emp_id):
+        status = "assigned"
+    conn.execute(
+        "UPDATE erp_hr_help_cases SET priority = ?,"
+        " assigned_to = ?, assigned_employee_id = ?,"
+        " status = ?, escalation_level = ?, updated_by = ?,"
+        " updated_at = ? WHERE id = ?",
+        (to_priority, assigned_to, assigned_emp_id, status,
+         level, actor, now, case_id))
+    _erp_staff_audit(
+        conn, actor, "hr.help_case_escalated", "hr_help_case",
+        case_id,
+        "help case #%d escalated to level %d (%s), priority"
+        " %s -> %s, assignee %s"
+        % (case_id, level, reason, from_priority, to_priority,
+           assigned_to or "unchanged"))
+    return {"id": cur.lastrowid, "ticket_id": case_id,
+            "level": level, "reason": reason,
+            "escalated_to": target_email or "",
+            "escalated_to_employee_id": target_emp_id,
+            "reassigned": bool(target_email or target_emp_id),
+            "from_priority": from_priority,
+            "to_priority": to_priority,
+            "escalated_by": actor, "escalated_at": now}
+
+
+@app.post("/api/erp/hr/help-cases/<int:case_id>/escalate")
+def hr_escalate_help_case(case_id):
+    """Admin: manually escalate one case (two-tap in the UI).
+    Optional target staff email / employee and priority;
+    otherwise the SLA config target and one priority step up."""
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    wanted_priority = (data.get("priority") or "").strip().lower()
+    if wanted_priority and wanted_priority not in _P2M18_PRIORITIES:
+        return jsonify(error="unknown priority"), 400
+    note = (data.get("note") or "").strip()
+    if len(note) > 1000:
+        return jsonify(error="note must be 1000 characters or"
+                       " fewer"), 400
+    conn = db()
+    row = _hr_get_help_case(conn, case_id)
+    if not row:
+        conn.close()
+        return jsonify(error="help case not found"), 404
+    if row["status"] == "closed":
+        conn.close()
+        return jsonify(error="a closed case cannot be"
+                       " escalated"), 400
+    target_email = (data.get("escalated_to") or "").strip()
+    if target_email:
+        srow = conn.execute(
+            "SELECT email FROM staff WHERE LOWER(email) = LOWER(?)",
+            (target_email,)).fetchone()
+        if not srow:
+            conn.close()
+            return jsonify(error="escalated_to must be an"
+                           " existing staff email"), 400
+        target_email = srow["email"]
+    target_emp_id = data.get("escalated_to_employee_id")
+    if target_emp_id in (None, ""):
+        target_emp_id = None
+    else:
+        emp = _hr_get_employee(conn, target_emp_id)
+        if not emp:
+            conn.close()
+            return jsonify(error="escalation employee not"
+                           " found"), 404
+        target_emp_id = emp["id"]
+    summary = _p2m18_escalate(conn, row, actor, "manual",
+                              target_email, target_emp_id, note,
+                              wanted_priority=wanted_priority)
+    conn.commit()
+    out = _hr_help_case_payload(conn, _hr_get_help_case(conn,
+                                                        case_id))
+    out["escalation"] = summary
+    conn.close()
+    return jsonify(out)
+
+
+@app.get("/api/erp/hr/help-cases/escalations")
+def hr_help_escalations_list():
+    """Admin: escalation history, newest first; ?ticket_id=
+    narrows to one case."""
+    _, err = _require_erp_admin()
+    if err:
+        return err
+    ticket_id = request.args.get("ticket_id")
+    conn = db()
+    if ticket_id:
+        try:
+            ticket_id = int(ticket_id)
+        except (TypeError, ValueError):
+            conn.close()
+            return jsonify(error="unknown ticket_id"), 400
+        rows = conn.execute(
+            "SELECT * FROM erp_hr_ticket_escalations"
+            " WHERE ticket_id = ? ORDER BY id DESC",
+            (ticket_id,)).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT * FROM erp_hr_ticket_escalations"
+            " ORDER BY id DESC").fetchall()
+    out = []
+    for r in rows:
+        emp = _hr_get_employee(conn, r["escalated_to_employee_id"]) \
+            if r["escalated_to_employee_id"] else None
+        out.append({
+            "id": r["id"], "ticket_id": r["ticket_id"],
+            "level": r["level"],
+            "escalated_to": r["escalated_to"] or "",
+            "escalated_to_employee_id":
+                r["escalated_to_employee_id"],
+            "escalated_to_employee_name":
+                emp["name"] if emp else "",
+            "reason": r["reason"], "note": r["note"] or "",
+            "from_priority": r["from_priority"] or "",
+            "to_priority": r["to_priority"] or "",
+            "escalated_by": r["escalated_by"] or "",
+            "escalated_at": r["escalated_at"]})
+    conn.close()
+    return jsonify(escalations=out)
+
+
+@app.post("/api/erp/hr/help-cases/escalation-check")
+def hr_help_escalation_check():
+    """Admin: the explicit escalation run (no cron anywhere).
+    Every non-closed case whose SLA is breached and which has
+    not already auto-escalated for that exact breached clock is
+    escalated once: reassigned to the config target (when set)
+    and raised in priority. The run itself is audited even when
+    nothing breaches."""
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    conn = db()
+    now = datetime.now(timezone.utc)
+    rows = conn.execute(
+        "SELECT * FROM erp_hr_help_cases WHERE status != 'closed'"
+        " ORDER BY id").fetchall()
+    escalated = []
+    skipped = []
+    breached = 0
+    for row in rows:
+        sla = _p2m18_sla_for_case(conn, row, now=now)
+        if not sla or sla["state"] != "breached":
+            continue
+        breached += 1
+        keys = []
+        for clock_name in ("first_response", "resolution"):
+            clock = sla[clock_name]
+            if clock["state"] == "breached":
+                keys.append("%s:%s" % (clock_name,
+                                       clock["due_at"]))
+        already = set()
+        for erow in conn.execute(
+                "SELECT breach_key FROM erp_hr_ticket_escalations"
+                " WHERE ticket_id = ?"
+                " AND reason = 'auto_sla_breach'",
+                (row["id"],)).fetchall():
+            for part in (erow["breach_key"] or "").split(";"):
+                if part:
+                    already.add(part)
+        new_keys = [k for k in keys if k not in already]
+        if not new_keys:
+            skipped.append({"ticket_id": row["id"],
+                            "reason": "already auto-escalated"
+                            " for this breach"})
+            continue
+        summary = _p2m18_escalate(
+            conn, row, actor, "auto_sla_breach", "", None,
+            "SLA breached (%s)" % ", ".join(new_keys),
+            breach_key=";".join(keys))
+        escalated.append(summary)
+    _erp_staff_audit(
+        conn, actor, "hr.help_escalation_check_run",
+        "hr_help_case", 0,
+        "escalation check: %d open case(s) checked, %d breached,"
+        " %d escalated, %d skipped"
+        % (len(rows), breached, len(escalated), len(skipped)))
+    conn.commit()
+    conn.close()
+    return jsonify(checked=len(rows), breached=breached,
+                   escalated=escalated, skipped=skipped,
+                   ran_by=actor, ran_at=now.isoformat())
+
+
+@app.get("/api/erp/hr/help-cases/metrics")
+def hr_help_case_metrics():
+    """Admin: service-delivery metrics. Medians and attainment
+    are null (not 0) when there is nothing to measure.
+    ?days=N limits volume/medians/attainment to cases created in
+    the last N days; breach and aging always describe the
+    current open queue. Attainment counts only clocks that are
+    decided: met, or breached (including still-open breaches)."""
+    _, err = _require_erp_admin()
+    if err:
+        return err
+    days = request.args.get("days")
+    period_days = None
+    if days not in (None, ""):
+        try:
+            period_days = int(days)
+        except (TypeError, ValueError):
+            return jsonify(error="days must be a whole number"), 400
+        if period_days < 1 or period_days > 3650:
+            return jsonify(error="days must be 1 to 3650"), 400
+    conn = db()
+    now = datetime.now(timezone.utc)
+    rows = conn.execute(
+        "SELECT * FROM erp_hr_help_cases ORDER BY id").fetchall()
+    cutoff = now - timedelta(days=period_days) \
+        if period_days else None
+    volume = {c: 0 for c in HR_HELP_CASE_CATEGORIES}
+    by_status = {}
+    by_priority = {p: 0 for p in _P2M18_PRIORITIES}
+    first_hours = []
+    res_hours = []
+    attain = {"first_response": [0, 0], "resolution": [0, 0]}
+    breach_list = []
+    aging_buckets = {"0_1d": 0, "1_3d": 0, "3_7d": 0, "over_7d": 0}
+    aging_open = []
+    total_in_period = 0
+    for row in rows:
+        created = _mkt_sla_parse_iso(row["created_at"])
+        sla = _p2m18_sla_for_case(conn, row, now=now)
+        if row["status"] != "closed" and created:
+            age_h = (now - created).total_seconds() / 3600.0
+            if age_h < 24:
+                aging_buckets["0_1d"] += 1
+            elif age_h < 72:
+                aging_buckets["1_3d"] += 1
+            elif age_h < 168:
+                aging_buckets["3_7d"] += 1
+            else:
+                aging_buckets["over_7d"] += 1
+            aging_open.append({
+                "ticket_id": row["id"], "subject": row["subject"],
+                "category": row["category"] or "other",
+                "priority": _p2m18_col(row, "priority")
+                or "normal",
+                "status": row["status"],
+                "age_hours": round(age_h, 1),
+                "sla_state": sla["state"] if sla else None})
+            if sla and sla["state"] == "breached":
+                breach_list.append({
+                    "ticket_id": row["id"],
+                    "subject": row["subject"],
+                    "category": row["category"] or "other",
+                    "priority": _p2m18_col(row, "priority")
+                    or "normal",
+                    "status": row["status"],
+                    "first_response_state":
+                        sla["first_response"]["state"],
+                    "first_response_due":
+                        sla["first_response"]["due_at"],
+                    "resolution_state":
+                        sla["resolution"]["state"],
+                    "resolution_due":
+                        sla["resolution"]["due_at"]})
+        if cutoff and (not created or created < cutoff):
+            continue
+        total_in_period += 1
+        volume[row["category"] or "other"] = \
+            volume.get(row["category"] or "other", 0) + 1
+        by_status[row["status"]] = by_status.get(
+            row["status"], 0) + 1
+        pri = _p2m18_col(row, "priority") or "normal"
+        by_priority[pri] = by_priority.get(pri, 0) + 1
+        first_actual = _mkt_sla_parse_iso(
+            _p2m18_col(row, "first_response_at")
+            or row["answered_at"] or "")
+        if created and first_actual:
+            first_hours.append(
+                (first_actual - created).total_seconds() / 3600.0)
+        res_actual = _mkt_sla_parse_iso(
+            _p2m18_col(row, "resolved_at")
+            or row["closed_at"] or "")
+        if created and res_actual:
+            res_hours.append(
+                (res_actual - created).total_seconds() / 3600.0)
+        if sla:
+            for clock_name in ("first_response", "resolution"):
+                state = sla[clock_name]["state"]
+                if state in ("met", "breached"):
+                    attain[clock_name][1] += 1
+                    if state == "met":
+                        attain[clock_name][0] += 1
+    aging_open.sort(key=lambda x: -x["age_hours"])
+
+    def attainment(pair):
+        met, total = pair
+        return {"met": met, "decided": total,
+                "pct": round(100.0 * met / total, 1)
+                if total else None}
+    both = [attain["first_response"][0] + attain["resolution"][0],
+            attain["first_response"][1] + attain["resolution"][1]]
+    out = {
+        "period_days": period_days,
+        "total_cases": total_in_period,
+        "volume_by_category": volume,
+        "volume_by_status": by_status,
+        "volume_by_priority": by_priority,
+        "median_first_response_hours":
+            round(statistics.median(first_hours), 2)
+            if first_hours else None,
+        "first_response_count": len(first_hours),
+        "median_resolution_hours":
+            round(statistics.median(res_hours), 2)
+            if res_hours else None,
+        "resolution_count": len(res_hours),
+        "sla_attainment": {
+            "first_response": attainment(attain["first_response"]),
+            "resolution": attainment(attain["resolution"]),
+            "overall": attainment(both)},
+        "breach_list": breach_list,
+        "aging_buckets": aging_buckets,
+        "aging_open": aging_open,
+        "note": "Medians/attainment are null when nothing has"
+                " been measured yet -- never 0. Cases with no"
+                " SLA config have no clock and are not counted"
+                " in attainment.",
+    }
+    conn.close()
+    return jsonify(out)
+
 
 
 # HR Bulletins (Wave 4 item 17, SOP 12.36): company-wide
@@ -69222,9 +73367,19 @@ def stores_timeclock_feed_payrun(store_id):
     if clash:
         conn.close()
         return jsonify(error="employee %s %s already has a pay run overlapping this period" % (emp["first_name"], emp["last_name"])), 400
+    # P2M7: optional work_state override for this whole fed line
+    # (split feeds when hours were worked in more than one state).
+    ws_override = None
+    if data.get("work_state"):
+        ws_override, ws_error = _erp_validate_work_state(
+            data.get("work_state"))
+        if ws_error:
+            conn.close()
+            return jsonify(error=ws_error), 400
     ytd_before = _acct_payroll_ytd_cents(conn, emp["id"], tax_year)
-    calc, error = _acct_payroll_compute_line(conn, emp, gross, ytd_before,
-                                             tax_year)
+    calc, error = _acct_payroll_compute_line(
+        conn, emp, gross, ytd_before, tax_year,
+        work_state_override=ws_override)
     if error:
         conn.close()
         return jsonify(error=error), 400
@@ -69235,14 +73390,14 @@ def stores_timeclock_feed_payrun(store_id):
             " status, gross_cents, federal_withheld_cents, ss_cents,"
             " medicare_cents, employer_tax_cents, employer_ss_cents,"
             " employer_medicare_cents, net_cents, journal_entry_id, approved_by,"
-            " approved_at, paid_at, created_at)"
+            " approved_at, paid_at, state_withheld_cents, created_at)"
             " VALUES (?, ?, ?, 'draft', ?, ?, ?, ?, ?, ?, ?, ?, NULL, '', NULL,"
-            " NULL, ?)",
+            " NULL, ?, ?)",
             (start, end, pay_date, calc["gross_cents"],
              calc["federal_cents"], calc["ss_cents"],
              calc["medicare_cents"], calc["employer_tax_cents"],
              calc["employer_ss_cents"], calc["employer_medicare_cents"],
-             calc["net_cents"], now))
+             calc["net_cents"], calc["state_cents"] or 0, now))
         run = conn.execute("SELECT * FROM erp_acct_payruns WHERE id = ?",
                            (cur.lastrowid,)).fetchone()
     else:
@@ -69253,11 +73408,13 @@ def stores_timeclock_feed_payrun(store_id):
             " employer_tax_cents = employer_tax_cents + ?,"
             " employer_ss_cents = employer_ss_cents + ?,"
             " employer_medicare_cents = employer_medicare_cents + ?,"
-            " net_cents = net_cents + ? WHERE id = ?",
+            " net_cents = net_cents + ?,"
+            " state_withheld_cents = state_withheld_cents + ?"
+            " WHERE id = ?",
             (calc["gross_cents"], calc["federal_cents"], calc["ss_cents"],
              calc["medicare_cents"], calc["employer_tax_cents"],
              calc["employer_ss_cents"], calc["employer_medicare_cents"],
-             calc["net_cents"], run["id"]))
+             calc["net_cents"], calc["state_cents"] or 0, run["id"]))
         run = conn.execute("SELECT * FROM erp_acct_payruns WHERE id = ?",
                            (run["id"],)).fetchone()
     tc_ids = [r["id"] for r in rows]
@@ -69274,6 +73431,9 @@ def stores_timeclock_feed_payrun(store_id):
         "federal_cents": calc["federal_cents"],
         "ss_cents": calc["ss_cents"],
         "medicare_cents": calc["medicare_cents"],
+        "work_state": calc["work_state"],
+        "state_cents": calc["state_cents"],
+        "state_withholding_status": calc["state_withholding_status"],
         "net_cents": calc["net_cents"],
         "ytd_gross_cents": ytd_before + gross,
         "source": "store_timeclock",
@@ -69285,13 +73445,18 @@ def stores_timeclock_feed_payrun(store_id):
         "INSERT INTO erp_acct_payrun_lines (payrun_id, employee_id,"
         " hours, regular_hours, ot_hours, source, timeclock_ids,"
         " gross_cents, federal_cents, ss_cents, medicare_cents,"
-        " net_cents, pay_stub_json, created_at)"
-        " VALUES (?, ?, ?, ?, ?, 'store_timeclock', ?, ?, ?, ?, ?, ?, ?, ?)",
+        " net_cents, pay_stub_json, work_state, state_cents,"
+        " state_withholding_status, created_at)"
+        " VALUES (?, ?, ?, ?, ?, 'store_timeclock', ?, ?, ?, ?, ?, ?,"
+        " ?, ?, ?, ?, ?)",
         (run["id"], emp["id"], total_hours, regular, ot,
          json.dumps(tc_ids), calc["gross_cents"], calc["federal_cents"],
          calc["ss_cents"], calc["medicare_cents"], calc["net_cents"],
-         json.dumps(stub), now))
+         json.dumps(stub), calc["work_state"], calc["state_cents"],
+         calc["state_withholding_status"], now))
     line_id = cur.lastrowid
+    _garnishment_schedule_deduction(conn, actor, run["id"], line_id)
+    _ewa_schedule_deduction(conn, actor, run["id"], line_id)
     for tc_id in tc_ids:
         conn.execute(
             "UPDATE erp_store_timeclock SET payrun_line_id = ? WHERE id = ?",
@@ -91376,6 +95541,143 @@ ERP_PAYROLL_PAY_TYPES = ("salary", "hourly")
 ERP_PAYROLL_FILING_STATUSES = ("single", "married_jointly",
                                "married_separately", "head_of_household")
 
+# Phase 2 module 7 (SOPs 9.49-9.50): multi-state payroll framework.
+# Nevada levies no state income tax -- the one seeded fact. Every
+# other state's brackets exist only when an admin enters them from
+# an official source (source_note required); until then the state
+# is UNCONFIGURED and withholding is not calculated (None, flagged),
+# never a fake zero and never a rate from memory.
+ERP_US_STATES = (
+    ("AL", "Alabama"), ("AK", "Alaska"), ("AZ", "Arizona"),
+    ("AR", "Arkansas"), ("CA", "California"), ("CO", "Colorado"),
+    ("CT", "Connecticut"), ("DE", "Delaware"),
+    ("DC", "District of Columbia"), ("FL", "Florida"),
+    ("GA", "Georgia"), ("HI", "Hawaii"), ("ID", "Idaho"),
+    ("IL", "Illinois"), ("IN", "Indiana"), ("IA", "Iowa"),
+    ("KS", "Kansas"), ("KY", "Kentucky"), ("LA", "Louisiana"),
+    ("ME", "Maine"), ("MD", "Maryland"), ("MA", "Massachusetts"),
+    ("MI", "Michigan"), ("MN", "Minnesota"), ("MS", "Mississippi"),
+    ("MO", "Missouri"), ("MT", "Montana"), ("NE", "Nebraska"),
+    ("NV", "Nevada"), ("NH", "New Hampshire"), ("NJ", "New Jersey"),
+    ("NM", "New Mexico"), ("NY", "New York"), ("NC", "North Carolina"),
+    ("ND", "North Dakota"), ("OH", "Ohio"), ("OK", "Oklahoma"),
+    ("OR", "Oregon"), ("PA", "Pennsylvania"), ("RI", "Rhode Island"),
+    ("SC", "South Carolina"), ("SD", "South Dakota"),
+    ("TN", "Tennessee"), ("TX", "Texas"), ("UT", "Utah"),
+    ("VT", "Vermont"), ("VA", "Virginia"), ("WA", "Washington"),
+    ("WV", "West Virginia"), ("WI", "Wisconsin"), ("WY", "Wyoming"),
+)
+ERP_US_STATE_CODES = tuple(c for c, _n in ERP_US_STATES)
+ERP_US_STATE_NAMES = dict(ERP_US_STATES)
+ERP_STATE_FILING_STATUSES = ERP_PAYROLL_FILING_STATUSES + ("all",)
+ERP_STATE_NOT_CONFIGURED_LABEL = (
+    "rates not configured — withholding not calculated")
+
+
+def _erp_validate_work_state(value):
+    """(code, None) or (None, error) for a 50-states + DC code."""
+    code = (value or "").strip().upper() if isinstance(value, str) else ""
+    if code not in ERP_US_STATE_CODES:
+        return None, "work_state must be a US state code (50 states + DC)"
+    return code, None
+
+
+def _state_withholding_table_row(conn, state, tax_year, filing_status):
+    """The active entered table for state/year/filing status, or
+    None. An exact filing-status row wins over an 'all' row; an
+    exact tax-year row wins over a NULL-year row (only the Nevada
+    no-tax seed has a NULL year, meaning all years)."""
+    return conn.execute(
+        "SELECT * FROM erp_state_withholding_tables"
+        " WHERE state = ? AND active = 1"
+        " AND (tax_year = ? OR tax_year IS NULL)"
+        " AND filing_status IN (?, 'all')"
+        " ORDER BY (filing_status = ?) DESC,"
+        " (tax_year IS NOT NULL) DESC, id DESC LIMIT 1",
+        (state, tax_year, filing_status, filing_status)).fetchone()
+
+
+def _state_withholding_from_table(table, taxable_wages_cents,
+                                  allowances):
+    """Pure bracket math on ANNUAL wages. table is a row/dict with
+    brackets_json / standard_deduction_cents / allowance_cents, or
+    None. Returns annual withholding cents, or None when there is
+    no table (unconfigured -- never a fake 0). Taxable wages are
+    reduced by the standard deduction (when entered) and by
+    allowances x allowance_cents (only when an allowance value was
+    entered; a NULL allowance value deducts nothing)."""
+    if table is None:
+        return None
+    try:
+        brackets = json.loads(table["brackets_json"] or "[]")
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(brackets, list) or not brackets:
+        return None
+    taxable = max(0, int(taxable_wages_cents or 0))
+    std_ded = table["standard_deduction_cents"]
+    if std_ded:
+        taxable = max(0, taxable - int(std_ded))
+    allowance_cents = table["allowance_cents"]
+    if allowance_cents and allowances:
+        taxable = max(0, taxable
+                      - int(allowances) * int(allowance_cents))
+    bracket = None
+    for b in brackets:
+        if taxable >= int(b["over_cents"]):
+            bracket = b
+        else:
+            break
+    if bracket is None:
+        return None
+    annual = int(bracket["base_cents"]) + _acct_round_div(
+        (taxable - int(bracket["over_cents"]))
+        * int(bracket["rate_bps"]), 10000)
+    return max(0, annual)
+
+
+def _state_withholding_detail(conn, state, tax_year, filing_status,
+                              taxable_wages_cents, allowances):
+    """Full state-withholding result for ANNUAL taxable wages:
+    {state, status, annual_cents, table_id, source_note, label}.
+    status is 'no_tax' (Nevada), 'computed' (entered table), or
+    'not_configured' (annual_cents None -- not calculated)."""
+    table = _state_withholding_table_row(conn, state, tax_year,
+                                         filing_status)
+    annual = _state_withholding_from_table(table, taxable_wages_cents,
+                                           allowances)
+    if annual is None:
+        return {"state": state, "status": "not_configured",
+                "annual_cents": None, "table_id": None,
+                "source_note": "",
+                "label": ERP_STATE_NOT_CONFIGURED_LABEL}
+    if state == "NV":
+        status, label = "no_tax", "Nevada — no state income tax"
+    else:
+        status, label = "computed", "computed from entered table"
+    return {"state": state, "status": status,
+            "annual_cents": annual, "table_id": table["id"],
+            "source_note": table["source_note"], "label": label}
+
+
+def state_withholding(state, tax_year, filing_status,
+                      taxable_wages_cents, allowances, conn=None):
+    """Annual state withholding in cents for ANNUAL taxable wages,
+    or None when the state/year/filing status has no entered table
+    (unconfigured -- withholding not calculated, never 0-faked).
+    Nevada returns 0: it levies no state income tax."""
+    own = conn is None
+    if own:
+        conn = db()
+    try:
+        detail = _state_withholding_detail(
+            conn, state, tax_year, filing_status,
+            taxable_wages_cents, allowances)
+    finally:
+        if own:
+            conn.close()
+    return detail["annual_cents"]
+
 
 def _acct_round_div(n, d):
     """Round n/d to the nearest integer, halves up. n >= 0, d > 0."""
@@ -91442,12 +95744,23 @@ def _acct_federal_withholding_cents(conn, tax_year, filing_status, step2,
 
 
 def _acct_payroll_compute_line(conn, emp, gross_cents, ytd_before_cents,
-                               tax_year):
+                               tax_year, work_state_override=None):
     """Withholding for one pay line. Social Security 6.2% up to the wage
     base (year-to-date from approved/paid runs in the same calendar year);
     Medicare 1.45% on all wages plus 0.9% additional Medicare on wages
     over $200,000 year-to-date (employee only — the employer never matches
-    it); federal income tax from the seeded Pub 15-T table. Returns
+    it); federal income tax from the seeded Pub 15-T table. State
+    withholding (P2M7, SOP 9.49): the effective work state is the
+    per-line/feed override when given, else the employee's work_state
+    (default 'NV'). Nevada is 0 labelled 'no_tax', so an NV line's
+    amounts are identical to the pre-framework calculation. A state
+    with no entered table is 'not_configured': state_cents is None
+    and net is NOT reduced (nothing is invented to deduct) -- the
+    flag is stored on the line so the gap is visible, never silent.
+    A configured state annualizes gross (x pay periods, like the
+    federal method), applies the entered annual brackets, and
+    deducts the per-period share from net. The federal W-4 exempt
+    flag does not exempt state withholding. Returns
     (line_dict, None) or (None, error)."""
     periods = ERP_PAYROLL_SCHEDULES[emp["pay_schedule"]]
     fica = _acct_payroll_fica(conn, tax_year)
@@ -91475,12 +95788,31 @@ def _acct_payroll_compute_line(conn, emp, gross_cents, ytd_before_cents,
             emp["step4c_cents"])
         if error:
             return None, error
-    net = gross_cents - federal - ss_emp - med_emp
+    # P2M7: state withholding from the entered table (or honestly
+    # not calculated). emp may be a sqlite row or a dict.
+    _emp_keys = emp.keys() if hasattr(emp, "keys") else emp
+    work_state = work_state_override or (
+        emp["work_state"] if "work_state" in _emp_keys else None) or "NV"
+    allowances = (emp["state_allowances"]
+                  if "state_allowances" in _emp_keys else 0) or 0
+    state_detail = _state_withholding_detail(
+        conn, work_state, tax_year, emp["filing_status"],
+        gross_cents * periods, allowances)
+    if state_detail["annual_cents"] is None:
+        state_cents = None
+    else:
+        state_cents = _acct_round_div(state_detail["annual_cents"],
+                                      periods)
+    net = (gross_cents - federal - ss_emp - med_emp
+           - (state_cents or 0))
     return {
         "gross_cents": gross_cents, "federal_cents": federal,
         "ss_cents": ss_emp, "medicare_cents": med_emp, "net_cents": net,
         "employer_ss_cents": ss_er, "employer_medicare_cents": med_er,
         "employer_tax_cents": ss_er + med_er,
+        "work_state": work_state, "state_cents": state_cents,
+        "state_withholding_status": state_detail["status"],
+        "state_allowances": int(allowances),
     }, None
 
 
@@ -91507,6 +95839,11 @@ def _acct_employee_dict(row):
     d = dict(row)
     for k in ("step2_checkbox", "exempt", "active"):
         d[k] = bool(d[k])
+    # P2M7: work state (labelled 'NV' default) + state allowances.
+    d["work_state"] = d.get("work_state") or "NV"
+    d["work_state_name"] = ERP_US_STATE_NAMES.get(d["work_state"],
+                                                  d["work_state"])
+    d["state_allowances"] = int(d.get("state_allowances") or 0)
     # The full SSN is never returned by any endpoint: only whether one
     # is on file and its last 4 digits, for W-2 completeness checks.
     ssn = d.pop("ssn", "") or ""
@@ -91573,6 +95910,23 @@ def _acct_payroll_employee_fields(data, partial=False):
         fields["filing_status"] = v
     elif not partial:
         fields["filing_status"] = "single"
+    # P2M7 (SOP 9.49): work state drives state withholding. 'NV' is
+    # the labelled default (existing employees, and new ones until
+    # changed); it is never derived from an address.
+    if "work_state" in data:
+        v, ws_error = _erp_validate_work_state(data.get("work_state"))
+        if ws_error:
+            return None, ws_error
+        fields["work_state"] = v
+    elif not partial:
+        fields["work_state"] = "NV"
+    if "state_allowances" in data:
+        v = _acct_int_cents(data.get("state_allowances"))
+        if v is None or v < 0 or v > 50:
+            return None, "state_allowances must be a whole number 0-50"
+        fields["state_allowances"] = v
+    elif not partial:
+        fields["state_allowances"] = 0
     for key in ("step2_checkbox", "exempt"):
         if key in data:
             v = _acct_payroll_bool(data.get(key))
@@ -91750,9 +96104,9 @@ def erp_acct_create_payroll_employee():
         " step3_credit_cents, step4a_cents, step4b_cents, step4c_cents,"
         " exempt, active, ssn, payment_method, bank_name,"
         " bank_account_type, bank_account, bank_routing, qb_id,"
-        " created_at)"
+        " work_state, state_allowances, created_at)"
         " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?,"
-        " ?, NULL, ?)",
+        " ?, NULL, ?, ?, ?)",
         (fields["first_name"], fields["last_name"], fields["pay_type"],
          fields["rate_cents"], fields["pay_schedule"], fields["filing_status"],
          fields["step2_checkbox"], fields["step3_credit_cents"],
@@ -91760,7 +96114,8 @@ def erp_acct_create_payroll_employee():
          fields["exempt"], fields.get("ssn", ""),
          fields.get("payment_method", ""), fields.get("bank_name", ""),
          fields.get("bank_account_type", ""), fields.get("bank_account", ""),
-         fields.get("bank_routing", ""), now))
+         fields.get("bank_routing", ""), fields.get("work_state", "NV"),
+         fields.get("state_allowances", 0), now))
     emp_id = cur.lastrowid
     _acct_audit(conn, actor, "payroll.employee.create", "payroll_employee",
                 emp_id, "#%d %s %s %s %d" % (emp_id, fields["first_name"],
@@ -91957,9 +96312,19 @@ def erp_acct_create_payroll_run():
             conn.close()
             return jsonify(error="employee %s %s already has a pay run overlapping this period" % (
                 emp["first_name"], emp["last_name"])), 400
+        # P2M7: optional per-line work_state override (the whole
+        # line is taxed in that state; split lines for mixed work).
+        ws_override = None
+        if entry.get("work_state"):
+            ws_override, ws_error = _erp_validate_work_state(
+                entry.get("work_state"))
+            if ws_error:
+                conn.close()
+                return jsonify(error=ws_error), 400
         ytd_before = _acct_payroll_ytd_cents(conn, employee_id, tax_year)
         calc, error = _acct_payroll_compute_line(
-            conn, emp, gross, ytd_before, tax_year)
+            conn, emp, gross, ytd_before, tax_year,
+            work_state_override=ws_override)
         if error:
             conn.close()
             return jsonify(error=error), 400
@@ -91970,19 +96335,24 @@ def erp_acct_create_payroll_run():
                         "medicare_cents", "employer_tax_cents",
                         "employer_ss_cents", "employer_medicare_cents",
                         "net_cents")}
+    # Not-configured lines contribute no state amount (flagged on
+    # the line, state_cents NULL) -- the run total is computed
+    # state withholding only.
+    totals["state_cents"] = sum(p[4]["state_cents"] or 0
+                                for p in prepared)
     cur = conn.execute(
         "INSERT INTO erp_acct_payruns (period_start, period_end, pay_date,"
         " status, gross_cents, federal_withheld_cents, ss_cents,"
         " medicare_cents, employer_tax_cents, employer_ss_cents,"
         " employer_medicare_cents, net_cents, journal_entry_id, approved_by,"
-        " approved_at, paid_at, created_at)"
+        " approved_at, paid_at, state_withheld_cents, created_at)"
         " VALUES (?, ?, ?, 'draft', ?, ?, ?, ?, ?, ?, ?, ?, NULL, '', NULL,"
-        " NULL, ?)",
+        " NULL, ?, ?)",
         (start, end, pay_date, totals["gross_cents"],
          totals["federal_cents"], totals["ss_cents"],
          totals["medicare_cents"], totals["employer_tax_cents"],
          totals["employer_ss_cents"], totals["employer_medicare_cents"],
-         totals["net_cents"], now))
+         totals["net_cents"], totals["state_cents"], now))
     run_id = cur.lastrowid
     for emp, hours, gross, ytd_before, calc in prepared:
         stub = {
@@ -91996,17 +96366,29 @@ def erp_acct_create_payroll_run():
             "federal_cents": calc["federal_cents"],
             "ss_cents": calc["ss_cents"],
             "medicare_cents": calc["medicare_cents"],
+            "work_state": calc["work_state"],
+            "state_cents": calc["state_cents"],
+            "state_withholding_status":
+                calc["state_withholding_status"],
             "net_cents": calc["net_cents"],
             "ytd_gross_cents": ytd_before + gross,
         }
-        conn.execute(
+        _line_cur = conn.execute(
             "INSERT INTO erp_acct_payrun_lines (payrun_id, employee_id,"
             " hours, gross_cents, federal_cents, ss_cents, medicare_cents,"
-            " net_cents, pay_stub_json, created_at)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            " net_cents, pay_stub_json, work_state, state_cents,"
+            " state_withholding_status, created_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (run_id, emp["id"], hours, calc["gross_cents"],
              calc["federal_cents"], calc["ss_cents"], calc["medicare_cents"],
-             calc["net_cents"], json.dumps(stub), now))
+             calc["net_cents"], json.dumps(stub), calc["work_state"],
+             calc["state_cents"], calc["state_withholding_status"], now))
+        # P2M12: garnishment withholding first (court/agency
+        # order), then P2M9 EWA repayment against remaining net.
+        _garnishment_schedule_deduction(conn, actor, run_id,
+                                        _line_cur.lastrowid)
+        _ewa_schedule_deduction(conn, actor, run_id,
+                                _line_cur.lastrowid)
     _acct_audit(conn, actor, "payroll.run.create", "payroll_run", run_id,
                 "%s to %s gross %d net %d (%d lines)" % (
                     start, end, totals["gross_cents"], totals["net_cents"],
@@ -92089,8 +96471,12 @@ def erp_acct_pay_payroll_run(run_id):
     if not cash_id or not liab_id or not exp_id or not taxexp_id:
         conn.close()
         return jsonify(error="chart of accounts is missing a required account"), 500
+    # P2M7: computed state withholding is part of the payroll
+    # liability (0 for NV / not-configured lines, so NV runs post
+    # exactly as before).
     withheld = (row["federal_withheld_cents"] + row["ss_cents"]
-                + row["medicare_cents"])
+                + row["medicare_cents"]
+                + int(row["state_withheld_cents"] or 0))
     memo = "Payroll — %s to %s, pay date %s" % (
         row["period_start"], row["period_end"], row["pay_date"])
     lines = [{"account_id": exp_id, "debit_cents": row["gross_cents"],
@@ -92106,6 +96492,37 @@ def erp_acct_pay_payroll_run(run_id):
         lines.append({"account_id": liab_id, "debit_cents": 0,
                       "credit_cents": withheld + row["employer_tax_cents"],
                       "memo": memo})
+    # P2M9: EWA repayment deductions were already taken out of
+    # net at line creation; credit the advance receivable (1150)
+    # for them instead of paying that cash out. Balances because
+    # net = gross - withheld - ewa_deduction.
+    # P2M12: garnishment withholding was taken out of net at
+    # line creation; credit 2210 Garnishment Payable for it
+    # instead of paying that cash out (remitted later, SOP 9.56).
+    _garn_total = int(row["garnishment_deduction_cents"] or 0) \
+        if "garnishment_deduction_cents" in row.keys() else 0
+    if _garn_total > 0:
+        _garn_payable_id = _acct_account_id_by_code(
+            conn, ERP_GARNISHMENT_PAYABLE_CODE)
+        if not _garn_payable_id:
+            conn.close()
+            return jsonify(error="chart of accounts is missing "
+                                 "2210 Garnishment Payable"), 500
+        lines.append({"account_id": _garn_payable_id,
+                      "debit_cents": 0,
+                      "credit_cents": _garn_total, "memo": memo})
+    _ewa_total = int(row["ewa_deduction_cents"] or 0) \
+        if "ewa_deduction_cents" in row.keys() else 0
+    if _ewa_total > 0:
+        _ewa_recv_id = _acct_account_id_by_code(
+            conn, ERP_EWA_RECEIVABLE_CODE)
+        if not _ewa_recv_id:
+            conn.close()
+            return jsonify(error="chart of accounts is missing "
+                                 "1150 Employee Wage Advances"), 500
+        lines.append({"account_id": _ewa_recv_id,
+                      "debit_cents": 0,
+                      "credit_cents": _ewa_total, "memo": memo})
     entry_id, error = _acct_post_entry(conn, actor, row["pay_date"], memo,
                                        "payroll", run_id, lines)
     if error:
@@ -92115,6 +96532,10 @@ def erp_acct_pay_payroll_run(run_id):
     conn.execute(
         "UPDATE erp_acct_payruns SET status = 'paid', paid_at = ?,"
         " journal_entry_id = ? WHERE id = ?", (now, entry_id, run_id))
+    # P2M12: scheduled garnishment withholding is now applied.
+    _garnishment_apply_run(conn, actor, run_id)
+    # P2M9: scheduled EWA deductions on this run are now applied.
+    _ewa_apply_run_repayments(conn, actor, run_id)
     _acct_audit(conn, actor, "payroll.run.pay", "payroll_run", run_id,
                 "run #%d paid %s entry #%d gross %d net %d" % (
                     run_id, row["pay_date"], entry_id,
@@ -92141,11 +96562,12 @@ def erp_acct_pay_payroll_run(run_id):
 # There is no edit or delete endpoint: a recorded disbursement is
 # history, like a posted journal entry.
 ERP_PAYROLL_DISBURSEMENT_METHODS = ("direct_deposit", "check",
-                                    "cash", "mixed")
+                                    "cash", "paycard", "mixed")
 ERP_PAYROLL_DISBURSEMENT_METHOD_LABELS = {
     "direct_deposit": "Direct deposit (ACH)",
     "check": "Check",
     "cash": "Cash",
+    "paycard": "Paycard",
     "mixed": "Mixed",
 }
 
@@ -92249,7 +96671,7 @@ def erp_acct_disburse_payroll_run(run_id):
     method = (data.get("method") or "").strip()
     if method not in ERP_PAYROLL_DISBURSEMENT_METHODS:
         return jsonify(error="method must be direct_deposit, check,"
-                             " cash, or mixed"), 400
+                             " cash, paycard, or mixed"), 400
     reference = (data.get("reference") or "").strip()
     if not reference:
         return jsonify(error="reference is required (bank batch"
@@ -92296,7 +96718,16 @@ def erp_acct_disburse_payroll_run(run_id):
         return jsonify(error="pay run has no lines to disburse"), 400
     # Per-line method comes from the employee's stored payment
     # method. Every line must have one set, and a single-method
-    # disbursement must match every line.
+    # disbursement must match every line. Phase 2 module 16: an
+    # ACTIVE paycard enrollment splits the line -- the snapshot
+    # gains allocations [{paycard, amount, enrollment, last4},
+    # {other method, remainder}] plus paycard_cents /
+    # remainder_cents, and the line method reads "mixed" (or
+    # "paycard" when the card takes the whole net). A line with
+    # no active enrollment, or a split that puts $0 on the card,
+    # snapshots exactly as before. The remainder side still needs
+    # its payment method (and bank details for direct deposit);
+    # a whole-net paycard line needs neither.
     snapshot = []
     missing_method = []
     missing_bank = []
@@ -92308,27 +96739,63 @@ def erp_acct_disburse_payroll_run(run_id):
         name = ((emp["first_name"] + " " + emp["last_name"]) if emp
                 else ("employee #%d" % line["employee_id"]))
         emp_method = (emp["payment_method"] or "") if emp else ""
-        if not emp_method:
-            missing_method.append(name)
-            continue
-        if emp_method == "check":
-            has_check = True
-        if emp_method == "direct_deposit":
-            acct = (emp["bank_account"] or "") if emp else ""
-            routing = (emp["bank_routing"] or "") if emp else ""
-            if not acct or not routing:
-                missing_bank.append(name)
-        snapshot.append({
+        net_cents = int(line["net_cents"] or 0)
+        enrollment = _paycard_active_enrollment(
+            conn, line["employee_id"])
+        alloc = (_paycard_allocation(enrollment, emp_method,
+                                     net_cents)
+                 if enrollment else None)
+        paycard_cents = alloc["paycard_cents"] if alloc else 0
+        remainder_cents = net_cents - paycard_cents
+        if paycard_cents <= 0 or remainder_cents > 0:
+            if not emp_method:
+                missing_method.append(name)
+                continue
+            if emp_method == "check" and (paycard_cents <= 0
+                                          or remainder_cents > 0):
+                has_check = True
+            if emp_method == "direct_deposit" and (
+                    paycard_cents <= 0 or remainder_cents > 0):
+                acct = (emp["bank_account"] or "") if emp else ""
+                routing = (emp["bank_routing"] or "") if emp else ""
+                if not acct or not routing:
+                    missing_bank.append(name)
+        entry = {
             "employee_id": line["employee_id"],
             "employee_name": name,
-            "net_cents": int(line["net_cents"] or 0),
+            "net_cents": net_cents,
+            "ewa_deduction_cents": int(
+                line["ewa_deduction_cents"] or 0)
+            if "ewa_deduction_cents" in line.keys() else 0,
             "method": emp_method,
             "account_last4": ((emp["bank_account"] or "")[-4:]
                               if emp else ""),
             "routing_last4": ((emp["bank_routing"] or "")[-4:]
                               if emp else ""),
             "check_number": None,
-        })
+        }
+        if paycard_cents > 0:
+            allocations = [{
+                "method": "paycard",
+                "amount_cents": paycard_cents,
+                "enrollment_id": enrollment["id"],
+                "provider_name": enrollment["provider_name"],
+                "card_last4": enrollment["card_last4"]}]
+            if remainder_cents > 0:
+                allocations.append({
+                    "method": emp_method,
+                    "amount_cents": remainder_cents,
+                    "account_last4": entry["account_last4"],
+                    "routing_last4": entry["routing_last4"]})
+            entry["method"] = ("paycard" if remainder_cents == 0
+                               else "mixed")
+            entry["paycard_cents"] = paycard_cents
+            entry["remainder_cents"] = remainder_cents
+            entry["remainder_method"] = emp_method
+            entry["paycard_enrollment_id"] = enrollment["id"]
+            entry["card_last4"] = enrollment["card_last4"]
+            entry["allocations"] = allocations
+        snapshot.append(entry)
     if missing_method:
         conn.close()
         return jsonify(error="no payment method on file for: "
@@ -92339,13 +96806,20 @@ def erp_acct_disburse_payroll_run(run_id):
                              " routing number on file for: "
                              + ", ".join(missing_bank)), 400
     if method != "mixed":
+        def _line_methods(snap_line):
+            allocs = snap_line.get("allocations")
+            if allocs:
+                return {a["method"] for a in allocs
+                        if int(a.get("amount_cents") or 0) > 0}
+            return {snap_line["method"]}
         wrong = [s["employee_name"] for s in snapshot
-                 if s["method"] != method]
+                 if _line_methods(s) != {method}]
         if wrong:
             conn.close()
             return jsonify(error="method is %s but these lines are paid"
-                                 " another way: %s (use mixed, or fix the"
-                                 " employees' payment methods)"
+                                 " another way: %s (use mixed for split lines,"
+                                 " or fix the employees' payment"
+                                 " methods / paycard split)"
                                  % (method, ", ".join(wrong))), 400
     if has_check and check_start is None:
         conn.close()
@@ -92354,7 +96828,13 @@ def erp_acct_disburse_payroll_run(run_id):
     if has_check:
         nxt = check_start
         for s in snapshot:
-            if s["method"] == "check":
+            allocs = s.get("allocations")
+            pays_check = (
+                any(a["method"] == "check"
+                    and int(a.get("amount_cents") or 0) > 0
+                    for a in allocs)
+                if allocs else s["method"] == "check")
+            if pays_check:
                 s["check_number"] = nxt
                 nxt += 1
     total_net = sum(s["net_cents"] for s in snapshot)
@@ -92421,15 +96901,28 @@ def erp_acct_payroll_disbursement_ach(run_id):
         conn.close()
         return jsonify(error="no disbursement recorded for this pay"
                              " run yet"), 404
-    lines = conn.execute(
-        "SELECT * FROM erp_acct_payrun_lines WHERE payrun_id = ?"
-        " ORDER BY id", (run_id,)).fetchall()
+    # Amounts come from the disbursement snapshot: a paycard-split
+    # line (module 16) contributes only its direct-deposit
+    # remainder, never the whole net. Legacy lines without
+    # allocations contribute their net, as before.
+    disb = _acct_disbursement_payload(conn, row)
     dd_lines = []
-    for line in lines:
+    for snap in disb["lines"]:
+        allocs = snap.get("allocations")
+        if allocs:
+            dd_amount = sum(int(a.get("amount_cents") or 0)
+                            for a in allocs
+                            if a.get("method") == "direct_deposit")
+        elif snap.get("method") == "direct_deposit":
+            dd_amount = int(snap.get("net_cents") or 0)
+        else:
+            dd_amount = 0
+        if dd_amount <= 0:
+            continue
         emp = conn.execute(
             "SELECT * FROM erp_acct_employees WHERE id = ?",
-            (line["employee_id"],)).fetchone()
-        if not emp or emp["payment_method"] != "direct_deposit":
+            (snap["employee_id"],)).fetchone()
+        if not emp:
             continue
         acct = emp["bank_account"] or ""
         routing = emp["bank_routing"] or ""
@@ -92441,12 +96934,12 @@ def erp_acct_payroll_disbursement_ach(run_id):
                                  % (emp["first_name"],
                                     emp["last_name"])), 409
         dd_lines.append({
-            "employee_id": line["employee_id"],
+            "employee_id": snap["employee_id"],
             "name": emp["first_name"] + " " + emp["last_name"],
             "routing": routing,
             "account": acct,
             "account_type": emp["bank_account_type"] or "",
-            "amount_cents": int(line["net_cents"] or 0),
+            "amount_cents": dd_amount,
         })
     conn.close()
     if not dd_lines:
@@ -92477,15 +96970,985 @@ def erp_acct_payroll_disbursement_check_run(run_id):
                              " run yet"), 404
     disb = _acct_disbursement_payload(conn, row)
     conn.close()
-    checks = [s for s in disb["lines"] if s["method"] == "check"]
+    # A paycard-split line (module 16) checks only its remainder;
+    # legacy lines check their net, as before. net_cents in the
+    # check-run row is the cheque amount.
+    check_run = []
+    for snap in disb["lines"]:
+        allocs = snap.get("allocations")
+        if allocs:
+            amount = sum(int(a.get("amount_cents") or 0)
+                         for a in allocs
+                         if a.get("method") == "check")
+            if amount <= 0:
+                continue
+        elif snap.get("method") == "check":
+            amount = int(snap.get("net_cents") or 0)
+        else:
+            continue
+        check_run.append({
+            "employee_id": snap["employee_id"],
+            "employee_name": snap["employee_name"],
+            "net_cents": amount,
+            "check_number": snap["check_number"],
+        })
     return jsonify(run_id=run_id, disbursement=disb,
-                   check_run=[{
-                       "employee_id": s["employee_id"],
-                       "employee_name": s["employee_name"],
-                       "net_cents": s["net_cents"],
-                       "check_number": s["check_number"],
-                   } for s in checks])
+                   check_run=check_run)
 
+
+
+# ---- Phase 2 module 16 (SOPs 9.57-9.58): paycards ----
+# Enrollment register + payroll split tracking + provider load
+# records. PURCHASE FLAG: actual paycard issuance/loading requires
+# a paycard provider account (a user purchase decision). The ERP
+# tracks enrollment, the split allocation of net pay, and
+# admin-recorded provider load confirmations; it does not issue
+# cards or move money. Only the card's last 4 digits are ever
+# stored -- a full card number is refused at validation and never
+# reaches the database, an audit row, or any response.
+#
+# Split model (one enrollment = one split rule): split_type is
+# percent_bps / fixed_cents / remainder, split_value is basis
+# points (percent) or cents (fixed/remainder), and priority says
+# which side the value is calculated for first -- the other side
+# receives what is left of net pay. 'remainder' means the paycard
+# is the remainder allocation: split_value is the fixed cents
+# paid first to the employee's existing payment method (direct
+# deposit / check / cash on the payroll employee record) and the
+# paycard receives the rest, so priority must be other_first.
+# Percent rounds half-up to the cent; the two sides always sum to
+# net pay. Only an ACTIVE enrollment splits a disbursement;
+# enrolled/suspended/closed enrollments change nothing, and a pay
+# run with no active enrollment disburses exactly as before.
+ERP_PAYCARD_STATUSES = ("enrolled", "active", "suspended", "closed")
+ERP_PAYCARD_OPEN_STATUSES = ("enrolled", "active", "suspended")
+ERP_PAYCARD_SPLIT_TYPES = ("percent_bps", "fixed_cents", "remainder")
+ERP_PAYCARD_PRIORITIES = ("paycard_first", "other_first")
+ERP_PAYCARD_PROVIDER_NOTE = (
+    "Paycards require a paycard provider account (a purchase "
+    "decision): the ERP does not issue cards or load money. It "
+    "tracks enrollment, how each net pay splits between the "
+    "paycard and the employee's other payment method, and the "
+    "load confirmations you record from the provider. Only the "
+    "card's last 4 digits are stored here -- never enter a full "
+    "card number.")
+
+
+def _paycard_active_enrollment(conn, employee_id):
+    return conn.execute(
+        "SELECT * FROM erp_paycard_enrollments"
+        " WHERE employee_id = ? AND status = 'active'",
+        (employee_id,)).fetchone()
+
+
+def _paycard_open_enrollment(conn, employee_id):
+    return conn.execute(
+        "SELECT * FROM erp_paycard_enrollments"
+        " WHERE employee_id = ?"
+        " AND status IN ('enrolled', 'active', 'suspended')",
+        (employee_id,)).fetchone()
+
+
+def _paycard_allocation(enrollment, other_method, net_cents):
+    """Split one net pay by an enrollment's rule. Returns the
+    paycard amount, the remainder amount/method, and the ordered
+    allocation list (positive amounts only). Pure math: percent
+    rounds half-up, fixed/remainder caps at net, sides sum to net.
+    """
+    net = max(0, int(net_cents or 0))
+    split_type = enrollment["split_type"]
+    value = int(enrollment["split_value"] or 0)
+    if split_type == "percent_bps":
+        first = (net * value + 5000) // 10000
+    else:  # fixed_cents / remainder: a fixed cents amount
+        first = min(value, net)
+    if enrollment["priority"] == "paycard_first":
+        paycard_cents = first
+    else:
+        paycard_cents = net - first
+    remainder_cents = net - paycard_cents
+    allocations = []
+    if paycard_cents > 0:
+        allocations.append({
+            "method": "paycard", "amount_cents": paycard_cents,
+            "enrollment_id": enrollment["id"],
+            "provider_name": enrollment["provider_name"],
+            "card_last4": enrollment["card_last4"]})
+    if remainder_cents > 0:
+        allocations.append({
+            "method": other_method or "",
+            "amount_cents": remainder_cents})
+    return {"net_cents": net, "paycard_cents": paycard_cents,
+            "remainder_cents": remainder_cents,
+            "remainder_method": other_method or "",
+            "allocations": allocations}
+
+
+def _paycard_split_description(enrollment, other_method):
+    other = ERP_PAYROLL_DISBURSEMENT_METHOD_LABELS.get(
+        other_method, "the employee's other payment method"
+        if not other_method else other_method)
+    masked = "••••" + (enrollment["card_last4"] or "")
+    value = int(enrollment["split_value"] or 0)
+    if enrollment["split_type"] == "percent_bps":
+        pct = ("%g" % (value / 100.0)) + "%"
+        if enrollment["priority"] == "paycard_first":
+            return ("%s of net pay to paycard %s; remainder to %s"
+                    % (pct, masked, other.lower()))
+        return ("%s of net pay to %s first; remainder to paycard %s"
+                % (pct, other.lower(), masked))
+    dollars = "$%.2f" % (value / 100.0)
+    if enrollment["split_type"] == "remainder":
+        return ("%s to %s first; remainder of net pay to paycard %s"
+                % (dollars, other.lower(), masked))
+    if enrollment["priority"] == "paycard_first":
+        return ("%s to paycard %s first (capped at net pay);"
+                " remainder to %s" % (dollars, masked, other.lower()))
+    return ("%s to %s first (capped at net pay); remainder to"
+            " paycard %s" % (dollars, other.lower(), masked))
+
+
+def _paycard_enrollment_payload(conn, row):
+    emp = conn.execute(
+        "SELECT * FROM erp_acct_employees WHERE id = ?",
+        (row["employee_id"],)).fetchone()
+    other_method = (emp["payment_method"] or "") if emp else ""
+    return {
+        "id": row["id"], "employee_id": row["employee_id"],
+        "employee_name": ((emp["first_name"] + " " + emp["last_name"])
+                          if emp else
+                          "employee #%d" % row["employee_id"]),
+        "provider_name": row["provider_name"],
+        "card_last4": row["card_last4"],
+        "card_masked": "••••" + (row["card_last4"] or ""),
+        "status": row["status"], "enrolled_on": row["enrolled_on"],
+        "split_type": row["split_type"],
+        "split_value": int(row["split_value"] or 0),
+        "priority": row["priority"],
+        "split_description": _paycard_split_description(
+            row, other_method),
+        "other_method": other_method,
+        "other_method_label": ERP_PAYROLL_DISBURSEMENT_METHOD_LABELS.get(
+            other_method, "Not set"),
+        "notes": row["notes"] or "",
+        "created_by": row["created_by"] or "",
+        "created_at": row["created_at"] or "",
+        "updated_by": row["updated_by"] or "",
+        "updated_at": row["updated_at"] or "",
+    }
+
+
+def _paycard_load_payload(conn, row):
+    enrollment = conn.execute(
+        "SELECT * FROM erp_paycard_enrollments WHERE id = ?",
+        (row["enrollment_id"],)).fetchone()
+    emp_name = ""
+    card_masked = ""
+    provider = ""
+    if enrollment:
+        provider = enrollment["provider_name"]
+        card_masked = "••••" + (enrollment["card_last4"] or "")
+        emp = conn.execute(
+            "SELECT first_name, last_name FROM erp_acct_employees"
+            " WHERE id = ?", (enrollment["employee_id"],)).fetchone()
+        if emp:
+            emp_name = emp["first_name"] + " " + emp["last_name"]
+    return {
+        "id": row["id"], "enrollment_id": row["enrollment_id"],
+        "employee_id": (enrollment["employee_id"]
+                        if enrollment else None),
+        "employee_name": emp_name, "provider_name": provider,
+        "card_masked": card_masked, "payrun_id": row["payrun_id"],
+        "amount_cents": int(row["amount_cents"] or 0),
+        "loaded_on": row["loaded_on"], "reference": row["reference"],
+        "status": row["status"], "notes": row["notes"] or "",
+        "recorded_by": row["recorded_by"] or "",
+        "voided_by": row["voided_by"] or "",
+        "voided_at": row["voided_at"] or "",
+        "void_reason": row["void_reason"] or "",
+        "created_at": row["created_at"] or "",
+    }
+
+
+def _paycard_validate_fields(data, base=None):
+    """Validate enrollment fields from data, falling back to the
+    existing row (base) for edits. Returns (fields, error)."""
+    def pick(key, default=""):
+        if key in data and data.get(key) is not None:
+            return data.get(key)
+        if base is not None:
+            return base[key]
+        return default
+    provider = pick("provider_name")
+    if not isinstance(provider, str) or not provider.strip():
+        return None, ("provider_name is required (the paycard "
+                      "provider the card was issued by)")
+    if len(provider.strip()) > 100:
+        return None, "provider_name must be 100 characters or fewer"
+    last4 = pick("card_last4")
+    if not isinstance(last4, str) or len(last4.strip()) != 4 \
+            or not last4.strip().isdigit():
+        return None, ("card_last4 must be exactly the card's last "
+                      "4 digits -- never enter a full card number")
+    enrolled_on = pick("enrolled_on")
+    if not enrolled_on:
+        enrolled_on = datetime.now(timezone.utc).date().isoformat()
+    if not _acct_valid_date(enrolled_on):
+        return None, "enrolled_on must be YYYY-MM-DD"
+    split_type = pick("split_type")
+    if split_type not in ERP_PAYCARD_SPLIT_TYPES:
+        return None, ("split_type must be percent_bps, fixed_cents,"
+                      " or remainder")
+    split_value = _acct_int_cents(pick("split_value", None))
+    if split_value is None:
+        return None, ("split_value must be a whole number (basis "
+                      "points for percent_bps, cents otherwise)")
+    if split_type == "percent_bps" and not 1 <= split_value <= 10000:
+        return None, ("split_value for percent_bps must be 1 to"
+                      " 10000 basis points (0.01% to 100%)")
+    if split_type == "fixed_cents" and split_value <= 0:
+        return None, "split_value for fixed_cents must be above zero"
+    if split_type == "remainder" and split_value < 0:
+        return None, ("split_value for remainder is the fixed cents"
+                      " paid to the other method first and cannot"
+                      " be negative")
+    priority = pick("priority", "")
+    if not priority:
+        priority = ("other_first" if split_type == "remainder"
+                    else "paycard_first")
+    if priority not in ERP_PAYCARD_PRIORITIES:
+        return None, "priority must be paycard_first or other_first"
+    if split_type == "remainder" and priority != "other_first":
+        return None, ("a remainder split pays the fixed amount to"
+                      " the other method first, so priority must be"
+                      " other_first")
+    notes = pick("notes")
+    if not isinstance(notes, str) or len(notes) > 500:
+        return None, "notes must be 500 characters or fewer"
+    return {"provider_name": provider.strip(),
+            "card_last4": last4.strip(),
+            "enrolled_on": enrolled_on, "split_type": split_type,
+            "split_value": split_value, "priority": priority,
+            "notes": notes.strip()}, None
+
+
+def _paycard_expected_for_run(conn, run_id):
+    """Expected paycard loads for one pay run. Once a disbursement
+    is recorded its snapshot allocations are the expectation
+    (source 'disbursement'); before that the figure is a preview
+    computed from the run's lines and today's active enrollments
+    (source 'preview')."""
+    by_enrollment = {}
+    disb = _acct_get_disbursement(conn, run_id)
+    if disb:
+        source = "disbursement"
+        try:
+            snap = json.loads(disb["lines_json"] or "[]")
+        except (ValueError, TypeError):
+            snap = []
+        for line in snap:
+            for alloc in line.get("allocations") or []:
+                if alloc.get("method") != "paycard":
+                    continue
+                eid = alloc.get("enrollment_id")
+                entry = by_enrollment.setdefault(eid, {
+                    "enrollment_id": eid,
+                    "employee_id": line.get("employee_id"),
+                    "employee_name": line.get("employee_name") or "",
+                    "card_masked": "••••" + (alloc.get("card_last4")
+                                             or ""),
+                    "expected_cents": 0})
+                entry["expected_cents"] += int(
+                    alloc.get("amount_cents") or 0)
+    else:
+        source = "preview"
+        lines = conn.execute(
+            "SELECT * FROM erp_acct_payrun_lines WHERE payrun_id = ?"
+            " ORDER BY id", (run_id,)).fetchall()
+        for line in lines:
+            enrollment = _paycard_active_enrollment(
+                conn, line["employee_id"])
+            if not enrollment:
+                continue
+            emp = conn.execute(
+                "SELECT * FROM erp_acct_employees WHERE id = ?",
+                (line["employee_id"],)).fetchone()
+            alloc = _paycard_allocation(
+                enrollment,
+                (emp["payment_method"] or "") if emp else "",
+                line["net_cents"])
+            if alloc["paycard_cents"] <= 0:
+                continue
+            by_enrollment[enrollment["id"]] = {
+                "enrollment_id": enrollment["id"],
+                "employee_id": line["employee_id"],
+                "employee_name": (
+                    (emp["first_name"] + " " + emp["last_name"])
+                    if emp else "employee #%d" % line["employee_id"]),
+                "card_masked": "••••" + enrollment["card_last4"],
+                "expected_cents": alloc["paycard_cents"]}
+    rows = sorted(by_enrollment.values(),
+                  key=lambda r: (r["employee_name"] or ""))
+    return {"source": source, "by_enrollment": rows,
+            "expected_cents": sum(r["expected_cents"] for r in rows)}
+
+
+def _paycard_reconciliation(conn, run_id):
+    expected = _paycard_expected_for_run(conn, run_id)
+    loaded_rows = conn.execute(
+        "SELECT enrollment_id,"
+        " COALESCE(SUM(amount_cents), 0) AS s"
+        " FROM erp_paycard_loads"
+        " WHERE payrun_id = ? AND status = 'recorded'"
+        " GROUP BY enrollment_id", (run_id,)).fetchall()
+    loaded_by = {r["enrollment_id"]: int(r["s"] or 0)
+                 for r in loaded_rows}
+    rows = []
+    seen = set()
+    for entry in expected["by_enrollment"]:
+        eid = entry["enrollment_id"]
+        seen.add(eid)
+        loaded = loaded_by.get(eid, 0)
+        rows.append(dict(entry, loaded_cents=loaded,
+                         variance_cents=loaded
+                         - entry["expected_cents"]))
+    for eid, loaded in loaded_by.items():
+        if eid in seen:
+            continue
+        enrollment = conn.execute(
+            "SELECT * FROM erp_paycard_enrollments WHERE id = ?",
+            (eid,)).fetchone()
+        name = ""
+        masked = ""
+        if enrollment:
+            masked = "••••" + enrollment["card_last4"]
+            emp = conn.execute(
+                "SELECT first_name, last_name"
+                " FROM erp_acct_employees WHERE id = ?",
+                (enrollment["employee_id"],)).fetchone()
+            if emp:
+                name = emp["first_name"] + " " + emp["last_name"]
+        rows.append({"enrollment_id": eid,
+                     "employee_id": (enrollment["employee_id"]
+                                     if enrollment else None),
+                     "employee_name": name, "card_masked": masked,
+                     "expected_cents": 0, "loaded_cents": loaded,
+                     "variance_cents": loaded})
+    expected_cents = expected["expected_cents"]
+    loaded_cents = sum(loaded_by.values())
+    variance = loaded_cents - expected_cents
+    if expected_cents == 0 and loaded_cents == 0:
+        status = "no_paycard_expected"
+    elif variance == 0:
+        status = "matched"
+    elif variance < 0:
+        status = "under_loaded"
+    else:
+        status = "over_loaded"
+    return {"payrun_id": run_id, "source": expected["source"],
+            "expected_cents": expected_cents,
+            "loaded_cents": loaded_cents,
+            "variance_cents": variance, "status": status,
+            "rows": rows}
+
+
+def _paycard_summary(conn):
+    counts = {s: 0 for s in ERP_PAYCARD_STATUSES}
+    for row in conn.execute(
+            "SELECT status, COUNT(*) AS c"
+            " FROM erp_paycard_enrollments GROUP BY status").fetchall():
+        if row["status"] in counts:
+            counts[row["status"]] = int(row["c"] or 0)
+    today = datetime.now(timezone.utc).date()
+    upcoming = []
+    upcoming_total = 0
+    runs = conn.execute(
+        "SELECT * FROM erp_acct_payruns"
+        " WHERE status IN ('draft', 'approved') ORDER BY pay_date, id"
+    ).fetchall()
+    for run in runs:
+        if _acct_get_disbursement(conn, run["id"]):
+            continue
+        expected = _paycard_expected_for_run(conn, run["id"])
+        if expected["expected_cents"] <= 0:
+            continue
+        upcoming.append({
+            "payrun_id": run["id"], "pay_date": run["pay_date"],
+            "period_start": run["period_start"],
+            "period_end": run["period_end"],
+            "run_status": run["status"],
+            "expected_cents": expected["expected_cents"],
+            "employee_count": len(expected["by_enrollment"])})
+        upcoming_total += expected["expected_cents"]
+    unloaded = []
+    unloaded_total = 0
+    disb_rows = conn.execute(
+        "SELECT d.payrun_id, d.disbursed_date, r.pay_date"
+        " FROM erp_acct_payroll_disbursements d"
+        " JOIN erp_acct_payruns r ON r.id = d.payrun_id"
+        " ORDER BY d.disbursed_date, d.payrun_id").fetchall()
+    for disb in disb_rows:
+        recon = _paycard_reconciliation(conn, disb["payrun_id"])
+        short = recon["expected_cents"] - recon["loaded_cents"]
+        if short <= 0:
+            continue
+        age_days = None
+        try:
+            age_days = (today - datetime.strptime(
+                disb["disbursed_date"], "%Y-%m-%d").date()).days
+        except (ValueError, TypeError):
+            age_days = None
+        unloaded.append({
+            "payrun_id": disb["payrun_id"],
+            "pay_date": disb["pay_date"],
+            "disbursed_date": disb["disbursed_date"],
+            "expected_cents": recon["expected_cents"],
+            "loaded_cents": recon["loaded_cents"],
+            "unloaded_cents": short, "age_days": age_days})
+        unloaded_total += short
+    return {"enrollment_counts": counts,
+            "enrolled_count": counts["enrolled"] + counts["active"]
+            + counts["suspended"],
+            "active_count": counts["active"],
+            "upcoming_runs": upcoming,
+            "upcoming_expected_cents": upcoming_total,
+            "unloaded": unloaded,
+            "unloaded_total_cents": unloaded_total,
+            "provider_note": ERP_PAYCARD_PROVIDER_NOTE}
+
+
+@app.get("/api/erp/accounting/payroll/paycards")
+def erp_paycards_list():
+    _, err = _erp_check_perm("payroll.read")
+    if err:
+        return err
+    conn = db()
+    enrollments = [_paycard_enrollment_payload(conn, r) for r in
+                   conn.execute(
+                       "SELECT * FROM erp_paycard_enrollments"
+                       " ORDER BY status = 'closed', id").fetchall()]
+    loads = [_paycard_load_payload(conn, r) for r in conn.execute(
+        "SELECT * FROM erp_paycard_loads ORDER BY id DESC").fetchall()]
+    summary = _paycard_summary(conn)
+    conn.close()
+    return jsonify(enrollments=enrollments, loads=loads,
+                   summary=summary,
+                   provider_note=ERP_PAYCARD_PROVIDER_NOTE)
+
+
+@app.post("/api/erp/accounting/payroll/paycards/enrollments")
+def erp_paycards_create_enrollment():
+    actor, err = _erp_check_perm("payroll.write")
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    employee_id = _acct_int_cents(data.get("employee_id"))
+    if employee_id is None:
+        return jsonify(error="employee_id is required (the payroll"
+                             " employee)"), 400
+    status = (data.get("status") or "enrolled").strip()
+    if status not in ("enrolled", "active"):
+        return jsonify(error="a new enrollment starts as enrolled"
+                             " or active"), 400
+    fields, error = _paycard_validate_fields(data)
+    if error:
+        return jsonify(error=error), 400
+    conn = db()
+    emp = conn.execute(
+        "SELECT * FROM erp_acct_employees WHERE id = ?",
+        (employee_id,)).fetchone()
+    if not emp:
+        conn.close()
+        return jsonify(error="payroll employee not found"), 404
+    if not int(emp["active"] or 0):
+        conn.close()
+        return jsonify(error="that payroll employee is inactive --"
+                             " reactivate them before enrolling a"
+                             " paycard"), 400
+    if _paycard_open_enrollment(conn, employee_id):
+        conn.close()
+        return jsonify(error="that employee already has an open"
+                             " paycard enrollment (enrolled, active,"
+                             " or suspended) -- close it before"
+                             " enrolling another card"), 409
+    now = datetime.now(timezone.utc).isoformat()
+    cur = conn.execute(
+        "INSERT INTO erp_paycard_enrollments (employee_id,"
+        " provider_name, card_last4, status, enrolled_on,"
+        " split_type, split_value, priority, notes, created_by,"
+        " created_at, updated_by, updated_at)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (employee_id, fields["provider_name"], fields["card_last4"],
+         status, fields["enrolled_on"], fields["split_type"],
+         fields["split_value"], fields["priority"], fields["notes"],
+         actor or "", now, actor or "", now))
+    enrollment_id = cur.lastrowid
+    _acct_audit(conn, actor, "payroll.paycard.enrollment_create",
+                "paycard_enrollment", enrollment_id,
+                "paycard enrollment #%d for %s %s: %s card"
+                " ••••%s, %s, %s %d %s -- register only, no card"
+                " issued or money moved by the ERP"
+                % (enrollment_id, emp["first_name"], emp["last_name"],
+                   fields["provider_name"], fields["card_last4"],
+                   status, fields["split_type"],
+                   fields["split_value"], fields["priority"]))
+    conn.commit()
+    row = conn.execute(
+        "SELECT * FROM erp_paycard_enrollments WHERE id = ?",
+        (enrollment_id,)).fetchone()
+    out = _paycard_enrollment_payload(conn, row)
+    conn.close()
+    return jsonify(enrollment=out), 201
+
+
+@app.post("/api/erp/accounting/payroll/paycards/enrollments/"
+          "<int:enrollment_id>")
+def erp_paycards_edit_enrollment(enrollment_id):
+    actor, err = _erp_check_perm("payroll.write")
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    conn = db()
+    row = conn.execute(
+        "SELECT * FROM erp_paycard_enrollments WHERE id = ?",
+        (enrollment_id,)).fetchone()
+    if not row:
+        conn.close()
+        return jsonify(error="paycard enrollment not found"), 404
+    if row["status"] == "closed":
+        conn.close()
+        return jsonify(error="a closed enrollment is history and"
+                             " cannot be edited -- enroll a new card"
+                             " instead"), 409
+    fields, error = _paycard_validate_fields(data, base=row)
+    if error:
+        conn.close()
+        return jsonify(error=error), 400
+    now = datetime.now(timezone.utc).isoformat()
+    conn.execute(
+        "UPDATE erp_paycard_enrollments SET provider_name = ?,"
+        " card_last4 = ?, enrolled_on = ?, split_type = ?,"
+        " split_value = ?, priority = ?, notes = ?,"
+        " updated_by = ?, updated_at = ? WHERE id = ?",
+        (fields["provider_name"], fields["card_last4"],
+         fields["enrolled_on"], fields["split_type"],
+         fields["split_value"], fields["priority"], fields["notes"],
+         actor or "", now, enrollment_id))
+    _acct_audit(conn, actor, "payroll.paycard.enrollment_edit",
+                "paycard_enrollment", enrollment_id,
+                "paycard enrollment #%d edited: %s card ••••%s,"
+                " %s %d %s"
+                % (enrollment_id, fields["provider_name"],
+                   fields["card_last4"], fields["split_type"],
+                   fields["split_value"], fields["priority"]))
+    conn.commit()
+    row = conn.execute(
+        "SELECT * FROM erp_paycard_enrollments WHERE id = ?",
+        (enrollment_id,)).fetchone()
+    out = _paycard_enrollment_payload(conn, row)
+    conn.close()
+    return jsonify(enrollment=out)
+
+
+@app.post("/api/erp/accounting/payroll/paycards/enrollments/"
+          "<int:enrollment_id>/status")
+def erp_paycards_enrollment_status(enrollment_id):
+    actor, err = _erp_check_perm("payroll.write")
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    status = (data.get("status") or "").strip()
+    if status not in ERP_PAYCARD_STATUSES:
+        return jsonify(error="status must be enrolled, active,"
+                             " suspended, or closed"), 400
+    conn = db()
+    row = conn.execute(
+        "SELECT * FROM erp_paycard_enrollments WHERE id = ?",
+        (enrollment_id,)).fetchone()
+    if not row:
+        conn.close()
+        return jsonify(error="paycard enrollment not found"), 404
+    allowed = {"enrolled": ("active", "suspended", "closed"),
+               "active": ("suspended", "closed"),
+               "suspended": ("active", "closed"),
+               "closed": ()}
+    if status == row["status"]:
+        conn.close()
+        return jsonify(error="enrollment is already %s" % status), 409
+    if status not in allowed[row["status"]]:
+        conn.close()
+        return jsonify(error="a %s enrollment cannot move to %s"
+                             % (row["status"], status)), 409
+    now = datetime.now(timezone.utc).isoformat()
+    conn.execute(
+        "UPDATE erp_paycard_enrollments SET status = ?,"
+        " updated_by = ?, updated_at = ? WHERE id = ?",
+        (status, actor or "", now, enrollment_id))
+    _acct_audit(conn, actor, "payroll.paycard.enrollment_status",
+                "paycard_enrollment", enrollment_id,
+                "paycard enrollment #%d (card ••••%s) %s -> %s"
+                % (enrollment_id, row["card_last4"], row["status"],
+                   status))
+    conn.commit()
+    row = conn.execute(
+        "SELECT * FROM erp_paycard_enrollments WHERE id = ?",
+        (enrollment_id,)).fetchone()
+    out = _paycard_enrollment_payload(conn, row)
+    conn.close()
+    return jsonify(enrollment=out)
+
+
+@app.post("/api/erp/accounting/payroll/paycards/preview")
+def erp_paycards_preview():
+    """Split preview for one enrollment (or one employee's open
+    enrollment) at a given net pay. Read-only math; nothing is
+    recorded and no money moves."""
+    _, err = _erp_check_perm("payroll.read")
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    net_cents = _acct_int_cents(data.get("net_cents"))
+    if net_cents is None or net_cents < 0:
+        return jsonify(error="net_cents must be whole cents, zero"
+                             " or more"), 400
+    conn = db()
+    enrollment = None
+    if data.get("enrollment_id") is not None:
+        enrollment_id = _acct_int_cents(data.get("enrollment_id"))
+        if enrollment_id is None:
+            conn.close()
+            return jsonify(error="enrollment_id must be a whole"
+                                 " number"), 400
+        enrollment = conn.execute(
+            "SELECT * FROM erp_paycard_enrollments WHERE id = ?",
+            (enrollment_id,)).fetchone()
+        if not enrollment:
+            conn.close()
+            return jsonify(error="paycard enrollment not found"), 404
+    elif data.get("employee_id") is not None:
+        employee_id = _acct_int_cents(data.get("employee_id"))
+        if employee_id is None:
+            conn.close()
+            return jsonify(error="employee_id must be a whole"
+                                 " number"), 400
+        enrollment = _paycard_open_enrollment(conn, employee_id)
+        if not enrollment:
+            conn.close()
+            return jsonify(error="that employee has no open paycard"
+                                 " enrollment to preview"), 404
+    else:
+        conn.close()
+        return jsonify(error="enrollment_id or employee_id is"
+                             " required"), 400
+    emp = conn.execute(
+        "SELECT * FROM erp_acct_employees WHERE id = ?",
+        (enrollment["employee_id"],)).fetchone()
+    other_method = (emp["payment_method"] or "") if emp else ""
+    alloc = _paycard_allocation(enrollment, other_method, net_cents)
+    out = {"enrollment": _paycard_enrollment_payload(conn, enrollment),
+           "net_cents": alloc["net_cents"],
+           "paycard_cents": alloc["paycard_cents"],
+           "remainder_cents": alloc["remainder_cents"],
+           "remainder_method": alloc["remainder_method"],
+           "remainder_method_label":
+               ERP_PAYROLL_DISBURSEMENT_METHOD_LABELS.get(
+                   alloc["remainder_method"], "Not set"),
+           "allocations": alloc["allocations"],
+           "applies_at_disbursement":
+               enrollment["status"] == "active",
+           "note": ("Preview only -- nothing is recorded and no"
+                    " money moves. The split applies at"
+                    " disbursement only while the enrollment is"
+                    " active."
+                    if enrollment["status"] == "active" else
+                    "Preview only -- this enrollment is %s, so the"
+                    " split does NOT apply at disbursement until it"
+                    " is active." % enrollment["status"])}
+    conn.close()
+    return jsonify(preview=out)
+
+
+@app.post("/api/erp/accounting/payroll/paycards/preview-payrun")
+def erp_paycards_preview_payrun():
+    """Per-line split preview for a whole pay run (read-only)."""
+    _, err = _erp_check_perm("payroll.read")
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    run_id = _acct_int_cents(data.get("payrun_id"))
+    if run_id is None:
+        return jsonify(error="payrun_id is required"), 400
+    conn = db()
+    run = conn.execute(
+        "SELECT * FROM erp_acct_payruns WHERE id = ?",
+        (run_id,)).fetchone()
+    if not run:
+        conn.close()
+        return jsonify(error="pay run not found"), 404
+    lines = conn.execute(
+        "SELECT * FROM erp_acct_payrun_lines WHERE payrun_id = ?"
+        " ORDER BY id", (run_id,)).fetchall()
+    rows = []
+    total_paycard = 0
+    total_remainder = 0
+    for line in lines:
+        emp = conn.execute(
+            "SELECT * FROM erp_acct_employees WHERE id = ?",
+            (line["employee_id"],)).fetchone()
+        name = ((emp["first_name"] + " " + emp["last_name"]) if emp
+                else "employee #%d" % line["employee_id"])
+        other_method = (emp["payment_method"] or "") if emp else ""
+        enrollment = _paycard_active_enrollment(
+            conn, line["employee_id"])
+        net = int(line["net_cents"] or 0)
+        if enrollment:
+            alloc = _paycard_allocation(enrollment, other_method, net)
+            paycard_cents = alloc["paycard_cents"]
+            remainder_cents = alloc["remainder_cents"]
+            card_masked = "••••" + enrollment["card_last4"]
+            enrollment_id = enrollment["id"]
+        else:
+            paycard_cents = 0
+            remainder_cents = net
+            card_masked = ""
+            enrollment_id = None
+        total_paycard += paycard_cents
+        total_remainder += remainder_cents
+        rows.append({
+            "payrun_line_id": line["id"],
+            "employee_id": line["employee_id"],
+            "employee_name": name, "net_cents": net,
+            "enrollment_id": enrollment_id,
+            "card_masked": card_masked,
+            "paycard_cents": paycard_cents,
+            "remainder_cents": remainder_cents,
+            "remainder_method": other_method,
+            "remainder_method_label":
+                ERP_PAYROLL_DISBURSEMENT_METHOD_LABELS.get(
+                    other_method, "Not set")})
+    conn.close()
+    return jsonify(payrun_id=run_id, run_status=run["status"],
+                   rows=rows, total_paycard_cents=total_paycard,
+                   total_remainder_cents=total_remainder,
+                   note="Preview only -- nothing is recorded and no"
+                        " money moves. Active enrollments split at"
+                        " disbursement; everyone else is unchanged.")
+
+
+@app.get("/api/erp/accounting/payroll/paycards/loads")
+def erp_paycards_loads_list():
+    _, err = _erp_check_perm("payroll.read")
+    if err:
+        return err
+    conn = db()
+    loads = [_paycard_load_payload(conn, r) for r in conn.execute(
+        "SELECT * FROM erp_paycard_loads ORDER BY id DESC").fetchall()]
+    conn.close()
+    return jsonify(loads=loads)
+
+
+@app.post("/api/erp/accounting/payroll/paycards/loads")
+def erp_paycards_create_load():
+    """Record a provider load confirmation an admin received
+    outside the ERP. Recording moves no money."""
+    actor, err = _erp_check_perm("payroll.write")
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    enrollment_id = _acct_int_cents(data.get("enrollment_id"))
+    if enrollment_id is None:
+        return jsonify(error="enrollment_id is required"), 400
+    amount = _acct_int_cents(data.get("amount_cents"))
+    if amount is None or amount <= 0:
+        return jsonify(error="amount_cents must be whole cents"
+                             " greater than zero"), 400
+    loaded_on = (data.get("loaded_on") or "").strip() \
+        if isinstance(data.get("loaded_on"), str) else ""
+    if not loaded_on:
+        loaded_on = datetime.now(timezone.utc).date().isoformat()
+    if not _acct_valid_date(loaded_on):
+        return jsonify(error="loaded_on must be YYYY-MM-DD"), 400
+    reference = data.get("reference")
+    if not isinstance(reference, str) or not reference.strip():
+        return jsonify(error="reference is required (the provider"
+                             " load confirmation reference)"), 400
+    if len(reference.strip()) > 100:
+        return jsonify(error="reference must be 100 characters or"
+                             " fewer"), 400
+    notes = data.get("notes") or ""
+    if not isinstance(notes, str) or len(notes) > 500:
+        return jsonify(error="notes must be 500 characters or"
+                             " fewer"), 400
+    payrun_id = None
+    if data.get("payrun_id") not in (None, ""):
+        payrun_id = _acct_int_cents(data.get("payrun_id"))
+        if payrun_id is None:
+            return jsonify(error="payrun_id must be a whole"
+                                 " number"), 400
+    conn = db()
+    enrollment = conn.execute(
+        "SELECT * FROM erp_paycard_enrollments WHERE id = ?",
+        (enrollment_id,)).fetchone()
+    if not enrollment:
+        conn.close()
+        return jsonify(error="paycard enrollment not found"), 404
+    if payrun_id is not None and not conn.execute(
+            "SELECT 1 FROM erp_acct_payruns WHERE id = ?",
+            (payrun_id,)).fetchone():
+        conn.close()
+        return jsonify(error="pay run not found"), 404
+    now = datetime.now(timezone.utc).isoformat()
+    cur = conn.execute(
+        "INSERT INTO erp_paycard_loads (enrollment_id, payrun_id,"
+        " amount_cents, loaded_on, reference, status, notes,"
+        " recorded_by, created_by, created_at, updated_by,"
+        " updated_at) VALUES (?, ?, ?, ?, ?, 'recorded', ?, ?, ?,"
+        " ?, ?, ?)",
+        (enrollment_id, payrun_id, amount, loaded_on,
+         reference.strip(), notes.strip(), actor or "", actor or "",
+         now, actor or "", now))
+    load_id = cur.lastrowid
+    _acct_audit(conn, actor, "payroll.paycard.load_record",
+                "paycard_load", load_id,
+                "paycard load #%d recorded: %d cents to enrollment"
+                " #%d (card ••••%s) on %s ref %s%s -- provider"
+                " confirmation recorded, no money moved by the ERP"
+                % (load_id, amount, enrollment_id,
+                   enrollment["card_last4"], loaded_on,
+                   reference.strip(),
+                   " for pay run #%d" % payrun_id if payrun_id
+                   else ""))
+    conn.commit()
+    row = conn.execute(
+        "SELECT * FROM erp_paycard_loads WHERE id = ?",
+        (load_id,)).fetchone()
+    out = _paycard_load_payload(conn, row)
+    conn.close()
+    return jsonify(load=out), 201
+
+
+@app.post("/api/erp/accounting/payroll/paycards/loads/"
+          "<int:load_id>/void")
+def erp_paycards_void_load(load_id):
+    actor, err = _erp_check_perm("payroll.write")
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    reason = data.get("reason") or ""
+    if not isinstance(reason, str) or len(reason) > 500:
+        return jsonify(error="reason must be 500 characters or"
+                             " fewer"), 400
+    conn = db()
+    row = conn.execute(
+        "SELECT * FROM erp_paycard_loads WHERE id = ?",
+        (load_id,)).fetchone()
+    if not row:
+        conn.close()
+        return jsonify(error="paycard load not found"), 404
+    if row["status"] == "voided":
+        conn.close()
+        return jsonify(error="that load is already voided"), 409
+    now = datetime.now(timezone.utc).isoformat()
+    conn.execute(
+        "UPDATE erp_paycard_loads SET status = 'voided',"
+        " voided_by = ?, voided_at = ?, void_reason = ?,"
+        " updated_by = ?, updated_at = ? WHERE id = ?",
+        (actor or "", now, reason.strip(), actor or "", now, load_id))
+    _acct_audit(conn, actor, "payroll.paycard.load_void",
+                "paycard_load", load_id,
+                "paycard load #%d voided (%d cents, ref %s)%s --"
+                " row kept as history"
+                % (load_id, int(row["amount_cents"] or 0),
+                   row["reference"],
+                   ": " + reason.strip() if reason.strip() else ""))
+    conn.commit()
+    row = conn.execute(
+        "SELECT * FROM erp_paycard_loads WHERE id = ?",
+        (load_id,)).fetchone()
+    out = _paycard_load_payload(conn, row)
+    conn.close()
+    return jsonify(load=out)
+
+
+@app.get("/api/erp/accounting/payroll/paycards/reconciliation")
+def erp_paycards_reconciliation():
+    _, err = _erp_check_perm("payroll.read")
+    if err:
+        return err
+    run_id = _acct_int_cents(request.args.get("payrun_id"))
+    if run_id is None:
+        return jsonify(error="payrun_id query parameter is"
+                             " required"), 400
+    conn = db()
+    run = conn.execute(
+        "SELECT * FROM erp_acct_payruns WHERE id = ?",
+        (run_id,)).fetchone()
+    if not run:
+        conn.close()
+        return jsonify(error="pay run not found"), 404
+    recon = _paycard_reconciliation(conn, run_id)
+    recon["pay_date"] = run["pay_date"]
+    recon["run_status"] = run["status"]
+    recon["note"] = (
+        "Expected is the paycard allocation recorded on the"
+        " disbursement; loaded is the provider confirmations"
+        " recorded here. A variance is flagged, never adjusted"
+        " automatically."
+        if recon["source"] == "disbursement" else
+        "No disbursement is recorded for this run yet, so expected"
+        " is a preview from today's active enrollments, not a"
+        " recorded allocation.")
+    conn.close()
+    return jsonify(reconciliation=recon)
+
+
+@app.get("/api/erp/hr/me/paycard")
+def hr_my_paycard():
+    """Own paycard status (My HR, read-only): masked card, split,
+    last recorded load. No enrollment workflow here -- enrolling
+    is an HR/provider step, so the card says to ask HR."""
+    _, err = _require_erp()
+    if err:
+        return err
+    conn = db()
+    emp, err_resp = _hr_me_resolve(conn)
+    if err_resp:
+        conn.close()
+        return err_resp
+    payroll_id = emp["payroll_employee_id"]
+    if not payroll_id:
+        conn.close()
+        return jsonify(paycard=None, linked=False,
+                       note="No payroll record is linked to your HR"
+                            " record yet, so no paycard can be"
+                            " shown -- ask HR to link one. Paycards"
+                            " are issued by an outside provider; ask"
+                            " HR if you want to enroll.")
+    enrollment = _paycard_open_enrollment(conn, payroll_id)
+    if not enrollment:
+        conn.close()
+        return jsonify(paycard=None, linked=True,
+                       note="You have no paycard enrollment on file."
+                            " Paycards are issued by an outside"
+                            " provider -- ask HR if you want to"
+                            " enroll or change how your pay splits.")
+    payload = _paycard_enrollment_payload(conn, enrollment)
+    last_load = conn.execute(
+        "SELECT * FROM erp_paycard_loads"
+        " WHERE enrollment_id = ? AND status = 'recorded'"
+        " ORDER BY loaded_on DESC, id DESC LIMIT 1",
+        (enrollment["id"],)).fetchone()
+    payload["last_load"] = (
+        {"amount_cents": int(last_load["amount_cents"] or 0),
+         "loaded_on": last_load["loaded_on"],
+         "reference": last_load["reference"]}
+        if last_load else None)
+    conn.close()
+    return jsonify(paycard=payload, linked=True,
+                   note="Read-only: your card is issued and loaded"
+                        " by the provider named above, not by this"
+                        " system. Ask HR to enroll, change your"
+                        " split, or report a lost card.")
 
 @app.post("/api/erp/accounting/payroll/runs/<int:run_id>/lines/<int:line_id>/unfeed")
 def erp_acct_payroll_line_unfeed(run_id, line_id):
@@ -92529,6 +97992,12 @@ def erp_acct_payroll_line_unfeed(run_id, line_id):
             "UPDATE erp_store_timeclock SET payrun_line_id = NULL"
             " WHERE id = ? AND payrun_line_id = ?",
             (tc_id, line_id))
+    # P2M12/P2M9: un-feeding releases any scheduled garnishment
+    # withholding and EWA deduction on the line.
+    _garnishment_release_line_deduction(
+        conn, actor, line_id, "line un-fed from draft run")
+    _ewa_release_line_deduction(conn, actor, line_id,
+                                "line un-fed from draft run")
     conn.execute("DELETE FROM erp_acct_payrun_lines WHERE id = ?",
                  (line_id,))
     # Recompute the run totals from the remaining lines. Employer SS
@@ -92550,6 +98019,17 @@ def erp_acct_payroll_line_unfeed(run_id, line_id):
         "medicare_cents": sum(int(l["medicare_cents"] or 0)
                               for l in remaining),
         "net_cents": sum(int(l["net_cents"] or 0) for l in remaining),
+        # P2M7: computed state withholding only (NULL = not
+        # configured / legacy, contributes nothing).
+        "state_cents": sum(int(l["state_cents"] or 0)
+                           for l in remaining),
+        "ewa_cents": sum(int(l["ewa_deduction_cents"] or 0)
+                         for l in remaining
+                         if "ewa_deduction_cents" in l.keys()),
+        "garnishment_cents": sum(
+            int(l["garnishment_deduction_cents"] or 0)
+            for l in remaining
+            if "garnishment_deduction_cents" in l.keys()),
     }
     totals["employer_ss_cents"] = totals["ss_cents"]
     totals["employer_medicare_cents"] = sum(
@@ -92562,11 +98042,16 @@ def erp_acct_payroll_line_unfeed(run_id, line_id):
         "UPDATE erp_acct_payruns SET gross_cents = ?,"
         " federal_withheld_cents = ?, ss_cents = ?, medicare_cents = ?,"
         " employer_tax_cents = ?, employer_ss_cents = ?,"
-        " employer_medicare_cents = ?, net_cents = ? WHERE id = ?",
+        " employer_medicare_cents = ?, net_cents = ?,"
+        " state_withheld_cents = ?, ewa_deduction_cents = ?,"
+        " garnishment_deduction_cents = ?"
+        " WHERE id = ?",
         (totals["gross_cents"], totals["federal_cents"],
          totals["ss_cents"], totals["medicare_cents"],
          totals["employer_tax_cents"], totals["employer_ss_cents"],
-         totals["employer_medicare_cents"], totals["net_cents"], run_id))
+         totals["employer_medicare_cents"], totals["net_cents"],
+         totals["state_cents"], totals["ewa_cents"],
+         totals["garnishment_cents"], run_id))
     _acct_audit(conn, actor, "payroll.run.unfeed", "payroll_run", run_id,
                 "un-fed line #%d (%s, %d timeclock rows) from draft run #%d"
                 % (line_id, emp_name, len(tc_ids), run_id))
@@ -93193,6 +98678,2871 @@ def erp_acct_delete_payroll_tax_form(form_id):
     return jsonify(deleted=True)
 
 
+# ---- Phase 2 module 1 (SOP 9.48): payroll tax filing/deposits prep ----
+# Filing calendar + admin-configured due-date rules + federal deposit
+# schedule/register + 941/W-2/state form-data preparation + provider
+# export. PREPARATION ONLY: no filing service is connected, nothing is
+# submitted to the IRS/EFTPS/state, and no deposit is made from here.
+# Actual filing/depositing is a separate purchase/process; this layer
+# computes what would be due from PAID pay runs (stored figures only)
+# and records filed/deposited facts the admin types in afterwards
+# (date + confirmation reference). Due-date/deposit parameters are
+# admin-configured; labelled defaults must be verified by the admin --
+# the ERP does not assert IRS/state rules or determine depositor
+# status. Overdue/late is computed at read time, never stored.
+
+ERP_PAYROLL_FORM_TYPES = ("941", "W-2", "W-3", "state_unemployment",
+                          "state_withholding", "other")
+ERP_PAYROLL_PREP_LABEL = "preparation data — not filed"
+
+
+def _payroll_prep_today():
+    return datetime.now(timezone.utc).date()
+
+
+def _payroll_prep_date(value, field):
+    """(date, None) or (None, error) for a YYYY-MM-DD string."""
+    try:
+        return date.fromisoformat((value or "").strip()), None
+    except (ValueError, AttributeError):
+        return None, "%s must be a date like 2026-04-30" % field
+
+
+def _payroll_month_end(year, month):
+    nxt = date(year + (month == 12), month % 12 + 1, 1)
+    return nxt - timedelta(days=1)
+
+
+def _payroll_add_months(d, months, day):
+    total = (d.year * 12 + (d.month - 1)) + months
+    year, month = total // 12, total % 12 + 1
+    return date(year, month,
+                min(day, _payroll_month_end(year, month).day))
+
+
+def _payroll_calendar_dict(row, today=None):
+    today = today or _payroll_prep_today()
+    d = dict(row)
+    d["overdue"] = bool(d["status"] != "filed"
+                        and d["due_date"] < today.isoformat())
+    d["display_status"] = "overdue" if d["overdue"] else d["status"]
+    return d
+
+
+def _payroll_rule_dict(row):
+    d = dict(row)
+    for k in ("is_default_template", "verified", "active"):
+        d[k] = bool(d[k])
+    d["label"] = ("default template — verify before relying on it"
+                  if d["is_default_template"] and not d["verified"]
+                  else "")
+    return d
+
+
+def _payroll_deposit_settings(conn):
+    row = conn.execute(
+        "SELECT * FROM erp_payroll_deposit_settings WHERE id = 1"
+    ).fetchone()
+    if row:
+        d = dict(row)
+        d["is_default"] = False
+    else:
+        # Labelled defaults, not stored and not asserted as IRS
+        # rules: monthly, due day 15 of the next month, semiweekly
+        # due 7 days after the half-week period end, weekend rolls
+        # to Monday. Lookback figures start unset (null).
+        d = {"id": 1, "schedule_type": "monthly", "monthly_due_day": 15,
+             "semiweekly_due_offset_days": 7, "weekend_roll": "next",
+             "lookback_threshold_cents": None,
+             "lookback_liability_cents": None, "notes": "",
+             "updated_by": "", "updated_at": "", "is_default": True}
+    thr, liab = (d["lookback_threshold_cents"],
+                 d["lookback_liability_cents"])
+    if thr is None or liab is None:
+        d["suggested_schedule"] = None
+        d["suggested_reason"] = ("lookback threshold/liability not set"
+                                 " — no suggestion")
+    else:
+        d["suggested_schedule"] = ("semiweekly" if liab > thr
+                                   else "monthly")
+        d["suggested_reason"] = (
+            "admin-entered lookback liability vs admin-entered "
+            "threshold; suggestion only — the selector above governs")
+    d["label"] = ("defaults — verify against your IRS deposit "
+                  "schedule notice" if d["is_default"] else
+                  "admin-configured — verify against your IRS "
+                  "deposit schedule notice")
+    return d
+
+
+def _payroll_deposit_dict(row, today=None):
+    today = today or _payroll_prep_today()
+    d = dict(row)
+    try:
+        d["run_ids"] = json.loads(row["run_ids"] or "[]")
+    except (ValueError, TypeError):
+        d["run_ids"] = []
+    d["late"] = bool(d["status"] != "deposited"
+                     and d["due_date"] < today.isoformat())
+    d["display_status"] = "late" if d["late"] else d["status"]
+    d["deposited_late"] = bool(
+        d["status"] == "deposited" and d["deposited_date"]
+        and d["deposited_date"] > d["due_date"])
+    return d
+
+
+def _payroll_weekend_roll(d, mode):
+    if mode == "next":
+        while d.weekday() >= 5:
+            d += timedelta(days=1)
+    elif mode == "previous":
+        while d.weekday() >= 5:
+            d -= timedelta(days=1)
+    return d
+
+
+def _payroll_deposit_period(pay_date, settings):
+    """(period_label, period_start, period_end, due_date) for one
+    pay date under the admin-configured schedule. Monthly groups by
+    calendar month, due monthly_due_day of the next month.
+    Semiweekly groups Mon-Wed / Thu-Sun half-weeks, due
+    semiweekly_due_offset_days after the half-week ends. This is
+    the admin's configured approximation, not an IRS determination."""
+    if settings["schedule_type"] == "semiweekly":
+        monday = pay_date - timedelta(days=pay_date.weekday())
+        if pay_date.weekday() <= 2:
+            start, end = monday, monday + timedelta(days=2)
+        else:
+            start, end = (monday + timedelta(days=3),
+                          monday + timedelta(days=6))
+        due = end + timedelta(
+            days=int(settings["semiweekly_due_offset_days"]))
+        label = "%s to %s" % (start.isoformat(), end.isoformat())
+    else:
+        start = date(pay_date.year, pay_date.month, 1)
+        end = _payroll_month_end(pay_date.year, pay_date.month)
+        due = _payroll_add_months(
+            end, 1, int(settings["monthly_due_day"]))
+        label = "%04d-%02d" % (pay_date.year, pay_date.month)
+    due = _payroll_weekend_roll(due, settings["weekend_roll"])
+    return label, start, end, due
+
+
+def _payroll_run_liability(run):
+    """Federal liability from stored pay-run figures only: FIT
+    withheld + employee+employer SS + employee+employer Medicare."""
+    return (int(run["federal_withheld_cents"] or 0)
+            + int(run["ss_cents"] or 0)
+            + int(run["employer_ss_cents"] or 0)
+            + int(run["medicare_cents"] or 0)
+            + int(run["employer_medicare_cents"] or 0))
+
+
+@app.get("/api/erp/accounting/payroll/tax-prep/overview")
+def erp_payroll_tax_prep_overview():
+    actor, err = _erp_check_perm("payroll.read")
+    if err:
+        return err
+    conn = db()
+    today = _payroll_prep_today()
+    rules = [_payroll_rule_dict(r) for r in conn.execute(
+        "SELECT * FROM erp_payroll_filing_rules"
+        " ORDER BY form_type, jurisdiction").fetchall()]
+    calendar = [_payroll_calendar_dict(r, today) for r in conn.execute(
+        "SELECT * FROM erp_payroll_filing_calendar"
+        " ORDER BY due_date, form_type").fetchall()]
+    deposits = [_payroll_deposit_dict(r, today) for r in conn.execute(
+        "SELECT * FROM erp_payroll_deposits"
+        " ORDER BY due_date, period_start").fetchall()]
+    settings = _payroll_deposit_settings(conn)
+    conn.close()
+    return jsonify(rules=rules, calendar=calendar, deposits=deposits,
+                   deposit_settings=settings,
+                   label=ERP_PAYROLL_PREP_LABEL,
+                   filing_service_connected=False)
+
+
+def _payroll_rule_validate(data):
+    form = (data.get("form_type") or "").strip()
+    if form not in ERP_PAYROLL_FORM_TYPES:
+        return None, ("form_type must be one of "
+                      + ", ".join(ERP_PAYROLL_FORM_TYPES))
+    jurisdiction = (data.get("jurisdiction") or "federal").strip()
+    if not jurisdiction or len(jurisdiction) > 60:
+        return None, "jurisdiction is required (max 60 chars)"
+    frequency = (data.get("frequency") or "quarterly").strip()
+    if frequency not in ("monthly", "quarterly", "annual"):
+        return None, "frequency must be monthly, quarterly, or annual"
+    try:
+        offset = int(data.get("due_month_offset", 1))
+        day = int(data.get("due_day", 31))
+    except (TypeError, ValueError):
+        return None, "due_month_offset and due_day must be numbers"
+    if offset < 0 or offset > 12 or day < 1 or day > 31:
+        return None, ("due_month_offset must be 0-12 and due_day "
+                      "1-31 (clamped to month end)")
+    return {"form_type": form, "jurisdiction": jurisdiction,
+            "frequency": frequency, "due_month_offset": offset,
+            "due_day": day,
+            "notes": (data.get("notes") or "").strip()[:500]}, None
+
+
+@app.post("/api/erp/accounting/payroll/tax-prep/rules")
+def erp_payroll_filing_rule_create():
+    actor, err = _erp_check_perm("payroll.write")
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    vals, error = _payroll_rule_validate(data)
+    if error:
+        return jsonify(error=error), 400
+    conn = db()
+    now = datetime.now(timezone.utc).isoformat()
+    try:
+        cur = conn.execute(
+            "INSERT INTO erp_payroll_filing_rules (form_type,"
+            " jurisdiction, frequency, due_month_offset, due_day,"
+            " is_default_template, verified, notes, created_by,"
+            " created_at, updated_by, updated_at)"
+            " VALUES (?, ?, ?, ?, ?, 0, 1, ?, ?, ?, ?, ?)",
+            (vals["form_type"], vals["jurisdiction"], vals["frequency"],
+             vals["due_month_offset"], vals["due_day"], vals["notes"],
+             actor or "", now, actor or "", now))
+    except sqlite3.IntegrityError:
+        conn.close()
+        return jsonify(error="a rule for that form/jurisdiction/"
+                       "frequency already exists"), 409
+    _acct_audit(conn, actor, "payroll.filing_rule.create",
+                "payroll_filing_rule", cur.lastrowid,
+                "%s %s %s due +%dmo day %d" % (
+                    vals["form_type"], vals["jurisdiction"],
+                    vals["frequency"], vals["due_month_offset"],
+                    vals["due_day"]))
+    conn.commit()
+    row = conn.execute("SELECT * FROM erp_payroll_filing_rules"
+                       " WHERE id = ?", (cur.lastrowid,)).fetchone()
+    out = _payroll_rule_dict(row)
+    conn.close()
+    return jsonify(rule=out), 201
+
+
+@app.post("/api/erp/accounting/payroll/tax-prep/rules/defaults")
+def erp_payroll_filing_rule_defaults():
+    """Insert clearly-labelled default templates (explicit admin
+    click only; nothing is seeded at startup). The admin must
+    verify each due date before relying on it."""
+    actor, err = _erp_check_perm("payroll.write")
+    if err:
+        return err
+    defaults = [
+        ("941", "federal", "quarterly", 1, 31),
+        ("W-2", "federal", "annual", 1, 31),
+        ("W-3", "federal", "annual", 1, 31),
+        ("state_unemployment", "NV", "quarterly", 1, 31),
+    ]
+    conn = db()
+    now = datetime.now(timezone.utc).isoformat()
+    created = 0
+    for form, jur, freq, offset, day in defaults:
+        cur = conn.execute(
+            "INSERT OR IGNORE INTO erp_payroll_filing_rules"
+            " (form_type, jurisdiction, frequency, due_month_offset,"
+            " due_day, is_default_template, verified, notes,"
+            " created_by, created_at, updated_by, updated_at)"
+            " VALUES (?, ?, ?, ?, ?, 1, 0, ?, ?, ?, ?, ?)",
+            (form, jur, freq, offset, day,
+             "Default template — verify this due date with your "
+             "accountant / filing provider before relying on it.",
+             actor or "", now, actor or "", now))
+        created += cur.rowcount
+    _acct_audit(conn, actor, "payroll.filing_rule.defaults",
+                "payroll_filing_rule", 0,
+                "%d default template(s) added (unverified)" % created)
+    conn.commit()
+    rules = [_payroll_rule_dict(r) for r in conn.execute(
+        "SELECT * FROM erp_payroll_filing_rules"
+        " ORDER BY form_type, jurisdiction").fetchall()]
+    conn.close()
+    return jsonify(rules=rules, created=created), 201
+
+
+@app.post("/api/erp/accounting/payroll/tax-prep/rules/<int:rule_id>/update")
+def erp_payroll_filing_rule_update(rule_id):
+    actor, err = _erp_check_perm("payroll.write")
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    vals, error = _payroll_rule_validate(data)
+    if error:
+        return jsonify(error=error), 400
+    conn = db()
+    row = conn.execute("SELECT * FROM erp_payroll_filing_rules"
+                       " WHERE id = ?", (rule_id,)).fetchone()
+    if not row:
+        conn.close()
+        return jsonify(error="filing rule not found"), 404
+    now = datetime.now(timezone.utc).isoformat()
+    try:
+        conn.execute(
+            "UPDATE erp_payroll_filing_rules SET form_type = ?,"
+            " jurisdiction = ?, frequency = ?, due_month_offset = ?,"
+            " due_day = ?, verified = 1, notes = ?, updated_by = ?,"
+            " updated_at = ? WHERE id = ?",
+            (vals["form_type"], vals["jurisdiction"], vals["frequency"],
+             vals["due_month_offset"], vals["due_day"], vals["notes"],
+             actor or "", now, rule_id))
+    except sqlite3.IntegrityError:
+        conn.close()
+        return jsonify(error="a rule for that form/jurisdiction/"
+                       "frequency already exists"), 409
+    _acct_audit(conn, actor, "payroll.filing_rule.update",
+                "payroll_filing_rule", rule_id,
+                "%s %s verified/updated" % (vals["form_type"],
+                                            vals["jurisdiction"]))
+    conn.commit()
+    row = conn.execute("SELECT * FROM erp_payroll_filing_rules"
+                       " WHERE id = ?", (rule_id,)).fetchone()
+    out = _payroll_rule_dict(row)
+    conn.close()
+    return jsonify(rule=out)
+
+
+@app.post("/api/erp/accounting/payroll/tax-prep/rules/<int:rule_id>/delete")
+def erp_payroll_filing_rule_delete(rule_id):
+    actor, err = _erp_check_perm("payroll.write")
+    if err:
+        return err
+    conn = db()
+    row = conn.execute("SELECT * FROM erp_payroll_filing_rules"
+                       " WHERE id = ?", (rule_id,)).fetchone()
+    if not row:
+        conn.close()
+        return jsonify(error="filing rule not found"), 404
+    conn.execute("DELETE FROM erp_payroll_filing_rules WHERE id = ?",
+                 (rule_id,))
+    _acct_audit(conn, actor, "payroll.filing_rule.delete",
+                "payroll_filing_rule", rule_id,
+                "%s %s rule deleted (calendar rows kept)"
+                % (row["form_type"], row["jurisdiction"]))
+    conn.commit()
+    conn.close()
+    return jsonify(deleted=True)
+
+
+@app.post("/api/erp/accounting/payroll/tax-prep/calendar")
+def erp_payroll_calendar_create():
+    actor, err = _erp_check_perm("payroll.write")
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    form = (data.get("form_type") or "").strip()
+    if form not in ERP_PAYROLL_FORM_TYPES:
+        return jsonify(error="form_type must be one of "
+                       + ", ".join(ERP_PAYROLL_FORM_TYPES)), 400
+    jurisdiction = (data.get("jurisdiction") or "federal").strip()
+    period = (data.get("period_label") or "").strip()
+    if not jurisdiction or not period:
+        return jsonify(error="jurisdiction and period_label are "
+                       "required"), 400
+    due, error = _payroll_prep_date(data.get("due_date"), "due_date")
+    if error:
+        return jsonify(error=error), 400
+    conn = db()
+    now = datetime.now(timezone.utc).isoformat()
+    try:
+        cur = conn.execute(
+            "INSERT INTO erp_payroll_filing_calendar (form_type,"
+            " jurisdiction, period_label, due_date, status, notes,"
+            " created_by, created_at, updated_by, updated_at)"
+            " VALUES (?, ?, ?, ?, 'upcoming', ?, ?, ?, ?, ?)",
+            (form, jurisdiction, period, due.isoformat(),
+             (data.get("notes") or "").strip()[:500], actor or "", now,
+             actor or "", now))
+    except sqlite3.IntegrityError:
+        conn.close()
+        return jsonify(error="that form/jurisdiction/period is "
+                       "already on the calendar"), 409
+    _acct_audit(conn, actor, "payroll.filing_calendar.create",
+                "payroll_filing_calendar", cur.lastrowid,
+                "%s %s %s due %s" % (form, jurisdiction, period, due))
+    conn.commit()
+    row = conn.execute("SELECT * FROM erp_payroll_filing_calendar"
+                       " WHERE id = ?", (cur.lastrowid,)).fetchone()
+    out = _payroll_calendar_dict(row)
+    conn.close()
+    return jsonify(entry=out), 201
+
+
+@app.post("/api/erp/accounting/payroll/tax-prep/calendar/generate")
+def erp_payroll_calendar_generate():
+    actor, err = _erp_check_perm("payroll.write")
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    try:
+        year = int(data.get("year"))
+        if year < 2000 or year > 2100:
+            raise ValueError
+    except (TypeError, ValueError):
+        return jsonify(error="year must be a year like 2026"), 400
+    conn = db()
+    rules = conn.execute(
+        "SELECT * FROM erp_payroll_filing_rules WHERE active = 1"
+    ).fetchall()
+    if not rules:
+        conn.close()
+        return jsonify(error="no filing rules set — add a rule or "
+                       "the labelled default templates first"), 400
+    now = datetime.now(timezone.utc).isoformat()
+    created, skipped = 0, 0
+    for rule in rules:
+        periods = []
+        if rule["frequency"] == "quarterly":
+            for q in range(1, 5):
+                end = _payroll_month_end(year, q * 3)
+                periods.append(("%d-Q%d" % (year, q), end))
+        elif rule["frequency"] == "monthly":
+            for m in range(1, 13):
+                periods.append(("%04d-%02d" % (year, m),
+                                _payroll_month_end(year, m)))
+        else:
+            periods.append((str(year), date(year, 12, 31)))
+        for label, end in periods:
+            due = _payroll_add_months(end, rule["due_month_offset"],
+                                      rule["due_day"])
+            cur = conn.execute(
+                "INSERT OR IGNORE INTO erp_payroll_filing_calendar"
+                " (form_type, jurisdiction, period_label, due_date,"
+                " status, rule_id, notes, created_by, created_at,"
+                " updated_by, updated_at)"
+                " VALUES (?, ?, ?, ?, 'upcoming', ?, ?, ?, ?, ?, ?)",
+                (rule["form_type"], rule["jurisdiction"], label,
+                 due.isoformat(), rule["id"],
+                 "Generated from rule #%d%s" % (
+                     rule["id"],
+                     " (default template — unverified)"
+                     if rule["is_default_template"]
+                     and not rule["verified"] else ""),
+                 actor or "", now, actor or "", now))
+            if cur.rowcount:
+                created += 1
+            else:
+                skipped += 1
+    _acct_audit(conn, actor, "payroll.filing_calendar.generate",
+                "payroll_filing_calendar", 0,
+                "%d: %d created, %d already present"
+                % (year, created, skipped))
+    conn.commit()
+    calendar = [_payroll_calendar_dict(r) for r in conn.execute(
+        "SELECT * FROM erp_payroll_filing_calendar"
+        " ORDER BY due_date, form_type").fetchall()]
+    conn.close()
+    return jsonify(calendar=calendar, created=created,
+                   skipped=skipped), 201
+
+
+@app.post("/api/erp/accounting/payroll/tax-prep/calendar/<int:entry_id>/prepared")
+def erp_payroll_calendar_prepared(entry_id):
+    actor, err = _erp_check_perm("payroll.write")
+    if err:
+        return err
+    conn = db()
+    row = conn.execute("SELECT * FROM erp_payroll_filing_calendar"
+                       " WHERE id = ?", (entry_id,)).fetchone()
+    if not row:
+        conn.close()
+        return jsonify(error="calendar entry not found"), 404
+    if row["status"] == "filed":
+        conn.close()
+        return jsonify(error="already filed — a filed entry "
+                       "cannot go back to prepared"), 409
+    now = datetime.now(timezone.utc).isoformat()
+    conn.execute(
+        "UPDATE erp_payroll_filing_calendar SET status = 'prepared',"
+        " updated_by = ?, updated_at = ? WHERE id = ?",
+        (actor or "", now, entry_id))
+    _acct_audit(conn, actor, "payroll.filing_calendar.prepared",
+                "payroll_filing_calendar", entry_id,
+                "%s %s marked prepared (not filed)"
+                % (row["form_type"], row["period_label"]))
+    conn.commit()
+    row = conn.execute("SELECT * FROM erp_payroll_filing_calendar"
+                       " WHERE id = ?", (entry_id,)).fetchone()
+    out = _payroll_calendar_dict(row)
+    conn.close()
+    return jsonify(entry=out)
+
+
+@app.post("/api/erp/accounting/payroll/tax-prep/calendar/<int:entry_id>/filed")
+def erp_payroll_calendar_filed(entry_id):
+    """Record a filing made OUTSIDE the ERP (date + confirmation
+    reference typed in). Submits nothing. A 941 entry also writes
+    the existing payroll-filings register row for its quarter when
+    one does not exist yet, so the older filings table agrees."""
+    actor, err = _erp_check_perm("payroll.write")
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    filed, error = _payroll_prep_date(data.get("filed_date"),
+                                      "filed_date")
+    if error:
+        return jsonify(error=error), 400
+    confirmation = (data.get("confirmation_ref") or "").strip()
+    if not confirmation:
+        return jsonify(error="confirmation_ref is required — type "
+                       "the confirmation from wherever it was "
+                       "actually filed"), 400
+    conn = db()
+    row = conn.execute("SELECT * FROM erp_payroll_filing_calendar"
+                       " WHERE id = ?", (entry_id,)).fetchone()
+    if not row:
+        conn.close()
+        return jsonify(error="calendar entry not found"), 404
+    if row["status"] == "filed":
+        conn.close()
+        return jsonify(error="already marked filed"), 409
+    now = datetime.now(timezone.utc).isoformat()
+    conn.execute(
+        "UPDATE erp_payroll_filing_calendar SET status = 'filed',"
+        " filed_date = ?, confirmation_ref = ?, updated_by = ?,"
+        " updated_at = ? WHERE id = ?",
+        (filed.isoformat(), confirmation[:200], actor or "", now,
+         entry_id))
+    if row["form_type"] == "941" and re.match(
+            r"^\d{4}-Q[1-4]$", row["period_label"]):
+        existing = conn.execute(
+            "SELECT id FROM erp_acct_payroll_filings WHERE quarter = ?",
+            (row["period_label"],)).fetchone()
+        if not existing:
+            totals = {"federal_cents": 0, "ss_cents": 0,
+                      "medicare_cents": 0, "employer_tax_cents": 0}
+            for r in conn.execute(
+                    "SELECT * FROM erp_acct_payruns"
+                    " WHERE status = 'paid'").fetchall():
+                if _acct_payroll_tax_form_quarter(
+                        r["pay_date"]) != row["period_label"]:
+                    continue
+                totals["federal_cents"] += r["federal_withheld_cents"]
+                totals["ss_cents"] += (r["ss_cents"]
+                                       + r["employer_ss_cents"])
+                totals["medicare_cents"] += (
+                    r["medicare_cents"] + r["employer_medicare_cents"])
+                totals["employer_tax_cents"] += r["employer_tax_cents"]
+            conn.execute(
+                "INSERT INTO erp_acct_payroll_filings (quarter,"
+                " federal_cents, ss_cents, medicare_cents,"
+                " employer_tax_cents, filed_at, filed_by, created_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (row["period_label"], totals["federal_cents"],
+                 totals["ss_cents"], totals["medicare_cents"],
+                 totals["employer_tax_cents"], filed.isoformat(),
+                 actor or "", now))
+    _acct_audit(conn, actor, "payroll.filing_calendar.filed",
+                "payroll_filing_calendar", entry_id,
+                "%s %s recorded filed %s (confirmation on file; "
+                "filed outside ERP)"
+                % (row["form_type"], row["period_label"], filed))
+    conn.commit()
+    row = conn.execute("SELECT * FROM erp_payroll_filing_calendar"
+                       " WHERE id = ?", (entry_id,)).fetchone()
+    out = _payroll_calendar_dict(row)
+    conn.close()
+    return jsonify(entry=out)
+
+
+@app.post("/api/erp/accounting/payroll/tax-prep/deposit-settings")
+def erp_payroll_deposit_settings_save():
+    actor, err = _erp_check_perm("payroll.write")
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    schedule = (data.get("schedule_type") or "").strip()
+    if schedule not in ("monthly", "semiweekly"):
+        return jsonify(error="schedule_type must be monthly or "
+                       "semiweekly"), 400
+    try:
+        monthly_day = int(data.get("monthly_due_day", 15))
+        offset = int(data.get("semiweekly_due_offset_days", 7))
+    except (TypeError, ValueError):
+        return jsonify(error="monthly_due_day and "
+                       "semiweekly_due_offset_days must be numbers"), 400
+    if monthly_day < 1 or monthly_day > 31 or offset < 0 or offset > 31:
+        return jsonify(error="monthly_due_day must be 1-31 and "
+                       "semiweekly offset 0-31"), 400
+    roll = (data.get("weekend_roll") or "next").strip()
+    if roll not in ("next", "previous", "none"):
+        return jsonify(error="weekend_roll must be next, previous, "
+                       "or none"), 400
+    cents = {}
+    for field in ("lookback_threshold_cents",
+                  "lookback_liability_cents"):
+        val = data.get(field)
+        if val is None or val == "":
+            cents[field] = None
+        elif isinstance(val, bool) or not isinstance(val, int) \
+                or val < 0:
+            return jsonify(error="%s must be integer cents or null"
+                           % field), 400
+        else:
+            cents[field] = val
+    conn = db()
+    now = datetime.now(timezone.utc).isoformat()
+    conn.execute(
+        "INSERT INTO erp_payroll_deposit_settings (id, schedule_type,"
+        " monthly_due_day, semiweekly_due_offset_days, weekend_roll,"
+        " lookback_threshold_cents, lookback_liability_cents, notes,"
+        " updated_by, updated_at) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        " ON CONFLICT(id) DO UPDATE SET schedule_type = excluded."
+        "schedule_type, monthly_due_day = excluded.monthly_due_day,"
+        " semiweekly_due_offset_days = excluded."
+        "semiweekly_due_offset_days, weekend_roll = excluded."
+        "weekend_roll, lookback_threshold_cents = excluded."
+        "lookback_threshold_cents, lookback_liability_cents = "
+        "excluded.lookback_liability_cents, notes = excluded.notes,"
+        " updated_by = excluded.updated_by, updated_at = excluded."
+        "updated_at",
+        (schedule, monthly_day, offset, roll,
+         cents["lookback_threshold_cents"],
+         cents["lookback_liability_cents"],
+         (data.get("notes") or "").strip()[:500], actor or "", now))
+    _acct_audit(conn, actor, "payroll.deposit_settings.update",
+                "payroll_deposit_settings", 1,
+                "schedule %s (admin-configured)" % schedule)
+    conn.commit()
+    out = _payroll_deposit_settings(conn)
+    conn.close()
+    return jsonify(deposit_settings=out)
+
+
+@app.post("/api/erp/accounting/payroll/tax-prep/deposits/generate")
+def erp_payroll_deposits_generate():
+    """Accumulate federal liability from PAID pay runs into deposit
+    periods under the configured schedule. Regenerating updates a
+    still-due period; a deposited period keeps its recorded
+    liability and any difference shows as variance_cents."""
+    actor, err = _erp_check_perm("payroll.write")
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    year = data.get("year")
+    if year is not None:
+        try:
+            year = int(year)
+        except (TypeError, ValueError):
+            return jsonify(error="year must be a year like 2026"), 400
+    conn = db()
+    settings = _payroll_deposit_settings(conn)
+    runs = conn.execute(
+        "SELECT * FROM erp_acct_payruns WHERE status = 'paid'"
+        " ORDER BY pay_date, id").fetchall()
+    groups = {}
+    for r in runs:
+        pay_date, _e = _payroll_prep_date(r["pay_date"], "pay_date")
+        if pay_date is None or (year and pay_date.year != year):
+            continue
+        label, start, end, due = _payroll_deposit_period(
+            pay_date, settings)
+        g = groups.setdefault((start.isoformat(), end.isoformat()), {
+            "label": label, "start": start, "end": end, "due": due,
+            "liability": 0, "run_ids": []})
+        g["liability"] += _payroll_run_liability(r)
+        g["run_ids"].append(int(r["id"]))
+    now = datetime.now(timezone.utc).isoformat()
+    created, updated = 0, 0
+    for g in groups.values():
+        existing = conn.execute(
+            "SELECT * FROM erp_payroll_deposits WHERE period_start = ?"
+            " AND period_end = ? AND schedule_type = ?",
+            (g["start"].isoformat(), g["end"].isoformat(),
+             settings["schedule_type"])).fetchone()
+        if not existing:
+            conn.execute(
+                "INSERT INTO erp_payroll_deposits (period_label,"
+                " period_start, period_end, schedule_type,"
+                " liability_cents, due_date, status, run_ids,"
+                " created_by, created_at, updated_by, updated_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, 'due', ?, ?, ?, ?, ?)",
+                (g["label"], g["start"].isoformat(),
+                 g["end"].isoformat(), settings["schedule_type"],
+                 g["liability"], g["due"].isoformat(),
+                 json.dumps(g["run_ids"]), actor or "", now,
+                 actor or "", now))
+            created += 1
+        elif existing["status"] == "deposited":
+            variance = g["liability"] - existing["liability_cents"]
+            conn.execute(
+                "UPDATE erp_payroll_deposits SET variance_cents = ?,"
+                " run_ids = ?, updated_by = ?, updated_at = ?"
+                " WHERE id = ?",
+                (variance, json.dumps(g["run_ids"]), actor or "", now,
+                 existing["id"]))
+            updated += 1
+        else:
+            conn.execute(
+                "UPDATE erp_payroll_deposits SET liability_cents = ?,"
+                " variance_cents = 0, due_date = ?, run_ids = ?,"
+                " updated_by = ?, updated_at = ? WHERE id = ?",
+                (g["liability"], g["due"].isoformat(),
+                 json.dumps(g["run_ids"]), actor or "", now,
+                 existing["id"]))
+            updated += 1
+    _acct_audit(conn, actor, "payroll.deposits.generate",
+                "payroll_deposit", 0,
+                "%s schedule: %d created, %d updated from paid runs"
+                % (settings["schedule_type"], created, updated))
+    conn.commit()
+    deposits = [_payroll_deposit_dict(r) for r in conn.execute(
+        "SELECT * FROM erp_payroll_deposits"
+        " ORDER BY due_date, period_start").fetchall()]
+    conn.close()
+    return jsonify(deposits=deposits, created=created,
+                   updated=updated,
+                   deposit_settings=settings), 201
+
+
+@app.post("/api/erp/accounting/payroll/tax-prep/deposits/<int:deposit_id>/deposited")
+def erp_payroll_deposit_mark(deposit_id):
+    """Record a deposit made OUTSIDE the ERP (e.g. EFTPS) with its
+    confirmation reference. Makes no payment itself."""
+    actor, err = _erp_check_perm("payroll.write")
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    deposited, error = _payroll_prep_date(
+        data.get("deposited_date"), "deposited_date")
+    if error:
+        return jsonify(error=error), 400
+    confirmation = (data.get("confirmation_ref") or "").strip()
+    if not confirmation:
+        return jsonify(error="confirmation_ref is required — type "
+                       "the confirmation from wherever the deposit "
+                       "was actually made"), 400
+    conn = db()
+    row = conn.execute("SELECT * FROM erp_payroll_deposits"
+                       " WHERE id = ?", (deposit_id,)).fetchone()
+    if not row:
+        conn.close()
+        return jsonify(error="deposit period not found"), 404
+    if row["status"] == "deposited":
+        conn.close()
+        return jsonify(error="already marked deposited"), 409
+    now = datetime.now(timezone.utc).isoformat()
+    conn.execute(
+        "UPDATE erp_payroll_deposits SET status = 'deposited',"
+        " deposited_date = ?, confirmation_ref = ?, notes = ?,"
+        " updated_by = ?, updated_at = ? WHERE id = ?",
+        (deposited.isoformat(), confirmation[:200],
+         (data.get("notes") or row["notes"] or "").strip()[:500],
+         actor or "", now, deposit_id))
+    _acct_audit(conn, actor, "payroll.deposit.deposited",
+                "payroll_deposit", deposit_id,
+                "%s liability %d recorded deposited %s (outside ERP)"
+                % (row["period_label"], row["liability_cents"],
+                   deposited))
+    conn.commit()
+    row = conn.execute("SELECT * FROM erp_payroll_deposits"
+                       " WHERE id = ?", (deposit_id,)).fetchone()
+    out = _payroll_deposit_dict(row)
+    conn.close()
+    return jsonify(deposit=out)
+
+
+def _payroll_prep_employer(conn):
+    profile = _erp_company_profile(conn)
+    employer = {"legal_name": profile.get("legal_name") or None,
+                "ein": profile.get("ein") or None,
+                "address": (profile.get("office_address")
+                            or profile.get("facility_address")
+                            or None)}
+    missing = ["employer_" + k for k, v in employer.items() if not v]
+    return employer, missing
+
+
+def _payroll_prep_941(conn, quarter):
+    if not re.match(r"^\d{4}-Q[1-4]$", quarter or ""):
+        return None, "quarter must look like 2026-Q4"
+    employer, missing = _payroll_prep_employer(conn)
+    figs, error = _acct_payroll_tax_form_compute(conn, "941", quarter)
+    base = {"form": "941", "quarter": quarter,
+            "label": ERP_PAYROLL_PREP_LABEL, "employer": employer}
+    if error or figs is None or figs["run_count"] == 0:
+        if error:
+            missing.append(error)
+        if figs is not None and figs["run_count"] == 0:
+            missing.append("paid pay runs in %s" % quarter)
+        base.update({k: None for k in (
+            "wages_cents", "federal_withheld_cents", "ss_wages_cents",
+            "ss_tax_cents", "medicare_wages_cents",
+            "medicare_tax_cents", "total_tax_cents",
+            "deposits_cents", "balance_due_cents")})
+        base.update(run_count=0, employee_count=None,
+                    missing_fields=missing)
+        return base, None
+    year, qnum = int(quarter[:4]), int(quarter[-1])
+    q_start = date(year, (qnum - 1) * 3 + 1, 1)
+    q_end = _payroll_month_end(year, qnum * 3)
+    deposits = conn.execute(
+        "SELECT COALESCE(SUM(liability_cents), 0) AS s"
+        " FROM erp_payroll_deposits WHERE status = 'deposited'"
+        " AND period_start >= ? AND period_start <= ?",
+        (q_start.isoformat(), q_end.isoformat())).fetchone()["s"]
+    base.update(
+        wages_cents=figs["gross_cents"],
+        federal_withheld_cents=figs["federal_cents"],
+        ss_wages_cents=figs["ss_wages_cents"],
+        ss_tax_cents=figs["ss_tax_cents"],
+        medicare_wages_cents=figs["medicare_wages_cents"],
+        medicare_tax_cents=figs["medicare_tax_cents"],
+        employer_ss_cents=figs["employer_ss_cents"],
+        employer_medicare_cents=figs["employer_medicare_cents"],
+        total_tax_cents=figs["total_tax_cents"],
+        deposits_cents=int(deposits),
+        balance_due_cents=figs["total_tax_cents"] - int(deposits),
+        run_count=figs["run_count"],
+        employee_count=figs["employee_count"],
+        missing_fields=missing)
+    return base, None
+
+
+def _payroll_prep_w2(conn, year):
+    employer, emp_missing = _payroll_prep_employer(conn)
+    rows = conn.execute(
+        "SELECT DISTINCT l.employee_id FROM erp_acct_payrun_lines l"
+        " JOIN erp_acct_payruns r ON r.id = l.payrun_id"
+        " WHERE r.status = 'paid' AND substr(r.pay_date, 1, 4) = ?"
+        " ORDER BY l.employee_id", (str(year),)).fetchall()
+    employees = []
+    for (employee_id,) in rows:
+        figs, error = _acct_payroll_tax_form_compute(
+            conn, "W-2", str(year), int(employee_id))
+        missing = list(emp_missing)
+        # Payroll employee rows carry no postal address.
+        missing.append("employee_address")
+        if error or figs is None:
+            missing.append(error or "W-2 figures unavailable")
+            employees.append({
+                "employee_id": int(employee_id), "employee_name": None,
+                "box1_wages_cents": None, "box2_federal_cents": None,
+                "box3_ss_wages_cents": None, "box4_ss_tax_cents": None,
+                "box5_medicare_wages_cents": None,
+                "box6_medicare_tax_cents": None, "ssn_on_file": None,
+                "missing_fields": missing})
+            continue
+        if not figs["ssn_on_file"]:
+            missing.append("employee_ssn")
+        employees.append({
+            "employee_id": int(employee_id),
+            "employee_name": figs["employee_name"],
+            "box1_wages_cents": figs["gross_cents"],
+            "box2_federal_cents": figs["federal_cents"],
+            "box3_ss_wages_cents": figs["ss_wages_cents"],
+            "box4_ss_tax_cents": figs["ss_tax_cents"],
+            "box5_medicare_wages_cents": figs["medicare_wages_cents"],
+            "box6_medicare_tax_cents": figs["medicare_tax_cents"],
+            "ssn_on_file": figs["ssn_on_file"],
+            "missing_fields": missing})
+    return {"form": "W-2", "year": year,
+            "label": ERP_PAYROLL_PREP_LABEL, "employer": employer,
+            "employees": employees,
+            "missing_fields": ([] if employees else
+                               ["paid pay runs in %d" % year])}
+
+
+def _payroll_prep_state(conn, year, quarter=None, state="NV"):
+    """State summary from PAID pay-run lines in the period (P2M7).
+    Gross wages are the lines worked in that state (legacy
+    pre-framework lines with no work_state count toward NV gross,
+    the labelled default they were paid under). State withholding
+    is the stored line sum only when EVERY line in scope was
+    tracked ('no_tax'/'computed'); any not-configured or legacy
+    line makes it null + named, never a partial sum. Unemployment
+    taxable wages/tax are not tracked at all."""
+    runs = conn.execute(
+        "SELECT * FROM erp_acct_payruns WHERE status = 'paid'"
+        " AND substr(pay_date, 1, 4) = ? ORDER BY pay_date",
+        (str(year),)).fetchall()
+    if quarter:
+        runs = [r for r in runs
+                if _acct_payroll_tax_form_quarter(r["pay_date"])
+                == quarter]
+    run_ids = [r["id"] for r in runs]
+    lines = []
+    if run_ids:
+        marks = ",".join("?" for _ in run_ids)
+        lines = conn.execute(
+            "SELECT * FROM erp_acct_payrun_lines"
+            " WHERE payrun_id IN (%s)" % marks, run_ids).fetchall()
+    if state == "NV":
+        scoped = [l for l in lines
+                  if (l["work_state"] or "") in ("NV", "")]
+    else:
+        scoped = [l for l in lines if (l["work_state"] or "") == state]
+    gross = sum(int(l["gross_cents"] or 0) for l in scoped)
+    tracked = bool(scoped) and all(
+        (l["state_withholding_status"] or "") in ("no_tax", "computed")
+        and l["state_cents"] is not None for l in scoped)
+    withholding = (sum(int(l["state_cents"]) for l in scoped)
+                   if tracked else None)
+    missing = []
+    if not runs:
+        missing.append("paid pay runs in period")
+    if withholding is None:
+        missing.append(
+            "state_withholding (not tracked for every line in %s --"
+            " rates not configured or pre-framework lines)" % state)
+    missing += ["unemployment_taxable_wages (not tracked)",
+                "unemployment_tax (not tracked)"]
+    if state == "NV":
+        notes = ("Nevada has no state income tax; tracked NV lines"
+                 " withhold $0. Gross wages are shown for reference"
+                 " and are NOT unemployment taxable wages.")
+    else:
+        notes = ("Withholding is the stored sum from paid lines"
+                 " worked in %s, computed only from admin-entered"
+                 " tables. Gross wages are NOT unemployment"
+                 " taxable wages." % state)
+    return {
+        "form": "state_summary", "jurisdiction": state, "year": year,
+        "quarter": quarter, "label": ERP_PAYROLL_PREP_LABEL,
+        "gross_wages_cents": gross if scoped else None,
+        "run_count": len(runs),
+        "line_count": len(scoped),
+        "state_withholding_cents": withholding,
+        "unemployment_taxable_wages_cents": None,
+        "unemployment_tax_cents": None,
+        "notes": notes,
+        "missing_fields": missing,
+    }
+
+
+def _payroll_prep_params():
+    quarter = (request.args.get("quarter") or "").strip()
+    year_raw = (request.args.get("year") or "").strip()
+    year = None
+    if year_raw:
+        try:
+            year = int(year_raw)
+        except ValueError:
+            return None, None, "year must be a year like 2026"
+    if quarter and not re.match(r"^\d{4}-Q[1-4]$", quarter):
+        return None, None, "quarter must look like 2026-Q4"
+    if year is None and quarter:
+        year = int(quarter[:4])
+    return year, quarter or None, None
+
+
+@app.get("/api/erp/accounting/payroll/tax-prep/941")
+def erp_payroll_prep_941():
+    actor, err = _erp_check_perm("payroll.read")
+    if err:
+        return err
+    _year, quarter, error = _payroll_prep_params()
+    if error or not quarter:
+        return jsonify(error=error or
+                       "quarter is required, like 2026-Q4"), 400
+    conn = db()
+    out, error = _payroll_prep_941(conn, quarter)
+    conn.close()
+    if error:
+        return jsonify(error=error), 400
+    return jsonify(worksheet=out)
+
+
+@app.get("/api/erp/accounting/payroll/tax-prep/w2")
+def erp_payroll_prep_w2():
+    actor, err = _erp_check_perm("payroll.read")
+    if err:
+        return err
+    year, _quarter, error = _payroll_prep_params()
+    if error or year is None:
+        return jsonify(error=error or
+                       "year is required, like 2026"), 400
+    conn = db()
+    out = _payroll_prep_w2(conn, year)
+    conn.close()
+    return jsonify(w2=out)
+
+
+@app.get("/api/erp/accounting/payroll/tax-prep/state")
+def erp_payroll_prep_state():
+    actor, err = _erp_check_perm("payroll.read")
+    if err:
+        return err
+    year, quarter, error = _payroll_prep_params()
+    if error or year is None:
+        return jsonify(error=error or
+                       "year is required, like 2026"), 400
+    state = (request.args.get("state") or "NV").strip().upper()
+    state, state_error = _erp_validate_work_state(state)
+    if state_error:
+        return jsonify(error=state_error.replace("work_state",
+                                                 "state")), 400
+    conn = db()
+    out = _payroll_prep_state(conn, year, quarter, state)
+    conn.close()
+    return jsonify(state=out)
+
+
+def _payroll_prep_bundle(conn, year, quarter):
+    today = _payroll_prep_today()
+    bundle = {
+        "label": ERP_PAYROLL_PREP_LABEL,
+        "disclaimer": ("Preparation data only. Nothing in this "
+                       "export has been filed or deposited, and no "
+                       "filing service is connected to the ERP. "
+                       "Hand it to your filing provider/accountant "
+                       "and record confirmations back in the ERP."),
+        "filing_service_connected": False,
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "year": year, "quarter": quarter,
+        "calendar": [_payroll_calendar_dict(r, today)
+                     for r in conn.execute(
+                         "SELECT * FROM erp_payroll_filing_calendar"
+                         " ORDER BY due_date").fetchall()],
+        "deposits": [_payroll_deposit_dict(r, today)
+                     for r in conn.execute(
+                         "SELECT * FROM erp_payroll_deposits"
+                         " ORDER BY due_date").fetchall()],
+        "deposit_settings": _payroll_deposit_settings(conn),
+        "w2": _payroll_prep_w2(conn, year),
+        "state": _payroll_prep_state(conn, year, quarter),
+    }
+    if quarter:
+        worksheet, _e = _payroll_prep_941(conn, quarter)
+        bundle["form_941"] = worksheet
+    else:
+        bundle["form_941"] = None
+    return bundle
+
+
+@app.get("/api/erp/accounting/payroll/tax-prep/export.json")
+def erp_payroll_prep_export_json():
+    actor, err = _erp_check_perm("payroll.read")
+    if err:
+        return err
+    year, quarter, error = _payroll_prep_params()
+    if error or year is None:
+        return jsonify(error=error or
+                       "year is required, like 2026"), 400
+    conn = db()
+    bundle = _payroll_prep_bundle(conn, year, quarter)
+    conn.close()
+    return jsonify(bundle)
+
+
+@app.get("/api/erp/accounting/payroll/tax-prep/export.csv")
+def erp_payroll_prep_export_csv():
+    actor, err = _erp_check_perm("payroll.read")
+    if err:
+        return err
+    year, quarter, error = _payroll_prep_params()
+    if error or year is None:
+        return jsonify(error=error or
+                       "year is required, like 2026"), 400
+    conn = db()
+    bundle = _payroll_prep_bundle(conn, year, quarter)
+    conn.close()
+    rows = [["disclaimer", bundle["label"], "", bundle["disclaimer"]]]
+
+    def money(v):
+        return "" if v is None else _acct_money_csv(v)
+
+    w = bundle.get("form_941")
+    if w:
+        for field in ("wages_cents", "federal_withheld_cents",
+                      "ss_wages_cents", "ss_tax_cents",
+                      "medicare_wages_cents", "medicare_tax_cents",
+                      "total_tax_cents", "deposits_cents",
+                      "balance_due_cents"):
+            rows.append(["941 " + str(w["quarter"]), field, "",
+                         money(w.get(field))])
+        rows.append(["941 " + str(w["quarter"]), "missing_fields",
+                     "", "; ".join(w["missing_fields"])])
+    for e in bundle["w2"]["employees"]:
+        for field in ("box1_wages_cents", "box2_federal_cents",
+                      "box3_ss_wages_cents", "box4_ss_tax_cents",
+                      "box5_medicare_wages_cents",
+                      "box6_medicare_tax_cents"):
+            rows.append(["W-2 %d" % year, field,
+                         e["employee_name"] or e["employee_id"],
+                         money(e.get(field))])
+        rows.append(["W-2 %d" % year, "missing_fields",
+                     e["employee_name"] or e["employee_id"],
+                     "; ".join(e["missing_fields"])])
+    st = bundle["state"]
+    rows.append(["state NV", "gross_wages_cents", "",
+                 money(st["gross_wages_cents"])])
+    rows.append(["state NV", "missing_fields", "",
+                 "; ".join(st["missing_fields"])])
+    for c in bundle["calendar"]:
+        rows.append(["calendar", c["form_type"] + " "
+                     + c["period_label"], c["jurisdiction"],
+                     c["due_date"] + " " + c["display_status"]])
+    for d in bundle["deposits"]:
+        rows.append(["deposit", d["period_label"], d["due_date"],
+                     money(d["liability_cents"]) + " "
+                     + d["display_status"]])
+    return _acct_csv_response(
+        "payroll-tax-prep.csv",
+        ["Section", "Field", "Employee/Detail", "Value"], rows)
+
+
+# ---- Phase 2 module 7 (SOPs 9.49-9.50): multi-state payroll ----
+# Work-state framework on top of the existing payroll engine:
+# employees carry a work_state (labelled 'NV' default), pay-run
+# lines snapshot it, and state withholding is computed ONLY from
+# admin-entered tables (erp_state_withholding_tables) whose
+# source_note cites the official source the admin copied from.
+# Nevada is the one seeded fact (no state income tax, rate 0).
+# Every other state is unconfigured until entered: preview and
+# pay-run lines say "rates not configured — withholding not
+# calculated" with a null amount, never a fake zero. Per-state
+# filing status reuses the P2M1 filing rules/calendar with the
+# state code as jurisdiction -- due dates come only from
+# admin-entered rules/entries, never from this code.
+
+
+def _state_table_dict(row):
+    d = dict(row)
+    try:
+        d["brackets"] = json.loads(row["brackets_json"] or "[]")
+    except (ValueError, TypeError):
+        d["brackets"] = []
+    d.pop("brackets_json", None)
+    d["active"] = bool(d["active"])
+    d["state_name"] = ERP_US_STATE_NAMES.get(d["state"], d["state"])
+    d["is_no_tax_seed"] = bool(d["state"] == "NV"
+                               and d["tax_year"] is None)
+    return d
+
+
+def _state_table_validate(data):
+    """(vals, None) or (None, error) for an entered withholding
+    table. Brackets are ANNUAL: [{over_cents, base_cents,
+    rate_bps}] with over_cents strictly increasing from 0."""
+    state, error = _erp_validate_work_state(data.get("state"))
+    if error:
+        return None, error.replace("work_state", "state")
+    if state == "NV":
+        return None, ("Nevada levies no state income tax -- its "
+                      "no-tax row is seeded and cannot be entered "
+                      "or changed")
+    tax_year = _acct_int_cents(data.get("tax_year"))
+    if tax_year is None or tax_year < 2000 or tax_year > 2100:
+        return None, "tax_year must be a year like 2026"
+    filing_status = (data.get("filing_status") or "all").strip()
+    if filing_status not in ERP_STATE_FILING_STATUSES:
+        return None, ("filing_status must be single, "
+                      "married_jointly, married_separately, "
+                      "head_of_household, or all")
+    source_note = (data.get("source_note") or "").strip()
+    if not source_note:
+        return None, ("source_note is required -- cite the official "
+                      "source these rates were copied from")
+    if len(source_note) > 500:
+        return None, "source_note must be 500 characters or fewer"
+    raw_brackets = data.get("brackets")
+    if not isinstance(raw_brackets, list) or not raw_brackets:
+        return None, "at least one bracket row is required"
+    if len(raw_brackets) > 30:
+        return None, "at most 30 bracket rows"
+    brackets = []
+    prev_over = None
+    for entry in raw_brackets:
+        if not isinstance(entry, dict):
+            return None, "every bracket needs over_cents, base_cents, rate_bps"
+        over = _acct_int_cents(entry.get("over_cents"))
+        base = _acct_int_cents(entry.get("base_cents"))
+        rate = _acct_int_cents(entry.get("rate_bps"))
+        if over is None or base is None or rate is None \
+                or over < 0 or base < 0 or rate < 0 or rate > 10000:
+            return None, ("bracket over_cents/base_cents must be "
+                          "whole cents of zero or more and rate_bps "
+                          "0-10000")
+        if prev_over is None and over != 0:
+            return None, "the first bracket must start at over_cents 0"
+        if prev_over is not None and over <= prev_over:
+            return None, "bracket over_cents must strictly increase"
+        prev_over = over
+        brackets.append({"over_cents": over, "base_cents": base,
+                         "rate_bps": rate})
+    vals = {"state": state, "tax_year": tax_year,
+            "filing_status": filing_status, "brackets": brackets,
+            "source_note": source_note}
+    for key in ("standard_deduction_cents", "allowance_cents"):
+        raw = data.get(key)
+        if raw is None or raw == "":
+            vals[key] = None
+            continue
+        v = _acct_int_cents(raw)
+        if v is None or v < 0:
+            return None, key + " must be whole cents of zero or more, or blank"
+        vals[key] = v
+    return vals, None
+
+
+def _multi_state_year_arg():
+    raw = (request.args.get("year") or "").strip()
+    if not raw:
+        return datetime.now(timezone.utc).year, None
+    try:
+        year = int(raw)
+    except ValueError:
+        return None, "year must be a year like 2026"
+    if year < 2000 or year > 2100:
+        return None, "year must be a year like 2026"
+    return year, None
+
+
+def _multi_state_summary(conn, year):
+    """Employees by work state, configured/unconfigured states, and
+    YTD (paid runs, pay_date in year) state withholding by state.
+    Withholding is null for a state whose lines include any
+    not-configured/legacy line -- not tracked, never a partial sum
+    presented as the total."""
+    emp_rows = conn.execute(
+        "SELECT COALESCE(NULLIF(work_state, ''), 'NV') AS ws,"
+        " COUNT(*) AS total,"
+        " SUM(CASE WHEN active = 1 THEN 1 ELSE 0 END) AS active_n"
+        " FROM erp_acct_employees GROUP BY ws").fetchall()
+    employees_by_state = {r["ws"]: {"state": r["ws"],
+                                    "total_employees": r["total"],
+                                    "active_employees":
+                                        int(r["active_n"] or 0)}
+                          for r in emp_rows}
+    table_rows = conn.execute(
+        "SELECT * FROM erp_state_withholding_tables WHERE active = 1"
+        " AND (tax_year = ? OR tax_year IS NULL)"
+        " ORDER BY state, filing_status", (year,)).fetchall()
+    configured = {}
+    for r in table_rows:
+        configured.setdefault(r["state"], []).append(_state_table_dict(r))
+    line_rows = conn.execute(
+        "SELECT l.work_state AS ws, l.state_cents AS sc,"
+        " l.state_withholding_status AS st, l.gross_cents AS gross"
+        " FROM erp_acct_payrun_lines l"
+        " JOIN erp_acct_payruns r ON r.id = l.payrun_id"
+        " WHERE r.status = 'paid' AND substr(r.pay_date, 1, 4) = ?",
+        (str(year),)).fetchall()
+    ytd = {}
+    for r in line_rows:
+        ws = r["ws"] or ""
+        bucket = ytd.setdefault(ws, {
+            "state": ws or None, "line_count": 0, "wages_cents": 0,
+            "withholding_cents": 0, "not_tracked_lines": 0})
+        bucket["line_count"] += 1
+        bucket["wages_cents"] += int(r["gross"] or 0)
+        if r["st"] in ("no_tax", "computed") and r["sc"] is not None:
+            bucket["withholding_cents"] += int(r["sc"])
+        else:
+            bucket["not_tracked_lines"] += 1
+    for bucket in ytd.values():
+        if bucket["not_tracked_lines"]:
+            bucket["withholding_cents"] = None
+    states = []
+    for code, name in ERP_US_STATES:
+        emp = employees_by_state.get(code)
+        tables = configured.get(code, [])
+        if code == "NV":
+            status, label = "no_tax", "Nevada — no state income tax"
+        elif tables:
+            status, label = "configured", "table entered for %d" % year
+        else:
+            status, label = "not_configured", ERP_STATE_NOT_CONFIGURED_LABEL
+        states.append({
+            "state": code, "state_name": name, "status": status,
+            "label": label,
+            "active_employees": emp["active_employees"] if emp else 0,
+            "total_employees": emp["total_employees"] if emp else 0,
+            "tables": tables,
+            "ytd": ytd.get(code),
+        })
+    return {
+        "year": year, "states": states,
+        "employees_by_state": [employees_by_state[k]
+                               for k in sorted(employees_by_state)],
+        "states_configured": sorted(configured),
+        "states_unconfigured": sorted(
+            code for code in employees_by_state
+            if code not in configured),
+        "ytd_state_withholding_by_state": [ytd[k] for k in sorted(ytd)],
+        "default_work_state": "NV",
+        "note": ("Work state defaults to NV (labelled default) "
+                 "until changed on the employee record. States "
+                 "without an entered table are not calculated -- "
+                 "enter brackets from the official state source "
+                 "before paying anyone who works there."),
+    }
+
+
+@app.get("/api/erp/accounting/payroll/multi-state/summary")
+def erp_payroll_multi_state_summary():
+    actor, err = _erp_check_perm("payroll.read")
+    if err:
+        return err
+    year, error = _multi_state_year_arg()
+    if error:
+        return jsonify(error=error), 400
+    conn = db()
+    out = _multi_state_summary(conn, year)
+    conn.close()
+    return jsonify(out)
+
+
+@app.get("/api/erp/accounting/payroll/multi-state/tables")
+def erp_payroll_state_tables_list():
+    actor, err = _erp_check_perm("payroll.read")
+    if err:
+        return err
+    conn = db()
+    rows = conn.execute(
+        "SELECT * FROM erp_state_withholding_tables"
+        " ORDER BY state, tax_year, filing_status, id").fetchall()
+    conn.close()
+    return jsonify(tables=[_state_table_dict(r) for r in rows])
+
+
+@app.post("/api/erp/accounting/payroll/multi-state/tables")
+def erp_payroll_state_table_create():
+    actor, err = _erp_check_perm("payroll.write")
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    vals, error = _state_table_validate(data)
+    if error:
+        return jsonify(error=error), 400
+    conn = db()
+    now = datetime.now(timezone.utc).isoformat()
+    try:
+        cur = conn.execute(
+            "INSERT INTO erp_state_withholding_tables (state, tax_year,"
+            " filing_status, brackets_json, standard_deduction_cents,"
+            " allowance_cents, source_note, entered_by, entered_at,"
+            " active, created_by, created_at, updated_by, updated_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)",
+            (vals["state"], vals["tax_year"], vals["filing_status"],
+             json.dumps(vals["brackets"]),
+             vals["standard_deduction_cents"], vals["allowance_cents"],
+             vals["source_note"], actor or "", now, actor or "", now,
+             actor or "", now))
+    except sqlite3.IntegrityError:
+        conn.close()
+        return jsonify(error="an active %s %d %s table already exists"
+                             " -- edit it or deactivate it first"
+                             % (vals["state"], vals["tax_year"],
+                                vals["filing_status"])), 409
+    table_id = cur.lastrowid
+    _acct_audit(conn, actor, "payroll.state_table.create",
+                "state_withholding_table", table_id,
+                "%s %d %s %d bracket(s); source: %s"
+                % (vals["state"], vals["tax_year"],
+                   vals["filing_status"], len(vals["brackets"]),
+                   vals["source_note"][:200]))
+    conn.commit()
+    row = conn.execute(
+        "SELECT * FROM erp_state_withholding_tables WHERE id = ?",
+        (table_id,)).fetchone()
+    conn.close()
+    return jsonify(table=_state_table_dict(row)), 201
+
+
+@app.post("/api/erp/accounting/payroll/multi-state/tables/<int:table_id>/update")
+def erp_payroll_state_table_update(table_id):
+    actor, err = _erp_check_perm("payroll.write")
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    vals, error = _state_table_validate(data)
+    if error:
+        return jsonify(error=error), 400
+    conn = db()
+    row = conn.execute(
+        "SELECT * FROM erp_state_withholding_tables WHERE id = ?",
+        (table_id,)).fetchone()
+    if not row:
+        conn.close()
+        return jsonify(error="state withholding table not found"), 404
+    if row["state"] == "NV":
+        conn.close()
+        return jsonify(error="the Nevada no-tax row cannot be changed"), 400
+    now = datetime.now(timezone.utc).isoformat()
+    try:
+        conn.execute(
+            "UPDATE erp_state_withholding_tables SET state = ?,"
+            " tax_year = ?, filing_status = ?, brackets_json = ?,"
+            " standard_deduction_cents = ?, allowance_cents = ?,"
+            " source_note = ?, updated_by = ?, updated_at = ?"
+            " WHERE id = ?",
+            (vals["state"], vals["tax_year"], vals["filing_status"],
+             json.dumps(vals["brackets"]),
+             vals["standard_deduction_cents"], vals["allowance_cents"],
+             vals["source_note"], actor or "", now, table_id))
+    except sqlite3.IntegrityError:
+        conn.close()
+        return jsonify(error="another active %s %d %s table already"
+                             " exists" % (vals["state"], vals["tax_year"],
+                                          vals["filing_status"])), 409
+    _acct_audit(conn, actor, "payroll.state_table.update",
+                "state_withholding_table", table_id,
+                "%s %d %s %d bracket(s); source: %s"
+                % (vals["state"], vals["tax_year"],
+                   vals["filing_status"], len(vals["brackets"]),
+                   vals["source_note"][:200]))
+    conn.commit()
+    row = conn.execute(
+        "SELECT * FROM erp_state_withholding_tables WHERE id = ?",
+        (table_id,)).fetchone()
+    conn.close()
+    return jsonify(table=_state_table_dict(row))
+
+
+@app.post("/api/erp/accounting/payroll/multi-state/tables/<int:table_id>/deactivate")
+def erp_payroll_state_table_deactivate(table_id):
+    actor, err = _erp_check_perm("payroll.write")
+    if err:
+        return err
+    conn = db()
+    row = conn.execute(
+        "SELECT * FROM erp_state_withholding_tables WHERE id = ?",
+        (table_id,)).fetchone()
+    if not row:
+        conn.close()
+        return jsonify(error="state withholding table not found"), 404
+    if row["state"] == "NV":
+        conn.close()
+        return jsonify(error="the Nevada no-tax row cannot be deactivated"), 400
+    if not row["active"]:
+        conn.close()
+        return jsonify(error="table is already inactive"), 400
+    now = datetime.now(timezone.utc).isoformat()
+    conn.execute(
+        "UPDATE erp_state_withholding_tables SET active = 0,"
+        " updated_by = ?, updated_at = ? WHERE id = ?",
+        (actor or "", now, table_id))
+    _acct_audit(conn, actor, "payroll.state_table.deactivate",
+                "state_withholding_table", table_id,
+                "%s %s %s deactivated -- state is unconfigured again"
+                % (row["state"], row["tax_year"], row["filing_status"]))
+    conn.commit()
+    row = conn.execute(
+        "SELECT * FROM erp_state_withholding_tables WHERE id = ?",
+        (table_id,)).fetchone()
+    conn.close()
+    return jsonify(table=_state_table_dict(row))
+
+
+@app.post("/api/erp/accounting/payroll/multi-state/tables/<int:table_id>/reactivate")
+def erp_payroll_state_table_reactivate(table_id):
+    actor, err = _erp_check_perm("payroll.write")
+    if err:
+        return err
+    conn = db()
+    row = conn.execute(
+        "SELECT * FROM erp_state_withholding_tables WHERE id = ?",
+        (table_id,)).fetchone()
+    if not row:
+        conn.close()
+        return jsonify(error="state withholding table not found"), 404
+    if row["active"]:
+        conn.close()
+        return jsonify(error="table is already active"), 400
+    now = datetime.now(timezone.utc).isoformat()
+    try:
+        conn.execute(
+            "UPDATE erp_state_withholding_tables SET active = 1,"
+            " updated_by = ?, updated_at = ? WHERE id = ?",
+            (actor or "", now, table_id))
+    except sqlite3.IntegrityError:
+        conn.close()
+        return jsonify(error="another active table for that state/"
+                             "year/filing status already exists"), 409
+    _acct_audit(conn, actor, "payroll.state_table.reactivate",
+                "state_withholding_table", table_id,
+                "%s %s %s reactivated"
+                % (row["state"], row["tax_year"], row["filing_status"]))
+    conn.commit()
+    row = conn.execute(
+        "SELECT * FROM erp_state_withholding_tables WHERE id = ?",
+        (table_id,)).fetchone()
+    conn.close()
+    return jsonify(table=_state_table_dict(row))
+
+
+@app.post("/api/erp/accounting/payroll/multi-state/preview")
+def erp_payroll_state_withholding_preview():
+    """Calculator preview on ANNUAL taxable wages. Read-only: it
+    writes nothing and pays nobody."""
+    actor, err = _erp_check_perm("payroll.read")
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    state, error = _erp_validate_work_state(data.get("state"))
+    if error:
+        return jsonify(error=error.replace("work_state", "state")), 400
+    tax_year = _acct_int_cents(data.get("tax_year"))
+    if tax_year is None or tax_year < 2000 or tax_year > 2100:
+        return jsonify(error="tax_year must be a year like 2026"), 400
+    filing_status = (data.get("filing_status") or "single").strip()
+    if filing_status not in ERP_PAYROLL_FILING_STATUSES:
+        return jsonify(error="filing_status must be single, "
+                             "married_jointly, married_separately, "
+                             "or head_of_household"), 400
+    wages = _acct_int_cents(data.get("annual_taxable_wages_cents"))
+    if wages is None or wages < 0:
+        return jsonify(error="annual_taxable_wages_cents must be "
+                             "whole cents of zero or more"), 400
+    allowances = _acct_int_cents(data.get("allowances", 0))
+    if allowances is None or allowances < 0 or allowances > 50:
+        return jsonify(error="allowances must be a whole number 0-50"), 400
+    periods = data.get("pay_periods")
+    if periods is not None:
+        periods = _acct_int_cents(periods)
+        if periods not in (12, 24, 26, 52):
+            return jsonify(error="pay_periods must be 12, 24, 26, or 52"), 400
+    conn = db()
+    detail = _state_withholding_detail(conn, state, tax_year,
+                                       filing_status, wages,
+                                       allowances)
+    conn.close()
+    annual = detail["annual_cents"]
+    return jsonify(
+        state=state, state_name=ERP_US_STATE_NAMES[state],
+        tax_year=tax_year, filing_status=filing_status,
+        annual_taxable_wages_cents=wages, allowances=allowances,
+        status=detail["status"], label=detail["label"],
+        annual_withholding_cents=annual,
+        per_period_cents=(_acct_round_div(annual, periods)
+                          if annual is not None and periods else None),
+        pay_periods=periods, table_id=detail["table_id"],
+        source_note=detail["source_note"])
+
+
+@app.get("/api/erp/accounting/payroll/multi-state/filing-status")
+def erp_payroll_multi_state_filing_status():
+    """Per-state filing tracker: withholding configuration plus the
+    P2M1 filing rules/calendar rows whose jurisdiction is the state
+    code. A state with no entered rule/entry shows no due date --
+    none is invented."""
+    actor, err = _erp_check_perm("payroll.read")
+    if err:
+        return err
+    year, error = _multi_state_year_arg()
+    if error:
+        return jsonify(error=error), 400
+    conn = db()
+    summary = _multi_state_summary(conn, year)
+    rules = conn.execute(
+        "SELECT * FROM erp_payroll_filing_rules WHERE active = 1"
+        " ORDER BY jurisdiction, form_type").fetchall()
+    calendar = conn.execute(
+        "SELECT * FROM erp_payroll_filing_calendar"
+        " ORDER BY jurisdiction, due_date").fetchall()
+    conn.close()
+    today = _payroll_prep_today()
+    rules_by_state = {}
+    for r in rules:
+        rules_by_state.setdefault(r["jurisdiction"], []).append(
+            _payroll_rule_dict(r))
+    cal_by_state = {}
+    for c in calendar:
+        cal_by_state.setdefault(c["jurisdiction"], []).append(
+            _payroll_calendar_dict(c, today))
+    out = []
+    for st in summary["states"]:
+        code = st["state"]
+        state_rules = rules_by_state.get(code, [])
+        entries = cal_by_state.get(code, [])
+        relevant = bool(st["total_employees"] or st["tables"]
+                        or state_rules or entries)
+        if not relevant:
+            continue
+        upcoming = [e for e in entries if e["status"] != "filed"]
+        filed = [e for e in entries if e["status"] == "filed"]
+        if code == "NV":
+            filing_label = ("Nevada — no state income-tax withholding"
+                            " filing; other NV filings (e.g."
+                            " unemployment) follow their entered rules")
+        elif st["status"] == "not_configured":
+            filing_label = ("not configured — no withholding table"
+                            " entered, and no due date is shown"
+                            " until a filing rule is entered")
+        elif not state_rules and not entries:
+            filing_label = ("withholding table entered, but no"
+                            " filing rule/calendar entered — no due"
+                            " date shown")
+        else:
+            filing_label = "filing tracked from entered rules/calendar"
+        out.append({
+            "state": code, "state_name": st["state_name"],
+            "withholding_status": st["status"],
+            "withholding_label": st["label"],
+            "active_employees": st["active_employees"],
+            "total_employees": st["total_employees"],
+            "filing_rules": state_rules,
+            "calendar_entries": entries,
+            "next_due_date": (upcoming[0]["due_date"]
+                              if upcoming else None),
+            "next_due_form": (upcoming[0]["form_type"]
+                              if upcoming else None),
+            "last_filed_date": (max(e["filed_date"] for e in filed)
+                                if filed else None),
+            "filing_label": filing_label,
+        })
+    return jsonify(year=year, states=out,
+                   note=("Due dates come only from admin-entered "
+                         "filing rules/calendar entries (Accounting"
+                         " → Payroll → Tax filing & deposits, "
+                         "jurisdiction = state code). Nothing here "
+                         "files or deposits anything."))
+
+
+# ---- Phase 2 module 8 (SOPs 9.51-9.52): ACA reporting preparation ----
+# Applicable Large Employer (ALE) / full-time-equivalent counts,
+# measurement-period determinations, and 1094-C / 1095-C data
+# PREPARATION. Nothing here files anything with the IRS, generates a
+# filing, or transmits data anywhere: the export is preparation data
+# for the filer/accountant, labelled as such everywhere it appears.
+# This is not tax advice.
+#
+# Stated rules (well-established ACA law, labelled in every payload):
+# an ALE has 50+ full-time employees including full-time equivalents
+# in the prior calendar year; full-time is an average of 30+ hours a
+# week (130+ hours in a month); FTEs are the aggregate hours of
+# non-full-time employees (capped at 120 per employee per month)
+# divided by 120. The affordability percentage and penalty amounts
+# change yearly and are NEVER hardcoded here: affordability is an
+# admin-entered config value with its year, and penalties are not
+# computed at all. Seasonal-worker and other exceptions are not
+# modelled -- the determination says so.
+#
+# Hours source priority, per employee per month (never summed across
+# sources, so fed/converted hours cannot double-count): timecards
+# (store timeclock rows + approved entered time records) first, then
+# paired in/out punches not yet converted, then stored pay-run hours
+# (approved/paid runs, assigned to the month the pay period ends).
+# An employed employee with no hours in any source that month is
+# listed as unknown -- never assumed part-time or zero.
+#
+# Offer of coverage comes only from recorded health-benefit evidence
+# (approved/submitted health elections in a window for the year, or
+# the benefits tracking register). No record means unknown (null),
+# never "not offered". 1095-C line 14/15/16 codes are suggested only
+# where the recorded data supports them; otherwise null plus the
+# named missing fact. MEC / minimum-value status is not stored on
+# plans, so it is an admin confirmation in the ACA config -- without
+# it no 1B-1E code is suggested.
+# Reads payroll.read, writes payroll.write (the multi-state pattern).
+
+ACA_PREP_LABEL = "1094/1095 preparation data — not filed"
+ACA_DISCLAIMER = ("Preparation data only — not filed with the IRS and "
+                  "not tax advice. Review with your accountant or "
+                  "filing provider before filing.")
+ACA_RULES = {
+    "ale_threshold": 50,
+    "ale_rule": ("Applicable Large Employer: 50 or more full-time "
+                 "employees including full-time equivalents, "
+                 "averaged over the months of the prior calendar "
+                 "year (seasonal-worker exception not modelled)"),
+    "full_time_rule": ("Full-time: average 30 or more hours per "
+                       "week, i.e. 130 or more hours in a month"),
+    "fte_rule": ("Full-time equivalents: aggregate monthly hours of "
+                 "non-full-time employees, capped at 120 hours per "
+                 "employee, divided by 120"),
+    "affordability_rule": ("Affordability percentage changes yearly "
+                           "and is admin-entered in ACA config with "
+                           "its year; it is never hardcoded here"),
+    "hours_source_priority": ("Per employee per month: timecards "
+                              "(store timeclock + approved entered "
+                              "time records) > paired punches > "
+                              "stored pay-run hours (approved/paid "
+                              "runs, month the pay period ends). "
+                              "Sources are never summed together."),
+}
+_ACA_SOURCE_PRIORITY = ("timecards", "punches", "payrun")
+_ACA_SAFE_HARBORS = ("w2", "rate_of_pay", "fpl")
+_ACA_SAFE_HARBOR_CODES = {"w2": "2F", "fpl": "2G", "rate_of_pay": "2H"}
+
+
+def _aca_year_arg():
+    raw = request.args.get("year")
+    if raw in (None, ""):
+        return datetime.now(timezone.utc).year, None
+    try:
+        year = int(raw)
+    except (TypeError, ValueError):
+        return None, "year must be a year like 2026"
+    if year < 2000 or year > 2100:
+        return None, "year must be a year like 2026"
+    return year, None
+
+
+def _aca_config_dict(conn):
+    row = conn.execute(
+        "SELECT * FROM erp_aca_config WHERE id = 1").fetchone()
+    if row:
+        d = dict(row)
+        d["is_default"] = False
+    else:
+        d = {"id": 1, "measurement_period_months": None,
+             "admin_period_days": None, "stability_period_months": None,
+             "affordability_pct_bps": None, "affordability_year": None,
+             "plan_meets_mec_mv": None, "family_coverage_offered": None,
+             "offer_of_coverage_notes": "", "created_by": "",
+             "created_at": "", "updated_by": "", "updated_at": "",
+             "is_default": True}
+    # Labelled default: 12 months is the longest standard measurement
+    # period and the common choice; it is shown as a default, and the
+    # stored value stays NULL until an admin saves the config.
+    d["measurement_period_months_effective"] = (
+        d["measurement_period_months"] or 12)
+    d["measurement_period_is_default"] = (
+        d["measurement_period_months"] is None)
+    for k in ("plan_meets_mec_mv", "family_coverage_offered"):
+        d[k] = None if d[k] is None else bool(d[k])
+    d["label"] = ACA_PREP_LABEL
+    d["disclaimer"] = ACA_DISCLAIMER
+    d["rules"] = ACA_RULES
+    return d
+
+
+def _aca_parse_date(value):
+    try:
+        return date.fromisoformat((value or "").strip()[:10])
+    except (ValueError, AttributeError):
+        return None
+
+
+def _aca_employees(conn):
+    """Employee universe: every HR employee (hire/exit/benefits live
+    there), plus payroll employees with no HR link (hire date and
+    benefits unknown for those -- stated, never invented)."""
+    offboarding = {}
+    for r in conn.execute(
+            "SELECT employee_id, exit_date FROM erp_hr_offboarding"
+            " ORDER BY id").fetchall():
+        if r["exit_date"]:
+            offboarding[int(r["employee_id"])] = r["exit_date"]
+    payroll = {int(r["id"]): r for r in conn.execute(
+        "SELECT * FROM erp_acct_employees").fetchall()}
+    out, linked_payroll = [], set()
+    for r in conn.execute(
+            "SELECT * FROM erp_hr_employees ORDER BY name, id").fetchall():
+        pid = r["payroll_employee_id"]
+        pid = int(pid) if pid else None
+        if pid:
+            linked_payroll.add(pid)
+        pay = payroll.get(pid) if pid else None
+        out.append({
+            "employee_key": "hr:%d" % r["id"],
+            "hr_employee_id": int(r["id"]),
+            "payroll_employee_id": pid,
+            "name": r["name"] or "",
+            "hire_date": (r["hire_date"] or "") or None,
+            "exit_date": offboarding.get(int(r["id"])),
+            "active": bool(r["active"]),
+            "pay_type": pay["pay_type"] if pay else None,
+            "rate_cents": pay["rate_cents"] if pay else None,
+            "hourly_rate_cents": (
+                pay["rate_cents"] if pay
+                and pay["pay_type"] == "hourly"
+                else r["hourly_rate_cents"]),
+        })
+    for pid, pay in sorted(payroll.items()):
+        if pid in linked_payroll:
+            continue
+        out.append({
+            "employee_key": "payroll:%d" % pid,
+            "hr_employee_id": None,
+            "payroll_employee_id": pid,
+            "name": ((pay["first_name"] or "") + " "
+                     + (pay["last_name"] or "")).strip(),
+            "hire_date": None,
+            "exit_date": None,
+            "active": bool(pay["active"]),
+            "pay_type": pay["pay_type"],
+            "rate_cents": pay["rate_cents"],
+            "hourly_rate_cents": (pay["rate_cents"]
+                                  if pay["pay_type"] == "hourly"
+                                  else None),
+        })
+    out.sort(key=lambda e: (e["name"].lower(), e["employee_key"]))
+    return out
+
+
+def _aca_hours_events(conn, employees):
+    """{employee_key: [(date, hours, source)]} plus coverage counts.
+    Sources are kept separate; selection happens per month."""
+    by_hr = {e["hr_employee_id"]: e["employee_key"]
+             for e in employees if e["hr_employee_id"]}
+    by_pay = {e["payroll_employee_id"]: e["employee_key"]
+              for e in employees if e["payroll_employee_id"]}
+    events = {e["employee_key"]: [] for e in employees}
+    undated = 0
+    for r in conn.execute(
+            "SELECT employee_id, clock_in, hours"
+            " FROM erp_store_timeclock WHERE hours IS NOT NULL"
+            " AND hours > 0").fetchall():
+        key = by_hr.get(int(r["employee_id"]))
+        d = _aca_parse_date(r["clock_in"])
+        if key and d:
+            events[key].append((d, float(r["hours"]), "timecards"))
+        elif key:
+            undated += 1
+    for r in conn.execute(
+            "SELECT t.employee_id, t.hours, e.date AS event_date"
+            " FROM erp_hr_time_records t"
+            " LEFT JOIN erp_hr_events e ON e.id = t.event_id"
+            " WHERE t.approval_status = 'approved' AND t.hours > 0"
+    ).fetchall():
+        key = by_hr.get(int(r["employee_id"]))
+        d = _aca_parse_date(r["event_date"])
+        if key and d:
+            events[key].append((d, float(r["hours"]), "timecards"))
+        elif key:
+            undated += 1
+    pairs, _unpaired = _tc_pairing(conn)
+    for p in pairs:
+        key = by_hr.get(int(p["employee_id"]))
+        d = _aca_parse_date(p["in_punch"]["punched_at"])
+        if key and d and p["net_hours"] > 0:
+            events[key].append((d, float(p["net_hours"]), "punches"))
+    for r in conn.execute(
+            "SELECT l.employee_id, l.hours, r.period_end"
+            " FROM erp_acct_payrun_lines l"
+            " JOIN erp_acct_payruns r ON r.id = l.payrun_id"
+            " WHERE r.status IN ('approved', 'paid')"
+            " AND l.hours IS NOT NULL AND l.hours > 0").fetchall():
+        key = by_pay.get(int(r["employee_id"]))
+        d = _aca_parse_date(r["period_end"])
+        if key and d:
+            events[key].append((d, float(r["hours"]), "payrun"))
+        elif key:
+            undated += 1
+    return events, {"undated_hours_records": undated}
+
+
+def _aca_month_hours(events_for_emp, year, month):
+    """(hours or None, source or None, sources_present) for one
+    employee-month under the priority rule. None = no hours data in
+    any source -- unknown, never zero."""
+    by_source = {}
+    for d, hours, source in events_for_emp:
+        if d.year == year and d.month == month:
+            by_source[source] = by_source.get(source, 0.0) + hours
+    for source in _ACA_SOURCE_PRIORITY:
+        if source in by_source:
+            return (round(by_source[source], 2), source,
+                    sorted(by_source))
+    return None, None, []
+
+
+def _aca_employed(emp, month_start, month_end):
+    """True / False / None (unknown) employed at any point in the
+    month, from hire date, offboarding exit date, and active flag.
+    Inactive with no exit date is unknown -- the ERP does not record
+    when they left, so no month is assumed."""
+    hire = _aca_parse_date(emp["hire_date"])
+    exit_d = _aca_parse_date(emp["exit_date"])
+    if hire and month_end < hire:
+        return False
+    if exit_d and month_start > exit_d:
+        return False
+    if not hire:
+        return None
+    if exit_d:
+        return True
+    return True if emp["active"] else None
+
+
+def _aca_ale(conn, year, employees=None, events=None):
+    employees = employees if employees is not None \
+        else _aca_employees(conn)
+    if events is None:
+        events, coverage = _aca_hours_events(conn, employees)
+    else:
+        coverage = {}
+    today = datetime.now(timezone.utc).date()
+    months = []
+    for month in range(1, 13):
+        m_start = date(year, month, 1)
+        m_end = _payroll_month_end(year, month)
+        counted = m_end < date(today.year, today.month, 1) \
+            if year == today.year else year < today.year
+        ft, pt_hours, unknown, emp_unknown = 0, 0.0, [], []
+        sources = {}
+        for emp in employees:
+            hours, source, _present = _aca_month_hours(
+                events[emp["employee_key"]], year, month)
+            employed = _aca_employed(emp, m_start, m_end)
+            if hours is None:
+                if employed is True:
+                    unknown.append({"employee_key": emp["employee_key"],
+                                    "name": emp["name"]})
+                elif employed is None and emp["active"]:
+                    emp_unknown.append(
+                        {"employee_key": emp["employee_key"],
+                         "name": emp["name"]})
+                continue
+            sources[source] = sources.get(source, 0) + 1
+            if hours >= 130:
+                ft += 1
+            else:
+                pt_hours += min(hours, 120.0)
+        fte = round(pt_hours / 120.0, 4)
+        future = m_start > today
+        months.append({
+            "month": "%04d-%02d" % (year, month),
+            "counted_in_average": bool(counted),
+            "partial_current_month": bool(
+                year == today.year and month == today.month),
+            "full_time_count": None if future else ft,
+            "part_time_hours_capped": None if future
+            else round(pt_hours, 2),
+            "fte_count": None if future else fte,
+            "monthly_total": None if future else round(ft + fte, 4),
+            "unknown_hours_employees": unknown,
+            "unknown_hours_count": len(unknown),
+            "employment_unknown_employees": emp_unknown,
+            "hours_sources_used": sources,
+        })
+    counted_months = [m for m in months if m["counted_in_average"]]
+    if not counted_months:
+        average, potential, status = None, None, "insufficient_data"
+        label = ("No completed months in %d yet — no ALE average can "
+                 "be computed. ALE status for a year is determined "
+                 "from the prior calendar year." % year)
+    else:
+        average = round(sum(m["monthly_total"] for m in counted_months)
+                        / len(counted_months), 4)
+        unknown_avg = sum(m["unknown_hours_count"]
+                          + len(m["employment_unknown_employees"])
+                          for m in counted_months) / len(counted_months)
+        potential = round(average + unknown_avg, 4)
+        if average >= 50:
+            status = "yes"
+            label = ("ALE: average %.2f full-time including FTEs is "
+                     "at or over the 50 threshold, even before "
+                     "counting employees with unknown hours."
+                     % average)
+        elif potential >= 50:
+            status = "borderline"
+            label = ("Borderline: counted average %.2f is under 50, "
+                     "but employees with unknown hours/employment "
+                     "could bring it to %.2f — resolve the unknown "
+                     "hours before relying on this." % (average,
+                                                        potential))
+        elif average >= 45:
+            status = "borderline"
+            label = ("Borderline (near threshold): counted average "
+                     "%.2f is under the 50 threshold on current "
+                     "data, within 5 of it — recheck before "
+                     "relying on a not-ALE conclusion." % average)
+        else:
+            status = "no"
+            label = ("Not an ALE on current data: average %.2f "
+                     "full-time including FTEs is under the 50 "
+                     "threshold." % average)
+    return {
+        "year": year, "label": ACA_PREP_LABEL,
+        "disclaimer": ACA_DISCLAIMER, "rules": ACA_RULES,
+        "months": months,
+        "months_counted": len(counted_months),
+        "annual_average": average,
+        "potential_average_with_unknowns": potential,
+        "ale_status": status, "ale_label": label,
+        "coverage": coverage,
+        "note": ("Monthly totals are a lower bound when "
+                 "unknown_hours_employees is non-empty: those "
+                 "employees are never assumed part-time. Seasonal-"
+                 "worker and other exceptions are not modelled."),
+    }
+
+
+def _aca_add_months(d, months):
+    return _payroll_add_months(d, months, d.day)
+
+
+def _aca_measurement(conn, as_of, employees=None, events=None):
+    config = _aca_config_dict(conn)
+    employees = employees if employees is not None \
+        else _aca_employees(conn)
+    if events is None:
+        events, _cov = _aca_hours_events(conn, employees)
+    months_n = config["measurement_period_months_effective"]
+    rows = []
+    for emp in employees:
+        hire = _aca_parse_date(emp["hire_date"])
+        base = {"employee_key": emp["employee_key"],
+                "hr_employee_id": emp["hr_employee_id"],
+                "payroll_employee_id": emp["payroll_employee_id"],
+                "name": emp["name"], "hire_date": emp["hire_date"],
+                "exit_date": emp["exit_date"], "active": emp["active"]}
+        if not hire:
+            rows.append(dict(
+                base, status="unknown_hire_date",
+                window_start=None, window_end=None,
+                total_hours=None, avg_hours_per_week=None,
+                full_time_determination=None, last_completed=None,
+                stability_start=None, stability_end=None,
+                missing=["hire date is not recorded for this "
+                         "employee, so no measurement window can "
+                         "be set"]))
+            continue
+        if as_of < hire:
+            rows.append(dict(
+                base, status="not_started",
+                window_start=hire.isoformat(),
+                window_end=(_aca_add_months(hire, months_n)
+                            - timedelta(days=1)).isoformat(),
+                total_hours=None, avg_hours_per_week=None,
+                full_time_determination=None, last_completed=None,
+                stability_start=None, stability_end=None,
+                missing=[]))
+            continue
+        # Most recent cycle anchored on the hire date that has begun.
+        start = hire
+        while _aca_add_months(start, months_n) <= as_of:
+            start = _aca_add_months(start, months_n)
+        end = _aca_add_months(start, months_n) - timedelta(days=1)
+        exit_d = _aca_parse_date(emp["exit_date"])
+        # Hours in window under the per-month source priority.
+        chosen = {}
+        for d, hours, source in events[emp["employee_key"]]:
+            if start <= d <= min(end, as_of):
+                chosen.setdefault((d.year, d.month), {}) \
+                    .setdefault(source, []).append((d, hours))
+        total, sources_used, months_with_hours = 0.0, {}, set()
+        for (y, m), by_source in chosen.items():
+            for source in _ACA_SOURCE_PRIORITY:
+                if source in by_source:
+                    total += sum(h for _d, h in by_source[source])
+                    sources_used[source] = \
+                        sources_used.get(source, 0) + 1
+                    months_with_hours.add((y, m))
+                    break
+        employed_months, cursor = [], date(start.year, start.month, 1)
+        while cursor <= min(end, as_of):
+            if _aca_employed(emp, cursor,
+                             _payroll_month_end(cursor.year,
+                                                cursor.month)) is True:
+                employed_months.append((cursor.year, cursor.month))
+            cursor = _aca_add_months(cursor, 1)
+        gap_months = ["%04d-%02d" % ym for ym in employed_months
+                      if ym not in months_with_hours]
+        missing = []
+        if gap_months:
+            missing.append("no hours data for employed month(s): "
+                           + ", ".join(gap_months))
+        stability_start = stability_end = None
+        if config["admin_period_days"] is not None \
+                and config["stability_period_months"] is not None:
+            stability_start = end + timedelta(
+                days=1 + int(config["admin_period_days"]))
+            stability_end = _aca_add_months(
+                stability_start,
+                int(config["stability_period_months"])) \
+                - timedelta(days=1)
+        else:
+            if config["admin_period_days"] is None:
+                missing.append("admin period is not set in ACA "
+                               "config, so no stability period "
+                               "start is computed")
+            if config["stability_period_months"] is None:
+                missing.append("stability period is not set in ACA "
+                               "config, so no stability period "
+                               "end is computed")
+        if exit_d and exit_d < end:
+            status, determination = "ended_before_window_end", None
+            avg = None
+            if months_with_hours:
+                days = max((exit_d - start).days + 1, 1)
+                avg = round(total / (days / 7.0), 2)
+        elif end > as_of:
+            status, determination = "measuring", None
+            avg = None
+            if months_with_hours:
+                days = max((as_of - start).days + 1, 1)
+                avg = round(total / (days / 7.0), 2)
+            missing.append("measurement window has not ended yet; "
+                           "average so far is provisional and no "
+                           "full-time determination is made")
+        elif not months_with_hours:
+            status, determination, avg = "unknown_no_hours", None, None
+            missing.append("no hours data in any source during the "
+                           "measurement window; full-time status "
+                           "is unknown, not assumed part-time")
+        else:
+            days = (end - start).days + 1
+            avg = round(total / (days / 7.0), 2)
+            determination = bool(avg >= 30)
+            status = ("determined_full_time" if determination
+                      else "determined_not_full_time")
+            if gap_months:
+                status += "_with_gaps"
+        # Last completed cycle before the current one: its
+        # determination is the one a stability period now running
+        # would rest on, so it is reported alongside, never lost
+        # at the anniversary.
+        last_completed = None
+        if start > hire:
+            prev_start = _aca_add_months(start, -months_n)
+            prev_end = start - timedelta(days=1)
+            prev_chosen = {}
+            for d, hours, source in events[emp["employee_key"]]:
+                if prev_start <= d <= prev_end:
+                    prev_chosen.setdefault((d.year, d.month), {}) \
+                        .setdefault(source, 0.0)
+                    prev_chosen[(d.year, d.month)][source] += hours
+            prev_total, prev_months = 0.0, 0
+            for by_source in prev_chosen.values():
+                for source in _ACA_SOURCE_PRIORITY:
+                    if source in by_source:
+                        prev_total += by_source[source]
+                        prev_months += 1
+                        break
+            if prev_months:
+                prev_days = (prev_end - prev_start).days + 1
+                prev_avg = round(prev_total / (prev_days / 7.0), 2)
+                last_completed = {
+                    "window_start": prev_start.isoformat(),
+                    "window_end": prev_end.isoformat(),
+                    "total_hours": round(prev_total, 2),
+                    "avg_hours_per_week": prev_avg,
+                    "full_time_determination": bool(prev_avg >= 30),
+                    "status": ("determined_full_time"
+                               if prev_avg >= 30 else
+                               "determined_not_full_time")}
+            else:
+                last_completed = {
+                    "window_start": prev_start.isoformat(),
+                    "window_end": prev_end.isoformat(),
+                    "total_hours": None, "avg_hours_per_week": None,
+                    "full_time_determination": None,
+                    "status": "unknown_no_hours"}
+        rows.append(dict(
+            base, status=status, last_completed=last_completed,
+            window_start=start.isoformat(),
+            window_end=end.isoformat(),
+            total_hours=round(total, 2) if months_with_hours else None,
+            avg_hours_per_week=avg,
+            full_time_determination=determination,
+            stability_start=stability_start.isoformat()
+            if stability_start else None,
+            stability_end=stability_end.isoformat()
+            if stability_end else None,
+            hours_sources_used=sources_used,
+            gap_months=gap_months, missing=missing))
+    return {"as_of": as_of.isoformat(), "label": ACA_PREP_LABEL,
+            "disclaimer": ACA_DISCLAIMER, "rules": ACA_RULES,
+            "config": config, "employees": rows}
+
+
+def _aca_offer(conn, emp, year):
+    """Offer/enrolled/contribution evidence for one employee-year.
+    Months are True/False/None; None is unknown, never assumed."""
+    offer = [None] * 12
+    enrolled = [None] * 12
+    out = {"offer_months": offer, "enrolled_months": enrolled,
+           "offer_in_year": None, "offer_source": None,
+           "employee_required_contribution_cents": None,
+           "contribution_source": None, "evidence": []}
+    hr_id = emp["hr_employee_id"]
+    if not hr_id:
+        out["evidence"].append(
+            "no HR employee record is linked, so benefits "
+            "enrollments/elections cannot be matched; offer is "
+            "unknown")
+        return out
+    elections = conn.execute(
+        "SELECT e.*, w.plan_year, w.effective_date, w.start_date,"
+        " w.end_date, p.employee_cost_cents AS plan_cost_cents"
+        " FROM erp_benefits_elections e"
+        " JOIN erp_hr_enrollment_windows w ON w.id = e.window_id"
+        " LEFT JOIN erp_hr_benefit_plans p ON p.id = e.plan_id"
+        " WHERE e.employee_id = ? AND e.plan_type = 'health'"
+        " AND e.status IN ('approved', 'submitted')"
+        " ORDER BY e.id", (hr_id,)).fetchall()
+    chosen = None
+    for e in elections:
+        eff = _aca_parse_date(e["effective_date"])
+        applies = (
+            e["plan_year"] == year
+            or (eff and eff.year == year)
+            or (e["plan_year"] is None and not eff
+                and (e["start_date"] or "")[:4] <= str(year)
+                <= (e["end_date"] or "")[:4]))
+        if applies:
+            chosen = e  # latest applicable election wins
+    if chosen is not None:
+        eff = _aca_parse_date(chosen["effective_date"])
+        if eff and eff.year < year and chosen["plan_year"] == year:
+            start_month = 1
+        elif eff and eff.year == year:
+            start_month = eff.month
+        else:
+            start_month = None
+        out["offer_in_year"] = True
+        out["offer_source"] = ("health election (%s, tier %s)"
+                               % (chosen["status"],
+                                  chosen["coverage_tier"]))
+        if start_month:
+            for m in range(start_month, 13):
+                offer[m - 1] = True
+                if chosen["status"] == "approved":
+                    enrolled[m - 1] = (
+                        chosen["coverage_tier"] != "waived")
+        else:
+            out["evidence"].append(
+                "a health election is recorded for %d but the "
+                "enrollment window has no effective date, so "
+                "offer by month is unknown" % year)
+        if chosen["employee_cost_cents"] is not None:
+            out["employee_required_contribution_cents"] = \
+                chosen["employee_cost_cents"]
+            out["contribution_source"] = (
+                "election employee-cost snapshot; verify it is the "
+                "lowest-cost self-only option before filing")
+        elif chosen["plan_cost_cents"] is not None:
+            out["employee_required_contribution_cents"] = \
+                chosen["plan_cost_cents"]
+            out["contribution_source"] = (
+                "plan employee cost as recorded; verify it is the "
+                "lowest-cost self-only option before filing")
+        return out
+    rows = conn.execute(
+        "SELECT b.*, p.employee_cost_cents AS plan_cost_cents"
+        " FROM erp_hr_benefits b"
+        " LEFT JOIN erp_hr_benefit_plans p ON p.id = b.plan_id"
+        " WHERE b.employee_id = ?"
+        " AND (lower(b.benefit_type) LIKE '%health%'"
+        "      OR lower(b.benefit_type) LIKE '%medical%')"
+        " AND b.status IN ('enrolled', 'declined')"
+        " ORDER BY b.id", (hr_id,)).fetchall()
+    if rows:
+        row = rows[-1]
+        out["offer_in_year"] = True
+        out["offer_source"] = ("benefits tracking register (%s)"
+                               % row["status"])
+        out["evidence"].append(
+            "the tracking register records %s health coverage but "
+            "carries no coverage dates, so offer by month is "
+            "unknown" % row["status"])
+        if row["monthly_cost_cents"] is not None:
+            out["employee_required_contribution_cents"] = \
+                row["monthly_cost_cents"]
+            out["contribution_source"] = (
+                "tracking-register monthly cost; verify it is the "
+                "lowest-cost self-only option before filing")
+        elif row["plan_cost_cents"] is not None:
+            out["employee_required_contribution_cents"] = \
+                row["plan_cost_cents"]
+            out["contribution_source"] = (
+                "plan employee cost as recorded; verify it is the "
+                "lowest-cost self-only option before filing")
+    return out
+
+
+def _aca_forms_prep(conn, year):
+    config = _aca_config_dict(conn)
+    employees = _aca_employees(conn)
+    events, coverage = _aca_hours_events(conn, employees)
+    ale = _aca_ale(conn, year, employees, events)
+    safe_harbors = {r["employee_key"]: dict(r) for r in conn.execute(
+        "SELECT * FROM erp_aca_employee_year WHERE year = ?",
+        (year,)).fetchall()}
+    wages = {}
+    for r in conn.execute(
+            "SELECT l.employee_id, SUM(l.gross_cents) AS gross,"
+            " COUNT(*) AS lines FROM erp_acct_payrun_lines l"
+            " JOIN erp_acct_payruns r ON r.id = l.payrun_id"
+            " WHERE r.status = 'paid'"
+            " AND substr(r.pay_date, 1, 4) = ?"
+            " GROUP BY l.employee_id", (str(year),)).fetchall():
+        wages[int(r["employee_id"])] = int(r["gross"] or 0)
+    pct_bps = config["affordability_pct_bps"]
+    rows = []
+    for emp in employees:
+        months, ft_months, unknown_hours_months = [], 0, []
+        employed_flags = []
+        for month in range(1, 13):
+            m_start = date(year, month, 1)
+            m_end = _payroll_month_end(year, month)
+            employed = _aca_employed(emp, m_start, m_end)
+            employed_flags.append(employed)
+            hours, source, _p = _aca_month_hours(
+                events[emp["employee_key"]], year, month)
+            full_time = None if hours is None else bool(hours >= 130)
+            if full_time:
+                ft_months += 1
+            if hours is None and employed is True:
+                unknown_hours_months.append(
+                    "%04d-%02d" % (year, month))
+            months.append({
+                "month": "%04d-%02d" % (year, month),
+                "employed": employed, "hours": hours,
+                "hours_source": source, "full_time": full_time})
+        offer = _aca_offer(conn, emp, year)
+        if all(f is False for f in employed_flags) \
+                and offer["offer_in_year"] is None \
+                and not any(m["hours"] for m in months):
+            continue  # not employed at any point in the year
+        sh = safe_harbors.get(emp["employee_key"]) or {}
+        contribution = offer["employee_required_contribution_cents"]
+        # Affordability: only when pct, contribution, and a pay
+        # basis are all known. Basis priority is labelled.
+        basis, basis_source = None, None
+        if sh.get("safe_harbor_amount_cents") is not None:
+            basis = sh["safe_harbor_amount_cents"]
+            basis_source = ("admin-entered %s safe-harbor monthly "
+                            "amount" % sh.get("safe_harbor_method"))
+        elif emp["payroll_employee_id"] in wages:
+            basis = round(wages[emp["payroll_employee_id"]] / 12)
+            basis_source = ("paid gross wages for %d divided by 12 "
+                            "(W-2 style basis; verify Box 1 wages "
+                            "before filing)" % year)
+        elif emp["hourly_rate_cents"]:
+            basis = int(emp["hourly_rate_cents"]) * 130
+            basis_source = ("hourly rate x 130 hours "
+                            "(rate-of-pay style basis)")
+        affordable, afford_reason = None, None
+        if pct_bps is None:
+            afford_reason = ("affordability percentage is not set "
+                             "in ACA config (admin enters the "
+                             "current-year value)")
+        elif contribution is None:
+            afford_reason = ("employee required contribution is "
+                             "not recorded")
+        elif basis is None:
+            afford_reason = ("no pay basis is recorded (no safe-"
+                             "harbor amount, paid wages, or hourly "
+                             "rate)")
+        else:
+            affordable = bool(
+                contribution * 10000 <= basis * int(pct_bps))
+        # Monthly 1095-C code suggestions, only where supported.
+        line14, line15, line16, code_missing = [], [], [], []
+        for i, m in enumerate(months):
+            missing = []
+            c14 = c15 = c16 = None
+            if m["employed"] is False:
+                c14, c16 = "1H", "2A"
+            elif offer["offer_months"][i] is True:
+                if config["plan_meets_mec_mv"] \
+                        and config["family_coverage_offered"]:
+                    c14 = "1E"
+                    c15 = contribution
+                    if contribution is None:
+                        missing.append(
+                            "line 15: employee required "
+                            "contribution is not recorded")
+                else:
+                    if not config["plan_meets_mec_mv"]:
+                        missing.append(
+                            "line 14: minimum essential coverage / "
+                            "minimum value status is not confirmed "
+                            "in ACA config")
+                    if not config["family_coverage_offered"]:
+                        missing.append(
+                            "line 14: whether spouse/dependent "
+                            "coverage was offered is not confirmed "
+                            "in ACA config")
+                if offer["enrolled_months"][i] is True:
+                    c16 = "2C"
+                elif sh.get("safe_harbor_method") in \
+                        _ACA_SAFE_HARBOR_CODES:
+                    c16 = _ACA_SAFE_HARBOR_CODES[
+                        sh["safe_harbor_method"]]
+                else:
+                    missing.append(
+                        "line 16: not enrolled and no safe-harbor "
+                        "method is entered for this employee-year")
+            else:
+                missing.append(
+                    "line 14/16: offer of coverage for this month "
+                    "is not recorded (unknown, not assumed "
+                    "not offered)")
+            line14.append(c14)
+            line15.append(c15)
+            line16.append(c16)
+            code_missing.append(missing)
+        months_employed = (
+            None if any(f is None for f in employed_flags)
+            else sum(1 for f in employed_flags if f))
+        rows.append({
+            "employee_key": emp["employee_key"],
+            "hr_employee_id": emp["hr_employee_id"],
+            "payroll_employee_id": emp["payroll_employee_id"],
+            "name": emp["name"], "hire_date": emp["hire_date"],
+            "exit_date": emp["exit_date"], "active": emp["active"],
+            "months": months,
+            "months_employed": months_employed,
+            "months_full_time": ft_months,
+            "unknown_hours_months": unknown_hours_months,
+            "offer_months": offer["offer_months"],
+            "enrolled_months": offer["enrolled_months"],
+            "offer_in_year": offer["offer_in_year"],
+            "offer_source": offer["offer_source"],
+            "offer_evidence": offer["evidence"],
+            "employee_required_contribution_cents": contribution,
+            "contribution_source": offer["contribution_source"],
+            "safe_harbor_method": sh.get("safe_harbor_method"),
+            "safe_harbor_amount_cents":
+                sh.get("safe_harbor_amount_cents"),
+            "safe_harbor_notes": sh.get("notes") or "",
+            "paid_gross_wages_cents": wages.get(
+                emp["payroll_employee_id"]),
+            "affordability": {
+                "affordable": affordable, "reason": afford_reason,
+                "pct_bps": pct_bps,
+                "pct_year": config["affordability_year"],
+                "monthly_pay_basis_cents": basis,
+                "pay_basis_source": basis_source,
+                "max_affordable_contribution_cents": (
+                    basis * int(pct_bps) // 10000
+                    if basis is not None and pct_bps is not None
+                    else None)},
+            "line14_suggestion": line14,
+            "line15_suggestion_cents": line15,
+            "line16_suggestion": line16,
+            "code_missing": code_missing,
+        })
+    form_1094 = {
+        "ale_status": ale["ale_status"], "ale_label": ale["ale_label"],
+        "annual_average_full_time_incl_fte": ale["annual_average"],
+        "monthly": [{
+            "month": m["month"],
+            "full_time_count": m["full_time_count"],
+            "fte_count": m["fte_count"],
+            "monthly_total": m["monthly_total"],
+            "unknown_hours_count": m["unknown_hours_count"],
+        } for m in ale["months"]],
+        "employees_in_prep": len(rows),
+        "note": ("1094-C preparation aggregates only. Authoritative "
+                 "transmittal answers (offer method, ALE member "
+                 "information, certifications) are the filer's to "
+                 "confirm."),
+    }
+    return {"year": year, "label": ACA_PREP_LABEL,
+            "disclaimer": ACA_DISCLAIMER, "rules": ACA_RULES,
+            "config": config, "coverage": coverage,
+            "form_1094_prep": form_1094, "employees": rows}
+
+
+def _aca_summary(conn, year):
+    prep = _aca_forms_prep(conn, year)
+    ale_months = prep["form_1094_prep"]["monthly"]
+    ft_months_known_offer = ft_months_offered = 0
+    ft_employee_keys = set()
+    afford = {"affordable": 0, "not_affordable": 0, "unknown": 0}
+    for row in prep["employees"]:
+        is_ft = False
+        for i, m in enumerate(row["months"]):
+            if m["full_time"]:
+                is_ft = True
+                if row["offer_months"][i] is not None:
+                    ft_months_known_offer += 1
+                    if row["offer_months"][i]:
+                        ft_months_offered += 1
+        if is_ft:
+            ft_employee_keys.add(row["employee_key"])
+            a = row["affordability"]["affordable"]
+            afford["affordable" if a is True else
+                   "not_affordable" if a is False
+                   else "unknown"] += 1
+    counted = [m for m in ale_months
+               if m["full_time_count"] is not None]
+    return {
+        "year": year, "label": ACA_PREP_LABEL,
+        "disclaimer": ACA_DISCLAIMER, "rules": ACA_RULES,
+        "config": prep["config"],
+        "ale_status": prep["form_1094_prep"]["ale_status"],
+        "ale_label": prep["form_1094_prep"]["ale_label"],
+        "annual_average_full_time_incl_fte":
+            prep["form_1094_prep"]["annual_average_full_time_incl_fte"],
+        "full_time_employees_in_year": len(ft_employee_keys),
+        "average_monthly_full_time_count": (
+            round(sum(m["full_time_count"] for m in counted)
+                  / len(counted), 2) if counted else None),
+        "offer_rate_among_full_time": (
+            round(ft_months_offered / ft_months_known_offer, 4)
+            if ft_months_known_offer else None),
+        "offer_rate_basis": (
+            "%d of %d full-time employee-months with a recorded "
+            "offer answer were offered coverage; months with no "
+            "recorded offer are excluded, never counted as not "
+            "offered" % (ft_months_offered, ft_months_known_offer)
+            if ft_months_known_offer else
+            "no full-time employee-month has a recorded offer "
+            "answer, so no offer rate is computed"),
+        "affordability_among_full_time": afford,
+        "employees_in_prep": len(prep["employees"]),
+    }
+
+
+@app.get("/api/erp/accounting/payroll/aca/config")
+def erp_aca_config_get():
+    actor, err = _erp_check_perm("payroll.read")
+    if err:
+        return err
+    conn = db()
+    out = _aca_config_dict(conn)
+    conn.close()
+    return jsonify(config=out)
+
+
+@app.post("/api/erp/accounting/payroll/aca/config")
+def erp_aca_config_save():
+    """Save ACA config (payroll.write). Partial: only keys present
+    change; explicit null unsets. The affordability percentage is
+    admin-entered with its year -- never seeded from memory."""
+    actor, err = _erp_check_perm("payroll.write")
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    conn = db()
+    current = _aca_config_dict(conn)
+    merged = {k: current[k] for k in (
+        "measurement_period_months", "admin_period_days",
+        "stability_period_months", "affordability_pct_bps",
+        "affordability_year", "plan_meets_mec_mv",
+        "family_coverage_offered", "offer_of_coverage_notes")}
+    ranges = {"measurement_period_months": (3, 12),
+              "admin_period_days": (0, 90),
+              "stability_period_months": (1, 24),
+              "affordability_pct_bps": (1, 10000),
+              "affordability_year": (2000, 2100)}
+    for key, (lo, hi) in ranges.items():
+        if key not in data:
+            continue
+        raw = data.get(key)
+        if raw in (None, ""):
+            merged[key] = None
+            continue
+        if isinstance(raw, bool):
+            conn.close()
+            return jsonify(error="%s must be a whole number" % key), 400
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            conn.close()
+            return jsonify(error="%s must be a whole number" % key), 400
+        if isinstance(raw, float) and not raw.is_integer():
+            conn.close()
+            return jsonify(error="%s must be a whole number" % key), 400
+        if value < lo or value > hi:
+            conn.close()
+            return jsonify(
+                error="%s must be between %d and %d" % (key, lo, hi)), 400
+        merged[key] = value
+    if merged["affordability_pct_bps"] is not None \
+            and merged["affordability_year"] is None:
+        conn.close()
+        return jsonify(
+            error="affordability_year is required with the "
+                  "affordability percentage -- it changes yearly, "
+                  "so the year it applies to must be recorded"), 400
+    for key in ("plan_meets_mec_mv", "family_coverage_offered"):
+        if key not in data:
+            continue
+        raw = data.get(key)
+        if raw in (None, ""):
+            merged[key] = None
+        elif isinstance(raw, bool):
+            merged[key] = 1 if raw else 0
+        elif raw in (0, 1, "0", "1"):
+            merged[key] = int(raw)
+        else:
+            conn.close()
+            return jsonify(error="%s must be true, false, or unset"
+                                 % key), 400
+        if isinstance(merged[key], bool):
+            merged[key] = 1 if merged[key] else 0
+    if "offer_of_coverage_notes" in data:
+        notes = data.get("offer_of_coverage_notes") or ""
+        notes = notes.strip() if isinstance(notes, str) else ""
+        if len(notes) > 5000:
+            conn.close()
+            return jsonify(
+                error="offer_of_coverage_notes must be 5000 "
+                      "characters or fewer"), 400
+        merged["offer_of_coverage_notes"] = notes
+    for key in ("plan_meets_mec_mv", "family_coverage_offered"):
+        if isinstance(merged[key], bool):
+            merged[key] = 1 if merged[key] else 0
+    now = datetime.now(timezone.utc).isoformat()
+    exists = conn.execute(
+        "SELECT id FROM erp_aca_config WHERE id = 1").fetchone()
+    if exists:
+        conn.execute(
+            "UPDATE erp_aca_config SET measurement_period_months = ?,"
+            " admin_period_days = ?, stability_period_months = ?,"
+            " affordability_pct_bps = ?, affordability_year = ?,"
+            " plan_meets_mec_mv = ?, family_coverage_offered = ?,"
+            " offer_of_coverage_notes = ?, updated_by = ?,"
+            " updated_at = ? WHERE id = 1",
+            (merged["measurement_period_months"],
+             merged["admin_period_days"],
+             merged["stability_period_months"],
+             merged["affordability_pct_bps"],
+             merged["affordability_year"],
+             merged["plan_meets_mec_mv"],
+             merged["family_coverage_offered"],
+             merged["offer_of_coverage_notes"], actor, now))
+    else:
+        conn.execute(
+            "INSERT INTO erp_aca_config (id,"
+            " measurement_period_months, admin_period_days,"
+            " stability_period_months, affordability_pct_bps,"
+            " affordability_year, plan_meets_mec_mv,"
+            " family_coverage_offered, offer_of_coverage_notes,"
+            " created_by, created_at, updated_by, updated_at)"
+            " VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (merged["measurement_period_months"],
+             merged["admin_period_days"],
+             merged["stability_period_months"],
+             merged["affordability_pct_bps"],
+             merged["affordability_year"],
+             merged["plan_meets_mec_mv"],
+             merged["family_coverage_offered"],
+             merged["offer_of_coverage_notes"], actor, now, actor, now))
+    _erp_staff_audit(
+        conn, actor, "payroll.aca_config_saved", "aca_config", 1,
+        "ACA config saved (measurement %s, affordability %s bps "
+        "for %s)" % (merged["measurement_period_months"],
+                     merged["affordability_pct_bps"],
+                     merged["affordability_year"]))
+    conn.commit()
+    out = _aca_config_dict(conn)
+    conn.close()
+    return jsonify(config=out)
+
+
+@app.get("/api/erp/accounting/payroll/aca/ale")
+def erp_aca_ale():
+    actor, err = _erp_check_perm("payroll.read")
+    if err:
+        return err
+    year, error = _aca_year_arg()
+    if error:
+        return jsonify(error=error), 400
+    conn = db()
+    out = _aca_ale(conn, year)
+    conn.close()
+    return jsonify(out)
+
+
+@app.get("/api/erp/accounting/payroll/aca/measurement")
+def erp_aca_measurement():
+    actor, err = _erp_check_perm("payroll.read")
+    if err:
+        return err
+    raw = request.args.get("as_of")
+    if raw in (None, ""):
+        as_of = datetime.now(timezone.utc).date()
+    else:
+        as_of = _aca_parse_date(raw)
+        if not as_of or len(raw.strip()) != 10:
+            return jsonify(error="as_of must be YYYY-MM-DD"), 400
+    conn = db()
+    out = _aca_measurement(conn, as_of)
+    conn.close()
+    return jsonify(out)
+
+
+@app.get("/api/erp/accounting/payroll/aca/forms-prep")
+def erp_aca_forms_prep():
+    actor, err = _erp_check_perm("payroll.read")
+    if err:
+        return err
+    year, error = _aca_year_arg()
+    if error:
+        return jsonify(error=error), 400
+    conn = db()
+    out = _aca_forms_prep(conn, year)
+    conn.close()
+    return jsonify(out)
+
+
+@app.get("/api/erp/accounting/payroll/aca/summary")
+def erp_aca_summary():
+    actor, err = _erp_check_perm("payroll.read")
+    if err:
+        return err
+    year, error = _aca_year_arg()
+    if error:
+        return jsonify(error=error), 400
+    conn = db()
+    out = _aca_summary(conn, year)
+    conn.close()
+    return jsonify(out)
+
+
+@app.post("/api/erp/accounting/payroll/aca/employee-year")
+def erp_aca_employee_year_save():
+    """Admin-entered safe harbor per employee-year (payroll.write).
+    Method and/or monthly amount basis; explicit nulls clear. This
+    records the filer's choice -- the ERP does not pick a safe
+    harbor for anyone."""
+    actor, err = _erp_check_perm("payroll.write")
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    key = (data.get("employee_key") or "").strip()
+    try:
+        year = int(data.get("year"))
+    except (TypeError, ValueError):
+        return jsonify(error="year must be a year like 2026"), 400
+    if year < 2000 or year > 2100:
+        return jsonify(error="year must be a year like 2026"), 400
+    method = data.get("safe_harbor_method")
+    if method in ("", None):
+        method = None
+    elif method not in _ACA_SAFE_HARBORS:
+        return jsonify(
+            error="safe_harbor_method must be one of: "
+                  + ", ".join(_ACA_SAFE_HARBORS)), 400
+    amount = data.get("safe_harbor_amount_cents")
+    if amount in ("", None):
+        amount = None
+    else:
+        if isinstance(amount, bool):
+            return jsonify(
+                error="safe_harbor_amount_cents must be a whole "
+                      "number of cents, 0 or more"), 400
+        try:
+            amount = int(amount)
+        except (TypeError, ValueError):
+            return jsonify(
+                error="safe_harbor_amount_cents must be a whole "
+                      "number of cents, 0 or more"), 400
+        if amount < 0:
+            return jsonify(
+                error="safe_harbor_amount_cents must be a whole "
+                      "number of cents, 0 or more"), 400
+    notes = (data.get("notes") or "").strip() \
+        if isinstance(data.get("notes"), str) else ""
+    if len(notes) > 2000:
+        return jsonify(error="notes must be 2000 characters or fewer"), 400
+    conn = db()
+    emp = None
+    for e in _aca_employees(conn):
+        if e["employee_key"] == key:
+            emp = e
+            break
+    if emp is None:
+        conn.close()
+        return jsonify(error="employee not found"), 404
+    now = datetime.now(timezone.utc).isoformat()
+    existing = conn.execute(
+        "SELECT id FROM erp_aca_employee_year"
+        " WHERE employee_key = ? AND year = ?",
+        (key, year)).fetchone()
+    if existing:
+        conn.execute(
+            "UPDATE erp_aca_employee_year SET safe_harbor_method = ?,"
+            " safe_harbor_amount_cents = ?, notes = ?,"
+            " updated_by = ?, updated_at = ? WHERE id = ?",
+            (method, amount, notes, actor, now, existing["id"]))
+        row_id, code = existing["id"], 200
+    else:
+        cur = conn.execute(
+            "INSERT INTO erp_aca_employee_year (employee_key,"
+            " hr_employee_id, payroll_employee_id, year,"
+            " safe_harbor_method, safe_harbor_amount_cents, notes,"
+            " created_by, created_at, updated_by, updated_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (key, emp["hr_employee_id"], emp["payroll_employee_id"],
+             year, method, amount, notes, actor, now, actor, now))
+        row_id, code = cur.lastrowid, 201
+    _erp_staff_audit(
+        conn, actor, "payroll.aca_safe_harbor_saved", "aca_employee_year",
+        row_id, "%s %d safe harbor %s amount %s"
+        % (emp["name"], year, method, amount))
+    conn.commit()
+    row = conn.execute(
+        "SELECT * FROM erp_aca_employee_year WHERE id = ?",
+        (row_id,)).fetchone()
+    out = dict(row)
+    conn.close()
+    return jsonify(employee_year=out, label=ACA_PREP_LABEL), code
+
+
+@app.get("/api/erp/accounting/payroll/aca/export.json")
+def erp_aca_export_json():
+    actor, err = _erp_check_perm("payroll.read")
+    if err:
+        return err
+    year, error = _aca_year_arg()
+    if error:
+        return jsonify(error=error), 400
+    conn = db()
+    out = _aca_forms_prep(conn, year)
+    conn.close()
+    out["export_label"] = ACA_PREP_LABEL
+    return jsonify(out)
+
+
+@app.get("/api/erp/accounting/payroll/aca/export.csv")
+def erp_aca_export_csv():
+    actor, err = _erp_check_perm("payroll.read")
+    if err:
+        return err
+    year, error = _aca_year_arg()
+    if error:
+        return jsonify(error=error), 400
+    conn = db()
+    prep = _aca_forms_prep(conn, year)
+    conn.close()
+
+    def yn(v):
+        return "" if v is None else ("yes" if v else "no")
+
+    def joined(values):
+        return " ".join("" if v is None else str(v) for v in values)
+
+    rows = []
+    for r in prep["employees"]:
+        rows.append([
+            r["name"], r["employee_key"], r["hire_date"] or "",
+            r["exit_date"] or "",
+            "" if r["months_employed"] is None
+            else r["months_employed"],
+            r["months_full_time"],
+            " ".join(r["unknown_hours_months"]),
+            joined([m["hours"] for m in r["months"]]),
+            joined([yn(v) for v in r["offer_months"]]),
+            joined([yn(v) for v in r["enrolled_months"]]),
+            "" if r["employee_required_contribution_cents"] is None
+            else r["employee_required_contribution_cents"],
+            r["safe_harbor_method"] or "",
+            "" if r["safe_harbor_amount_cents"] is None
+            else r["safe_harbor_amount_cents"],
+            joined(r["line14_suggestion"]),
+            joined(r["line15_suggestion_cents"]),
+            joined(r["line16_suggestion"]),
+            " | ".join("; ".join(m) for m in r["code_missing"] if m),
+        ])
+    return _acct_csv_response(
+        "aca-1094-1095-preparation-%d.csv" % year,
+        [ACA_PREP_LABEL + " — " + ACA_DISCLAIMER],
+        [["Employee", "Employee key", "Hire date", "Exit date",
+         "Months employed (blank = unknown)", "Months full-time",
+         "Unknown-hours months",
+         "Hours Jan-Dec (blank = no data)",
+         "Offered Jan-Dec (blank = unknown)",
+         "Enrolled Jan-Dec (blank = unknown)",
+         "Employee required contribution (cents/month, blank = "
+         "not recorded)", "Safe harbor method (admin-entered)",
+         "Safe harbor amount (cents/month, admin-entered)",
+         "1095-C line 14 suggestion Jan-Dec (blank = not "
+         "supported by recorded data)",
+         "1095-C line 15 suggestion cents Jan-Dec",
+         "1095-C line 16 suggestion Jan-Dec (blank = not "
+         "supported by recorded data)",
+         "Missing facts blocking code suggestions"]] + rows)
+
+
+
 # ---- 1099-NEC reporting (S5, SOP 9.43) ----
 # W-9 collection + contractor-payment tracking + year-end 1099-NEC data
 # preparation. The ERP prepares the data only: it NEVER files anything
@@ -93538,14 +101888,29 @@ def erp_acct_1099_prepare_summary():
 # after creation. A wrong live record is deleted and re-recorded;
 # only status changes are allowed, and a satisfied / released
 # record is history and can never be deleted.
-ERP_GARNISHMENT_TYPES = ("child_support", "tax_levy", "creditor",
-                         "other")
+ERP_GARNISHMENT_TYPES = ("child_support", "tax_levy",
+                         "student_loan", "creditor", "other")
 ERP_GARNISHMENT_TYPE_LABELS = {
     "child_support": "Child support",
     "tax_levy": "Tax levy",
+    "student_loan": "Student loan",
     "creditor": "Creditor garnishment",
     "other": "Other",
 }
+# P2M12: garnishment withholding is wired into pay runs and the
+# withheld money is a liability until remitted: the pay journal
+# credits GL 2210, a recorded remittance debits 2210 / credits
+# default cash, voiding a remittance reverses that entry.
+ERP_GARNISHMENT_PAYABLE_CODE = "2210"
+ERP_GARNISHMENT_REMIT_METHODS = ("check", "ach", "portal", "other")
+ERP_GARNISHMENT_DEFAULT_PRIORITY = 100  # labelled default; lower first
+ERP_GARNISHMENT_DISPOSABLE_NOTE = (
+    "Disposable earnings here = gross - federal withholding - "
+    "Social Security - Medicare - state withholding (the pay-run "
+    "net before garnishment/EWA deductions). Percent orders apply "
+    "to that figure. Caps, priority, total owed and any "
+    "protected-earnings floor are admin-entered from the order / "
+    "applicable law; the ERP asserts no legal cap or floor.")
 ERP_GARNISHMENT_AMOUNT_KINDS = ("fixed_total", "per_period",
                                 "percent")
 ERP_GARNISHMENT_STATUSES = ("active", "suspended", "satisfied",
@@ -93575,7 +101940,8 @@ def _acct_garnishment_pay_runs(conn, employee_id):
     the garnishment changed none of them (no deduction hook)."""
     rows = conn.execute(
         "SELECT r.id, r.period_start, r.period_end, r.pay_date,"
-        " r.status, l.gross_cents, l.net_cents"
+        " r.status, l.gross_cents, l.net_cents,"
+        " l.garnishment_deduction_cents"
         " FROM erp_acct_payrun_lines l"
         " JOIN erp_acct_payruns r ON r.id = l.payrun_id"
         " WHERE l.employee_id = ?"
@@ -93584,6 +101950,8 @@ def _acct_garnishment_pay_runs(conn, employee_id):
     return [{"payrun_id": r["id"], "period_start": r["period_start"],
              "period_end": r["period_end"], "pay_date": r["pay_date"],
              "status": r["status"], "gross_cents": r["gross_cents"],
+             "garnishment_deduction_cents": int(
+                 r["garnishment_deduction_cents"] or 0),
              "net_cents": r["net_cents"]} for r in rows]
 
 
@@ -93603,6 +101971,7 @@ def _acct_garnishment_payload(conn, row, detail=False):
             "SELECT COUNT(*) FROM erp_acct_payrun_lines"
             " WHERE employee_id = ?",
             (row["employee_id"],)).fetchone()[0]
+    _bal = _garnishment_balances(conn, row)
     d = {
         "id": row["id"],
         "employee_id": row["employee_id"],
@@ -93623,7 +101992,39 @@ def _acct_garnishment_payload(conn, row, detail=False):
         "close_date": row["close_date"] or "",
         "close_reference": row["close_reference"] or "",
         "notes": row["notes"] or "",
-        "deductions_taken_cents": row["deductions_taken_cents"],
+        "case_number": (row["case_number"]
+                        if "case_number" in row.keys() else "")
+                       or row["order_reference"] or "",
+        "issuing_authority": (row["issuing_authority"]
+                              if "issuing_authority" in row.keys()
+                              else "") or row["authority"] or "",
+        "order_type": row["type"],
+        "payee_name": (row["payee_name"]
+                       if "payee_name" in row.keys() else "") or "",
+        "payee_address": (row["payee_address"]
+                          if "payee_address" in row.keys()
+                          else "") or "",
+        "per_period_cap_cents": (row["per_period_cap_cents"]
+                                 if "per_period_cap_cents"
+                                 in row.keys() else None),
+        "total_owed_cents": _bal["total_owed_cents"],
+        "priority": int(row["priority"])
+                    if "priority" in row.keys()
+                    and row["priority"] is not None else 100,
+        "protected_earnings_floor_cents": (
+            row["protected_earnings_floor_cents"]
+            if "protected_earnings_floor_cents" in row.keys()
+            else None),
+        "withheld_applied_cents": _bal["withheld_applied_cents"],
+        "withheld_scheduled_cents":
+            _bal["withheld_scheduled_cents"],
+        "remitted_cents": _bal["remitted_cents"],
+        "payable_outstanding_cents":
+            _bal["payable_outstanding_cents"],
+        "total_owed_remaining_cents":
+            _bal["total_owed_remaining_cents"],
+        "alerts": _bal["alerts"],
+        "deductions_taken_cents": _bal["withheld_applied_cents"],
         "pay_run_count": run_count,
         "created_by": row["created_by"] or "",
         "created_at": row["created_at"],
@@ -93632,6 +102033,17 @@ def _acct_garnishment_payload(conn, row, detail=False):
     }
     if detail:
         d["pay_runs"] = pay_runs
+        d["withholdings"] = [dict(r) for r in conn.execute(
+            "SELECT * FROM erp_garnishment_withholdings"
+            " WHERE order_id = ? ORDER BY id DESC",
+            (row["id"],)).fetchall()]
+        d["remittances"] = [_garnishment_remittance_payload(r)
+                            for r in conn.execute(
+            "SELECT * FROM erp_garnishment_remittances"
+            " WHERE order_id = ? ORDER BY remitted_on DESC, id DESC",
+            (row["id"],)).fetchall()]
+        d["disposable_earnings_note"] = \
+            ERP_GARNISHMENT_DISPOSABLE_NOTE
     return d
 
 
@@ -93651,17 +102063,17 @@ def _acct_garnishment_fields(conn, data):
         return None, "unknown payroll employee"
     if not emp["active"]:
         return None, "payroll employee #%d is inactive" % employee_id
-    authority = data.get("authority")
+    authority = data.get("authority") or data.get("issuing_authority")
     authority = authority.strip() if isinstance(authority, str) else ""
     if not authority or len(authority) > 200:
         return None, ("authority is required and must be 200"
                       " characters or fewer")
-    reference = data.get("order_reference")
+    reference = data.get("order_reference") or data.get("case_number")
     reference = reference.strip() if isinstance(reference, str) else ""
     if not reference or len(reference) > 200:
         return None, ("order_reference is required and must be 200"
                       " characters or fewer")
-    gtype = data.get("type")
+    gtype = data.get("type") or data.get("order_type")
     gtype = gtype.strip() if isinstance(gtype, str) else ""
     if gtype not in ERP_GARNISHMENT_TYPES:
         return None, ("type must be one of: "
@@ -93706,11 +102118,60 @@ def _acct_garnishment_fields(conn, data):
     notes = notes.strip() if isinstance(notes, str) else ""
     if len(notes) > 1000:
         return None, "notes must be 1000 characters or fewer"
+    # P2M12 order depth (all admin-typed from the order; blank =
+    # not entered / no cap / ongoing, never a hidden default --
+    # except priority, whose labelled default is 100).
+    def _opt_cents(key, allow_zero=False):
+        raw = data.get(key)
+        if raw in (None, ""):
+            return None, None
+        val = _acct_int_cents(raw)
+        if val is None or val < 0 or (val == 0 and not allow_zero):
+            return None, ("%s must be a whole number of cents "
+                          "above 0, or blank" % key)
+        return val, None
+    cap, error = _opt_cents("per_period_cap_cents")
+    if error:
+        return None, error
+    total_owed, error = _opt_cents("total_owed_cents")
+    if error:
+        return None, error
+    if total_owed is None and kind == "fixed_total":
+        total_owed = amount_cents
+    floor, error = _opt_cents("protected_earnings_floor_cents",
+                              allow_zero=True)
+    if error:
+        return None, error
+    priority = data.get("priority")
+    if priority in (None, ""):
+        priority = ERP_GARNISHMENT_DEFAULT_PRIORITY
+    else:
+        priority = _acct_int_cents(priority)
+        if priority is None or priority < 1 or priority > 999:
+            return None, "priority must be a whole number 1-999"
+    payee_name = data.get("payee_name")
+    payee_name = payee_name.strip() \
+        if isinstance(payee_name, str) else ""
+    if len(payee_name) > 200:
+        return None, "payee_name must be 200 characters or fewer"
+    payee_address = data.get("payee_address")
+    payee_address = payee_address.strip() \
+        if isinstance(payee_address, str) else ""
+    if len(payee_address) > 500:
+        return None, "payee_address must be 500 characters or fewer"
     return {"employee_id": employee_id, "authority": authority,
             "order_reference": reference, "type": gtype,
             "amount_kind": kind, "amount_cents": amount_cents,
             "percent_bps": percent_bps, "start_date": start_date,
-            "end_date": end_date, "notes": notes}, None
+            "end_date": end_date, "notes": notes,
+            "case_number": reference,
+            "issuing_authority": authority,
+            "payee_name": payee_name,
+            "payee_address": payee_address,
+            "per_period_cap_cents": cap,
+            "total_owed_cents": total_owed,
+            "priority": priority,
+            "protected_earnings_floor_cents": floor}, None
 
 
 def _acct_garnishment_close_fields(data):
@@ -93763,7 +102224,9 @@ def erp_acct_list_garnishments():
         d = _acct_garnishment_payload(conn, r)
         if q and q not in d["employee_name"].lower() \
                 and q not in d["authority"].lower() \
-                and q not in d["order_reference"].lower():
+                and q not in d["order_reference"].lower() \
+                and q not in d["payee_name"].lower() \
+                and q not in d["case_number"].lower():
             continue
         out.append(d)
     conn.close()
@@ -93788,8 +102251,9 @@ def erp_acct_get_garnishment(garnishment_id):
 @app.post("/api/erp/accounting/payroll/garnishments")
 def erp_acct_create_garnishment():
     """Record a garnishment order (201). Status starts active.
-    Recording it changes no pay run and deducts nothing -- pay
-    runs have no deduction hook."""
+    Recording it changes no existing pay run; NEW draft pay-run
+    lines for the employee schedule withholding from it (P2M12),
+    in priority order, capped/floored as entered."""
     actor, err = _erp_check_perm("payroll.write")
     if err:
         return err
@@ -93815,14 +102279,22 @@ def erp_acct_create_garnishment():
         " authority, order_reference, type, amount_kind,"
         " amount_cents, percent_bps, start_date, end_date, status,"
         " notes, deductions_taken_cents, created_by, created_at,"
-        " updated_by, updated_at)"
-        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, 0, ?, ?, ?, ?)",
+        " updated_by, updated_at, case_number, issuing_authority,"
+        " payee_name, payee_address, per_period_cap_cents,"
+        " total_owed_cents, priority,"
+        " protected_earnings_floor_cents)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, 0, ?, ?,"
+        " ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (fields["employee_id"], fields["authority"],
          fields["order_reference"], fields["type"],
          fields["amount_kind"], fields["amount_cents"],
          fields["percent_bps"], fields["start_date"],
          fields["end_date"], fields["notes"], actor or "", now,
-         actor or "", now))
+         actor or "", now, fields["case_number"],
+         fields["issuing_authority"], fields["payee_name"],
+         fields["payee_address"], fields["per_period_cap_cents"],
+         fields["total_owed_cents"], fields["priority"],
+         fields["protected_earnings_floor_cents"]))
     garnishment_id = cur.lastrowid
     _acct_audit(conn, actor, "payroll.garnishment.create",
                 "payroll_garnishment", garnishment_id,
@@ -94011,7 +102483,13 @@ def erp_acct_delete_garnishment(garnishment_id):
                        " garnishment can be deleted (status: %s) --"
                        " satisfied and released garnishments are"
                        " history" % row["status"]), 409
-    if row["deductions_taken_cents"] > 0:
+    _hist = conn.execute(
+        "SELECT (SELECT COUNT(*) FROM erp_garnishment_withholdings"
+        " WHERE order_id = ? AND status IN ('scheduled','applied'))"
+        " + (SELECT COUNT(*) FROM erp_garnishment_remittances"
+        " WHERE order_id = ? AND status = 'recorded') AS c",
+        (garnishment_id, garnishment_id)).fetchone()["c"]
+    if row["deductions_taken_cents"] > 0 or _hist:
         conn.close()
         return jsonify(error="garnishment #%d has deductions taken"
                        " through pay runs and cannot be deleted"
@@ -94026,6 +102504,841 @@ def erp_acct_delete_garnishment(garnishment_id):
     conn.commit()
     conn.close()
     return jsonify(ok=True)
+
+
+# ---- Phase 2 module 12 (SOPs 9.55-9.56): garnishment
+# withholding + remittance tracking ----
+# Withholding IS wired into pay runs, mirroring the P2M9 EWA
+# pattern but scheduled FIRST (a court/agency order takes
+# precedence over a voluntary advance repayment; EWA then caps
+# against the remaining net). Disposable earnings = gross -
+# federal - SS - Medicare - state (the pre-deduction net).
+# Orders withhold sequentially in priority order (lower first,
+# then id): basis is the per-period fixed amount, or percent_bps
+# of disposable earnings, or -- for a legacy fixed_total order --
+# its per-period cap (a fixed_total order with no cap schedules
+# $0 and is flagged: the ERP never invents a per-period amount
+# the order did not state). Each take is capped by the
+# per-period cap, the total-owed remaining (total owed minus
+# applied + scheduled-elsewhere; NULL total = ongoing), the
+# admin-entered protected-earnings floor (disposable left after
+# all takes so far must stay at/above this order's floor), and
+# the remaining net (never below $0). Suspended/satisfied/
+# released orders and orders outside their start/end window for
+# the run period withhold nothing. Scheduled rows become applied
+# when the run is paid (the pay journal credits GL 2210
+# Garnishment Payable); releasing a draft line restores nets and
+# keeps the released rows. Remittances are recorded by an admin
+# (nothing moves money): recording posts Dr 2210 / Cr default
+# cash, voiding reverses it. A remittance may not exceed the
+# payable outstanding (withheld applied - remitted recorded).
+
+def _garnishment_total_owed(row):
+    if "total_owed_cents" in row.keys() \
+            and row["total_owed_cents"] is not None:
+        return int(row["total_owed_cents"])
+    if row["amount_kind"] == "fixed_total" \
+            and row["amount_cents"] is not None:
+        return int(row["amount_cents"])
+    return None
+
+
+def _garnishment_balances(conn, row, as_of=None):
+    applied = int(conn.execute(
+        "SELECT COALESCE(SUM(amount_cents), 0) AS s"
+        " FROM erp_garnishment_withholdings"
+        " WHERE order_id = ? AND status = 'applied'",
+        (row["id"],)).fetchone()["s"] or 0)
+    scheduled = int(conn.execute(
+        "SELECT COALESCE(SUM(amount_cents), 0) AS s"
+        " FROM erp_garnishment_withholdings"
+        " WHERE order_id = ? AND status = 'scheduled'",
+        (row["id"],)).fetchone()["s"] or 0)
+    remitted = int(conn.execute(
+        "SELECT COALESCE(SUM(amount_cents), 0) AS s"
+        " FROM erp_garnishment_remittances"
+        " WHERE order_id = ? AND status = 'recorded'",
+        (row["id"],)).fetchone()["s"] or 0)
+    total = _garnishment_total_owed(row)
+    remaining = (max(0, total - applied - scheduled)
+                 if total is not None else None)
+    outstanding = applied - remitted
+    today = as_of or datetime.now(timezone.utc).date()
+    alerts = []
+    if row["status"] == "active":
+        if total is not None and remaining == 0 \
+                and (applied + scheduled) > 0:
+            alerts.append("total_owed_reached")
+        elif total is not None and remaining is not None \
+                and remaining > 0 and remaining * 10 <= total:
+            alerts.append("nearing_total_owed")
+        if row["amount_kind"] == "fixed_total" and not (
+                "per_period_cap_cents" in row.keys()
+                and row["per_period_cap_cents"]):
+            alerts.append("needs_per_period_amount")
+        end = (row["end_date"] or "").strip()
+        if end and _acct_valid_date(end):
+            end_d = datetime.strptime(end, "%Y-%m-%d").date()
+            if today <= end_d <= today + timedelta(days=30):
+                alerts.append("ending_soon")
+            elif end_d < today:
+                alerts.append("past_end_date")
+    # Withheld-not-remitted aging: FIFO-allocate recorded
+    # remittances against applied withholdings (oldest first);
+    # the oldest still-uncovered applied row dates the backlog.
+    oldest_unremitted = None
+    if outstanding > 0:
+        cover = remitted
+        for w in conn.execute(
+                "SELECT amount_cents, applied_at, created_at"
+                " FROM erp_garnishment_withholdings"
+                " WHERE order_id = ? AND status = 'applied'"
+                " ORDER BY id", (row["id"],)).fetchall():
+            amt = int(w["amount_cents"] or 0)
+            if cover >= amt:
+                cover -= amt
+                continue
+            stamp = (w["applied_at"] or w["created_at"] or "")[:10]
+            if _acct_valid_date(stamp):
+                oldest_unremitted = stamp
+            break
+    aging_days = None
+    if oldest_unremitted:
+        aging_days = (today - datetime.strptime(
+            oldest_unremitted, "%Y-%m-%d").date()).days
+        if aging_days >= 14:
+            alerts.append("withheld_not_remitted_14d")
+    return {"total_owed_cents": total,
+            "withheld_applied_cents": applied,
+            "withheld_scheduled_cents": scheduled,
+            "remitted_cents": remitted,
+            "payable_outstanding_cents": outstanding,
+            "total_owed_remaining_cents": remaining,
+            "oldest_unremitted_on": oldest_unremitted,
+            "withheld_not_remitted_days": aging_days,
+            "alerts": alerts}
+
+
+def _garnishment_remittance_payload(row):
+    d = dict(row)
+    try:
+        d["covers_payrun_ids"] = json.loads(
+            row["covers_payrun_ids_json"] or "[]")
+    except (ValueError, TypeError):
+        d["covers_payrun_ids"] = []
+    d.pop("covers_payrun_ids_json", None)
+    return d
+
+
+def _garnishment_basis_cents(row, disposable_cents):
+    """(basis_cents, note). fixed_total with no cap -> 0."""
+    cap = (row["per_period_cap_cents"]
+           if "per_period_cap_cents" in row.keys() else None)
+    if row["amount_kind"] == "percent":
+        return (_acct_round_div(
+                    disposable_cents * int(row["percent_bps"] or 0),
+                    10000),
+                "%s%% of disposable earnings"
+                % ((row["percent_bps"] or 0) / 100.0))
+    if row["amount_kind"] == "per_period":
+        return int(row["amount_cents"] or 0), "fixed per period"
+    if cap:
+        return int(cap), "fixed total, per-period cap"
+    return 0, "fixed total with no per-period amount entered"
+
+
+def _garnishment_compute(conn, employee_id, disposable_cents,
+                         period_start="", period_end="",
+                         exclude_line_id=None):
+    """Sequential withholding plan for one employee + disposable
+    figure. Pure read: returns [{order, amount_cents, basis_note}]
+    for active, in-window orders in priority order (amount may
+    be 0 with the reason in basis_note)."""
+    orders = conn.execute(
+        "SELECT * FROM erp_acct_payroll_garnishments"
+        " WHERE employee_id = ? AND status = 'active'"
+        " ORDER BY priority, id", (employee_id,)).fetchall()
+    plan = []
+    taken = 0
+    for row in orders:
+        if period_end and row["start_date"] > period_end:
+            continue
+        if period_start and (row["end_date"] or "") \
+                and row["end_date"] < period_start:
+            continue
+        basis, note = _garnishment_basis_cents(
+            row, disposable_cents)
+        amount = basis
+        cap = (row["per_period_cap_cents"]
+               if "per_period_cap_cents" in row.keys() else None)
+        if cap is not None:
+            amount = min(amount, int(cap))
+        total = _garnishment_total_owed(row)
+        if total is not None:
+            committed_q = (
+                "SELECT COALESCE(SUM(amount_cents), 0) AS s"
+                " FROM erp_garnishment_withholdings"
+                " WHERE order_id = ?"
+                " AND status IN ('applied', 'scheduled')")
+            params = [row["id"]]
+            if exclude_line_id is not None:
+                committed_q += (" AND (payrun_line_id IS NULL"
+                                " OR payrun_line_id != ?)")
+                params.append(exclude_line_id)
+            committed = int(conn.execute(
+                committed_q, params).fetchone()["s"] or 0)
+            amount = min(amount, max(0, total - committed))
+            if amount < basis:
+                note += "; capped at total owed remaining"
+        floor = (row["protected_earnings_floor_cents"]
+                 if "protected_earnings_floor_cents" in row.keys()
+                 else None)
+        capacity = disposable_cents - taken
+        if floor is not None:
+            capacity = min(capacity,
+                           disposable_cents - taken - int(floor))
+            if amount > capacity:
+                note += "; protected-earnings floor applied"
+        amount = max(0, min(amount, capacity))
+        plan.append({"order": row, "amount_cents": amount,
+                     "basis_cents": basis, "basis_note": note})
+        taken += amount
+    return plan
+
+
+def _garnishment_schedule_deduction(conn, actor, run_id, line_id):
+    """Reserve garnishment withholding on a DRAFT pay-run line.
+    Called by every line-creation path BEFORE the EWA deduction,
+    inside the caller's transaction. Returns total cents (0 when
+    no active order withholds -- the line/run are then untouched,
+    exactly as before P2M12)."""
+    line = conn.execute(
+        "SELECT * FROM erp_acct_payrun_lines WHERE id = ?",
+        (line_id,)).fetchone()
+    if not line:
+        return 0
+    existing = int(line["garnishment_deduction_cents"] or 0) \
+        if "garnishment_deduction_cents" in line.keys() else 0
+    if existing:
+        return existing
+    run = conn.execute(
+        "SELECT * FROM erp_acct_payruns WHERE id = ?",
+        (run_id,)).fetchone()
+    disposable = (int(line["gross_cents"] or 0)
+                  - int(line["federal_cents"] or 0)
+                  - int(line["ss_cents"] or 0)
+                  - int(line["medicare_cents"] or 0)
+                  - int((line["state_cents"]
+                         if "state_cents" in line.keys()
+                         else 0) or 0))
+    if disposable <= 0:
+        return 0
+    # Never withhold more than the line's current net.
+    disposable = min(disposable, int(line["net_cents"] or 0))
+    plan = _garnishment_compute(
+        conn, line["employee_id"], disposable,
+        period_start=run["period_start"] if run else "",
+        period_end=run["period_end"] if run else "",
+        exclude_line_id=line_id)
+    total = sum(p["amount_cents"] for p in plan)
+    if total <= 0:
+        return 0
+    now = datetime.now(timezone.utc).isoformat()
+    stub_orders = []
+    for p in plan:
+        if p["amount_cents"] <= 0:
+            continue
+        conn.execute(
+            "INSERT INTO erp_garnishment_withholdings (order_id,"
+            " employee_id, payrun_id, payrun_line_id, amount_cents,"
+            " disposable_earnings_cents, basis_note, status,"
+            " created_by, created_at, updated_by, updated_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, 'scheduled', ?, ?, ?, ?)",
+            (p["order"]["id"], line["employee_id"], run_id, line_id,
+             p["amount_cents"], disposable, p["basis_note"],
+             actor or "", now, actor or "", now))
+        stub_orders.append({
+            "order_id": p["order"]["id"],
+            "type": p["order"]["type"],
+            "type_label": ERP_GARNISHMENT_TYPE_LABELS.get(
+                p["order"]["type"], p["order"]["type"]),
+            "case_number": p["order"]["order_reference"] or "",
+            "amount_cents": p["amount_cents"]})
+    new_net = int(line["net_cents"] or 0) - total
+    try:
+        stub = json.loads(line["pay_stub_json"] or "{}")
+    except (ValueError, TypeError):
+        stub = {}
+    if not isinstance(stub, dict):
+        stub = {}
+    stub["garnishment_deduction_cents"] = total
+    stub["garnishment_deduction_label"] = "Garnishment withholding"
+    stub["garnishment_orders"] = stub_orders
+    stub["net_cents"] = new_net
+    conn.execute(
+        "UPDATE erp_acct_payrun_lines"
+        " SET garnishment_deduction_cents = ?, net_cents = ?,"
+        " pay_stub_json = ? WHERE id = ?",
+        (total, new_net, json.dumps(stub), line_id))
+    conn.execute(
+        "UPDATE erp_acct_payruns SET garnishment_deduction_cents ="
+        " garnishment_deduction_cents + ?, net_cents = net_cents - ?"
+        " WHERE id = ?", (total, total, run_id))
+    _acct_audit(conn, actor, "payroll.garnishment.withholding_scheduled",
+                "payroll_run", run_id,
+                "garnishment withholding %d cents scheduled on"
+                " line #%d across %d order(s) (net now %d)"
+                % (total, line_id, len(stub_orders), new_net))
+    return total
+
+
+def _garnishment_release_line_deduction(conn, actor, line_id, reason):
+    """Release scheduled withholding (draft lines only; caller
+    checks run status). Restores line/run nets; rows are kept
+    as 'released', never deleted. Returns cents."""
+    line = conn.execute(
+        "SELECT * FROM erp_acct_payrun_lines WHERE id = ?",
+        (line_id,)).fetchone()
+    if not line:
+        return 0
+    amount = int(line["garnishment_deduction_cents"] or 0) \
+        if "garnishment_deduction_cents" in line.keys() else 0
+    if amount <= 0:
+        return 0
+    now = datetime.now(timezone.utc).isoformat()
+    conn.execute(
+        "UPDATE erp_garnishment_withholdings SET status = 'released',"
+        " basis_note = basis_note || ?, updated_by = ?,"
+        " updated_at = ? WHERE payrun_line_id = ?"
+        " AND status = 'scheduled'",
+        ("; released: " + reason, actor or "", now, line_id))
+    new_net = int(line["net_cents"] or 0) + amount
+    try:
+        stub = json.loads(line["pay_stub_json"] or "{}")
+    except (ValueError, TypeError):
+        stub = {}
+    if isinstance(stub, dict):
+        stub["garnishment_deduction_cents"] = 0
+        stub["garnishment_orders"] = []
+        stub["net_cents"] = new_net
+    conn.execute(
+        "UPDATE erp_acct_payrun_lines"
+        " SET garnishment_deduction_cents = 0, net_cents = ?,"
+        " pay_stub_json = ? WHERE id = ?",
+        (new_net, json.dumps(stub), line_id))
+    conn.execute(
+        "UPDATE erp_acct_payruns SET garnishment_deduction_cents ="
+        " garnishment_deduction_cents - ?, net_cents = net_cents + ?"
+        " WHERE id = ?", (amount, amount, line["payrun_id"]))
+    _acct_audit(conn, actor, "payroll.garnishment.withholding_released",
+                "payroll_run", line["payrun_id"],
+                "garnishment withholding %d cents released from"
+                " line #%d (%s)" % (amount, line_id, reason))
+    return amount
+
+
+def _garnishment_apply_run(conn, actor, run_id):
+    """When a pay run is PAID: scheduled withholding becomes
+    applied and each order's deductions_taken_cents is trued up.
+    Caller commits; the pay journal credits GL 2210. Reaching
+    the total owed does NOT auto-satisfy the order -- an admin
+    marks it satisfied with the releasing document (SOP 9.40)."""
+    now = datetime.now(timezone.utc).isoformat()
+    rows = conn.execute(
+        "SELECT * FROM erp_garnishment_withholdings"
+        " WHERE payrun_id = ? AND status = 'scheduled' ORDER BY id",
+        (run_id,)).fetchall()
+    for w in rows:
+        conn.execute(
+            "UPDATE erp_garnishment_withholdings"
+            " SET status = 'applied', applied_at = ?,"
+            " updated_by = ?, updated_at = ? WHERE id = ?",
+            (now, actor or "", now, w["id"]))
+        applied = int(conn.execute(
+            "SELECT COALESCE(SUM(amount_cents), 0) AS s"
+            " FROM erp_garnishment_withholdings"
+            " WHERE order_id = ? AND status = 'applied'",
+            (w["order_id"],)).fetchone()["s"] or 0)
+        conn.execute(
+            "UPDATE erp_acct_payroll_garnishments"
+            " SET deductions_taken_cents = ?, updated_by = ?,"
+            " updated_at = ? WHERE id = ?",
+            (applied, actor or "", now, w["order_id"]))
+        _acct_audit(conn, actor, "payroll.garnishment.withholding_applied",
+                    "payroll_garnishment", w["order_id"],
+                    "garnishment #%d withheld %d cents via pay"
+                    " run #%d (applied total %d)"
+                    % (w["order_id"], int(w["amount_cents"] or 0),
+                       run_id, applied))
+    return len(rows)
+
+
+@app.post("/api/erp/accounting/payroll/garnishments/calculate")
+def erp_acct_garnishment_calculate():
+    """Preview the sequential withholding for an employee at a
+    disposable-earnings figure. Writes nothing."""
+    _, err = _erp_check_perm("payroll.read")
+    if err:
+        return err
+    data = request.get_json(force=True, silent=True) or {}
+    try:
+        employee_id = int(data.get("employee_id"))
+    except (TypeError, ValueError):
+        return jsonify(error="employee_id is required"), 400
+    if data.get("disposable_earnings_cents") not in (None, ""):
+        disposable = _acct_int_cents(
+            data.get("disposable_earnings_cents"))
+        if disposable is None or disposable < 0:
+            return jsonify(error="disposable_earnings_cents must"
+                                 " be whole cents, 0 or more"), 400
+    else:
+        parts = {}
+        for key in ("gross_cents", "federal_cents", "ss_cents",
+                    "medicare_cents", "state_cents"):
+            val = _acct_int_cents(data.get(key))
+            if val is None or val < 0:
+                return jsonify(error="%s must be whole cents,"
+                                     " 0 or more" % key), 400
+            parts[key] = val
+        disposable = (parts["gross_cents"] - parts["federal_cents"]
+                      - parts["ss_cents"] - parts["medicare_cents"]
+                      - parts["state_cents"])
+        if disposable < 0:
+            return jsonify(error="disposable earnings cannot be"
+                                 " negative"), 400
+    period_start = (data.get("period_start") or "").strip() \
+        if isinstance(data.get("period_start"), str) else ""
+    period_end = (data.get("period_end") or "").strip() \
+        if isinstance(data.get("period_end"), str) else ""
+    for val, key in ((period_start, "period_start"),
+                     (period_end, "period_end")):
+        if val and not _acct_valid_date(val):
+            return jsonify(error="%s must be YYYY-MM-DD" % key), 400
+    conn = db()
+    if not _acct_garnishment_employee(conn, employee_id):
+        conn.close()
+        return jsonify(error="unknown payroll employee"), 400
+    plan = _garnishment_compute(conn, employee_id, disposable,
+                                period_start, period_end)
+    out = [{"order_id": p["order"]["id"],
+            "type": p["order"]["type"],
+            "priority": int(p["order"]["priority"] or 100),
+            "basis_cents": p["basis_cents"],
+            "amount_cents": p["amount_cents"],
+            "basis_note": p["basis_note"]} for p in plan]
+    conn.close()
+    return jsonify(
+        employee_id=employee_id,
+        disposable_earnings_cents=disposable,
+        disposable_earnings_note=ERP_GARNISHMENT_DISPOSABLE_NOTE,
+        total_withholding_cents=sum(o["amount_cents"] for o in out),
+        net_after_cents=disposable
+        - sum(o["amount_cents"] for o in out),
+        orders=out)
+
+
+@app.post("/api/erp/accounting/payroll/garnishments/"
+          "<int:garnishment_id>/edit")
+def erp_acct_edit_garnishment(garnishment_id):
+    """Edit a live order's entered fields (payroll.write).
+    Satisfied/released orders are history and refuse. The merged
+    record is re-validated with the create rules."""
+    actor, err = _erp_check_perm("payroll.write")
+    if err:
+        return err
+    data = request.get_json(force=True, silent=True) or {}
+    conn = db()
+    row = _acct_get_garnishment(conn, garnishment_id)
+    if not row:
+        conn.close()
+        return jsonify(error="garnishment not found"), 404
+    if row["status"] not in ("active", "suspended"):
+        conn.close()
+        return jsonify(error="only an active or suspended"
+                       " garnishment can be edited (status: %s)"
+                       % row["status"]), 400
+    merged = {
+        "employee_id": row["employee_id"],
+        "authority": row["authority"],
+        "order_reference": row["order_reference"],
+        "type": row["type"], "amount_kind": row["amount_kind"],
+        "amount_cents": row["amount_cents"],
+        "percent_bps": row["percent_bps"],
+        "start_date": row["start_date"],
+        "end_date": row["end_date"] or "",
+        "notes": row["notes"] or "",
+        "payee_name": row["payee_name"] or "",
+        "payee_address": row["payee_address"] or "",
+        "per_period_cap_cents": row["per_period_cap_cents"],
+        "total_owed_cents": row["total_owed_cents"],
+        "priority": row["priority"],
+        "protected_earnings_floor_cents":
+            row["protected_earnings_floor_cents"],
+    }
+    # A basis switch must clear the other basis figure.
+    if data.get("amount_kind") == "percent" \
+            and "amount_cents" not in data:
+        merged["amount_cents"] = None
+    if data.get("amount_kind") in ("fixed_total", "per_period") \
+            and "percent_bps" not in data:
+        merged["percent_bps"] = None
+    for key in list(merged):
+        if key in data:
+            merged[key] = data[key]
+    for alias, key in (("issuing_authority", "authority"),
+                       ("case_number", "order_reference"),
+                       ("order_type", "type")):
+        if alias in data:
+            merged[key] = data[alias]
+    fields, error = _acct_garnishment_fields(conn, merged)
+    if error:
+        conn.close()
+        return jsonify(error=error), 400
+    dup = conn.execute(
+        "SELECT id FROM erp_acct_payroll_garnishments"
+        " WHERE employee_id = ? AND order_reference = ?"
+        " AND status IN ('active', 'suspended') AND id != ?",
+        (fields["employee_id"], fields["order_reference"],
+         garnishment_id)).fetchone()
+    if dup:
+        conn.close()
+        return jsonify(error="an active garnishment for this"
+                       " employee already uses order reference %r"
+                       % fields["order_reference"]), 409
+    now = datetime.now(timezone.utc).isoformat()
+    conn.execute(
+        "UPDATE erp_acct_payroll_garnishments SET authority = ?,"
+        " order_reference = ?, type = ?, amount_kind = ?,"
+        " amount_cents = ?, percent_bps = ?, start_date = ?,"
+        " end_date = ?, notes = ?, case_number = ?,"
+        " issuing_authority = ?, payee_name = ?,"
+        " payee_address = ?, per_period_cap_cents = ?,"
+        " total_owed_cents = ?, priority = ?,"
+        " protected_earnings_floor_cents = ?, updated_by = ?,"
+        " updated_at = ? WHERE id = ?",
+        (fields["authority"], fields["order_reference"],
+         fields["type"], fields["amount_kind"],
+         fields["amount_cents"], fields["percent_bps"],
+         fields["start_date"], fields["end_date"], fields["notes"],
+         fields["case_number"], fields["issuing_authority"],
+         fields["payee_name"], fields["payee_address"],
+         fields["per_period_cap_cents"], fields["total_owed_cents"],
+         fields["priority"],
+         fields["protected_earnings_floor_cents"],
+         actor or "", now, garnishment_id))
+    _acct_audit(conn, actor, "payroll.garnishment.edit",
+                "payroll_garnishment", garnishment_id,
+                "garnishment #%d edited (priority %d, cap %s,"
+                " total owed %s, floor %s)"
+                % (garnishment_id, fields["priority"],
+                   fields["per_period_cap_cents"],
+                   fields["total_owed_cents"],
+                   fields["protected_earnings_floor_cents"]))
+    conn.commit()
+    out = _acct_garnishment_payload(
+        conn, _acct_get_garnishment(conn, garnishment_id),
+        detail=True)
+    conn.close()
+    return jsonify(garnishment=out)
+
+
+@app.get("/api/erp/accounting/payroll/garnishments/summary")
+def erp_acct_garnishment_summary():
+    """Payable/aging/alert summary across all orders. as_of is
+    YYYY-MM-DD (default today UTC) for the aging/ending math."""
+    _, err = _erp_check_perm("payroll.read")
+    if err:
+        return err
+    as_of_raw = (request.args.get("as_of") or "").strip()
+    if as_of_raw and not _acct_valid_date(as_of_raw):
+        return jsonify(error="as_of must be YYYY-MM-DD"), 400
+    as_of = (datetime.strptime(as_of_raw, "%Y-%m-%d").date()
+             if as_of_raw
+             else datetime.now(timezone.utc).date())
+    conn = db()
+    rows = conn.execute(
+        "SELECT * FROM erp_acct_payroll_garnishments"
+        " ORDER BY priority, id").fetchall()
+    orders = []
+    for row in rows:
+        bal = _garnishment_balances(conn, row, as_of=as_of)
+        orders.append({
+            "order_id": row["id"], "employee_id": row["employee_id"],
+            "type": row["type"], "status": row["status"],
+            "priority": int(row["priority"] or 100),
+            "end_date": row["end_date"] or "",
+            **bal})
+    conn.close()
+    return jsonify(
+        as_of=as_of.isoformat(),
+        disposable_earnings_note=ERP_GARNISHMENT_DISPOSABLE_NOTE,
+        active_orders=sum(1 for o in orders
+                          if o["status"] == "active"),
+        withheld_applied_cents=sum(
+            o["withheld_applied_cents"] for o in orders),
+        withheld_scheduled_cents=sum(
+            o["withheld_scheduled_cents"] for o in orders),
+        remitted_cents=sum(o["remitted_cents"] for o in orders),
+        payable_outstanding_cents=sum(
+            o["payable_outstanding_cents"] for o in orders),
+        alerts=[o for o in orders if o["alerts"]
+                or o["payable_outstanding_cents"] > 0],
+        orders=orders)
+
+
+@app.get("/api/erp/accounting/payroll/garnishments/remittances")
+def erp_acct_list_garnishment_remittances():
+    _, err = _erp_check_perm("payroll.read")
+    if err:
+        return err
+    status = (request.args.get("status") or "").strip().lower()
+    if status and status not in ("recorded", "voided"):
+        return jsonify(error="unknown status"), 400
+    q = (request.args.get("q") or "").strip().lower()
+    conn = db()
+    rows = conn.execute(
+        "SELECT r.*, g.order_reference, g.authority, g.type,"
+        " g.employee_id FROM erp_garnishment_remittances r"
+        " JOIN erp_acct_payroll_garnishments g ON g.id = r.order_id"
+        " ORDER BY r.remitted_on DESC, r.id DESC").fetchall()
+    out = []
+    for r in rows:
+        if status and r["status"] != status:
+            continue
+        d = _garnishment_remittance_payload(r)
+        if q and q not in (d["reference"] or "").lower() \
+                and q not in (d["order_reference"] or "").lower() \
+                and q not in (d["authority"] or "").lower() \
+                and q not in (d["covers_note"] or "").lower():
+            continue
+        out.append(d)
+    conn.close()
+    return jsonify(remittances=out)
+
+
+@app.post("/api/erp/accounting/payroll/garnishments/"
+          "<int:garnishment_id>/remittances")
+def erp_acct_record_garnishment_remittance(garnishment_id):
+    """Record a remittance to the payee (payroll.write): posts
+    Dr 2210 Garnishment Payable / Cr default cash dated
+    remitted_on. Nothing moves money -- the payment itself
+    happens outside the ERP (check/ACH/portal) and its reference
+    is typed in. May not exceed the payable outstanding."""
+    actor, err = _erp_check_perm("payroll.write")
+    if err:
+        return err
+    data = request.get_json(force=True, silent=True) or {}
+    conn = db()
+    row = _acct_get_garnishment(conn, garnishment_id)
+    if not row:
+        conn.close()
+        return jsonify(error="garnishment not found"), 404
+    amount = _acct_int_cents(data.get("amount_cents"))
+    if amount is None or amount <= 0:
+        conn.close()
+        return jsonify(error="amount_cents must be a whole"
+                             " number of cents above 0"), 400
+    remitted_on = data.get("remitted_on")
+    remitted_on = remitted_on.strip() \
+        if isinstance(remitted_on, str) else ""
+    if not remitted_on:
+        remitted_on = datetime.now(timezone.utc).date().isoformat()
+    if not _acct_valid_date(remitted_on):
+        conn.close()
+        return jsonify(error="remitted_on must be YYYY-MM-DD"), 400
+    method = data.get("method")
+    method = method.strip().lower() \
+        if isinstance(method, str) else ""
+    if method not in ERP_GARNISHMENT_REMIT_METHODS:
+        conn.close()
+        return jsonify(error="method must be one of: "
+                       + ", ".join(ERP_GARNISHMENT_REMIT_METHODS)), 400
+    reference = data.get("reference")
+    reference = reference.strip() \
+        if isinstance(reference, str) else ""
+    if not reference or len(reference) > 255:
+        conn.close()
+        return jsonify(error="reference is required and must be"
+                             " 255 characters or fewer"), 400
+    covers_note = data.get("covers_note")
+    covers_note = covers_note.strip() \
+        if isinstance(covers_note, str) else ""
+    if len(covers_note) > 1000:
+        conn.close()
+        return jsonify(error="covers_note must be 1000"
+                             " characters or fewer"), 400
+    covers_ids = data.get("covers_payrun_ids") or []
+    if not isinstance(covers_ids, list) or any(
+            isinstance(x, bool) or not isinstance(x, int)
+            for x in covers_ids):
+        conn.close()
+        return jsonify(error="covers_payrun_ids must be a list"
+                             " of pay-run numbers"), 400
+    for pid in covers_ids:
+        if not conn.execute(
+                "SELECT 1 FROM erp_acct_payruns WHERE id = ?",
+                (pid,)).fetchone():
+            conn.close()
+            return jsonify(error="unknown pay run #%d" % pid), 400
+    bal = _garnishment_balances(conn, row)
+    if amount > bal["payable_outstanding_cents"]:
+        conn.close()
+        return jsonify(
+            error="remittance exceeds the payable outstanding"
+                  " for this order (%d cents withheld and not"
+                  " yet remitted)"
+                  % bal["payable_outstanding_cents"]), 409
+    payable_id = _acct_account_id_by_code(
+        conn, ERP_GARNISHMENT_PAYABLE_CODE)
+    cash_id = _acct_account_id_by_code(conn, ERP_ACCT_CASH_CODE)
+    if not payable_id or not cash_id:
+        conn.close()
+        return jsonify(error="chart of accounts is missing 2210"
+                             " Garnishment Payable or the default"
+                             " cash account"), 500
+    memo = ("Garnishment remittance — order #%d %s (%s) ref %s"
+            % (garnishment_id, row["order_reference"],
+               row["authority"], reference))
+    entry_id, error = _acct_post_entry(
+        conn, actor, remitted_on, memo, "garnishment_remittance",
+        garnishment_id,
+        [{"account_id": payable_id, "debit_cents": amount,
+          "credit_cents": 0, "memo": memo},
+         {"account_id": cash_id, "debit_cents": 0,
+          "credit_cents": amount, "memo": memo}])
+    if error:
+        conn.close()
+        return jsonify(error=error), 400
+    now = datetime.now(timezone.utc).isoformat()
+    cur = conn.execute(
+        "INSERT INTO erp_garnishment_remittances (order_id,"
+        " amount_cents, remitted_on, method, reference,"
+        " covers_note, covers_payrun_ids_json, status,"
+        " journal_entry_id, recorded_by, created_by, created_at,"
+        " updated_by, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?,"
+        " 'recorded', ?, ?, ?, ?, ?, ?)",
+        (garnishment_id, amount, remitted_on, method, reference,
+         covers_note, json.dumps(covers_ids), entry_id,
+         actor or "", actor or "", now, actor or "", now))
+    remit_id = cur.lastrowid
+    _acct_audit(conn, actor, "payroll.garnishment.remittance_record",
+                "payroll_garnishment", garnishment_id,
+                "remittance #%d recorded: %d cents via %s on %s"
+                " ref %s (journal #%d)"
+                % (remit_id, amount, method, remitted_on,
+                   reference, entry_id))
+    conn.commit()
+    out = _garnishment_remittance_payload(conn.execute(
+        "SELECT * FROM erp_garnishment_remittances WHERE id = ?",
+        (remit_id,)).fetchone())
+    garn = _acct_garnishment_payload(
+        conn, _acct_get_garnishment(conn, garnishment_id),
+        detail=True)
+    conn.close()
+    return jsonify(remittance=out, garnishment=garn), 201
+
+
+@app.post("/api/erp/accounting/payroll/garnishments/remittances/"
+          "<int:remittance_id>/void")
+def erp_acct_void_garnishment_remittance(remittance_id):
+    """Void a recorded remittance (payroll.write, with a reason):
+    the journal is reversed (dated today), the row is kept as
+    voided history, and the payable outstanding is restored."""
+    actor, err = _erp_check_perm("payroll.write")
+    if err:
+        return err
+    data = request.get_json(force=True, silent=True) or {}
+    reason = data.get("reason")
+    reason = reason.strip() if isinstance(reason, str) else ""
+    conn = db()
+    row = conn.execute(
+        "SELECT * FROM erp_garnishment_remittances WHERE id = ?",
+        (remittance_id,)).fetchone()
+    if not row:
+        conn.close()
+        return jsonify(error="remittance not found"), 404
+    if not reason or len(reason) > 1000:
+        conn.close()
+        return jsonify(error="reason is required and must be"
+                             " 1000 characters or fewer"), 400
+    if row["status"] != "recorded":
+        conn.close()
+        return jsonify(error="only a recorded remittance can be"
+                             " voided (status: %s)"
+                             % row["status"]), 400
+    void_entry_id = None
+    if row["journal_entry_id"]:
+        entry = conn.execute(
+            "SELECT * FROM erp_acct_journal WHERE id = ?",
+            (row["journal_entry_id"],)).fetchone()
+        if entry and not entry["reversed_by"]:
+            void_entry_id, error = _acct_reverse_entry(
+                conn, actor, entry,
+                "Void garnishment remittance #%d: %s"
+                % (remittance_id, reason),
+                "garnishment_remittance_void", remittance_id)
+            if error:
+                conn.close()
+                return jsonify(error=error), 400
+    now = datetime.now(timezone.utc).isoformat()
+    conn.execute(
+        "UPDATE erp_garnishment_remittances SET status = 'voided',"
+        " void_journal_entry_id = ?, void_reason = ?,"
+        " voided_by = ?, voided_at = ?, updated_by = ?,"
+        " updated_at = ? WHERE id = ?",
+        (void_entry_id, reason, actor or "", now, actor or "",
+         now, remittance_id))
+    _acct_audit(conn, actor, "payroll.garnishment.remittance_void",
+                "payroll_garnishment", row["order_id"],
+                "remittance #%d voided (%d cents): %s"
+                % (remittance_id, int(row["amount_cents"] or 0),
+                   reason))
+    conn.commit()
+    out = _garnishment_remittance_payload(conn.execute(
+        "SELECT * FROM erp_garnishment_remittances WHERE id = ?",
+        (remittance_id,)).fetchone())
+    garn = _acct_garnishment_payload(
+        conn, _acct_get_garnishment(conn, row["order_id"]),
+        detail=True)
+    conn.close()
+    return jsonify(remittance=out, garnishment=garn)
+
+
+@app.post("/api/erp/accounting/payroll/garnishments/payrun-lines/"
+          "<int:line_id>/release-deduction")
+def erp_acct_garnishment_release_deduction(line_id):
+    """Release scheduled garnishment withholding from a DRAFT
+    pay-run line (nets restored; the order withholds again on a
+    later run). Mirrors the EWA release endpoint."""
+    actor, err = _erp_check_perm("payroll.write")
+    if err:
+        return err
+    conn = db()
+    line = conn.execute(
+        "SELECT l.*, r.status AS run_status"
+        " FROM erp_acct_payrun_lines l"
+        " JOIN erp_acct_payruns r ON r.id = l.payrun_id"
+        " WHERE l.id = ?", (line_id,)).fetchone()
+    if not line:
+        conn.close()
+        return jsonify(error="pay run line not found"), 404
+    if line["run_status"] != "draft":
+        conn.close()
+        return jsonify(error="only a draft pay run's deduction"
+                             " can be released (this run is %s)"
+                             % line["run_status"]), 409
+    amount = _garnishment_release_line_deduction(
+        conn, actor, line_id, "released by admin")
+    if not amount:
+        conn.close()
+        return jsonify(error="this line has no scheduled"
+                             " garnishment withholding"), 409
+    conn.commit()
+    run = conn.execute("SELECT * FROM erp_acct_payruns WHERE id = ?",
+                       (line["payrun_id"],)).fetchone()
+    out = _acct_payrun_dict(conn, run)
+    conn.close()
+    return jsonify(run=out, released_cents=amount)
 
 
 # ---- Accounting migration import (Phase 1) ----
@@ -106372,6 +115685,850 @@ def _erp_search_money(cents):
     return "$%.2f" % ((cents or 0) / 100.0)
 
 
+# ---- Phase 2 module 13 (SOPs 12.73-12.74): HR analytics ----
+# Read-only analytics over existing registers (employees +
+# offboarding exit dates, recruiting stage history + offers, paid
+# pay runs, the P&L, attendance events, org-chart positions). The
+# ONLY new fact table is erp_hr_benchmarks: benchmarks are
+# admin-entered with a REQUIRED source note -- no industry figure
+# is ever seeded or invented, and a metric with no benchmark says
+# so. Every metric carries numerator, denominator and a coverage
+# note; a missing input is null with the missing input named,
+# never 0. Admin-only throughout (labor cost % exposes payroll
+# totals and revenue). Nothing here writes outside benchmarks.
+_HRA_METRICS = {
+    "headcount": ("Headcount (period end)", "people"),
+    "hires": ("Hires", "people"),
+    "separations": ("Separations", "people"),
+    "turnover_rate_pct": ("Turnover rate (period)", "percent"),
+    "turnover_annualized_pct": ("Turnover rate (annualized)", "percent"),
+    "avg_tenure_years": ("Average tenure (current)", "years"),
+    "time_to_fill_days": ("Time to fill (median)", "days"),
+    "offer_acceptance_pct": ("Offer acceptance rate", "percent"),
+    "overtime_hours": ("Overtime hours", "hours"),
+    "overtime_pct": ("Overtime % of hours", "percent"),
+    "labor_cost_pct": ("Labor cost % of revenue", "percent"),
+    "absence_points": ("Attendance points", "points"),
+    "span_of_control": ("Span of control (reports per manager)",
+                        "reports_per_manager"),
+}
+
+
+def _hra_date(value):
+    """Strict YYYY-MM-DD (first 10 chars) -> date or None."""
+    text = str(value or "").strip()[:10]
+    if len(text) != 10:
+        return None
+    try:
+        return datetime.strptime(text, "%Y-%m-%d").date()
+    except ValueError:
+        return None
+
+
+def _hra_people(conn):
+    """Employee rows joined to their (first) offboarding record."""
+    exits = {}
+    for r in conn.execute(
+            "SELECT employee_id, exit_date, reason"
+            " FROM erp_hr_offboarding ORDER BY id").fetchall():
+        exits.setdefault(r["employee_id"], r)
+    people = []
+    for r in conn.execute(
+            "SELECT id, department, work_site, hire_date, active,"
+            " position_id FROM erp_hr_employees").fetchall():
+        off = exits.get(r["id"])
+        people.append({
+            "id": r["id"],
+            "department": (r["department"] or "").strip(),
+            "work_site": (r["work_site"] or "").strip().lower(),
+            "hire": _hra_date(r["hire_date"]),
+            "active": bool(r["active"]),
+            "position_id": r["position_id"],
+            "exit": _hra_date(off["exit_date"]) if off else None,
+            "exit_raw": (off["exit_date"] or "") if off else "",
+            "has_offboarding": off is not None,
+            "reason": (off["reason"] or "") if off else "",
+        })
+    return people
+
+
+def _hra_employed_on(person, day):
+    if person["hire"] is None or person["hire"] > day:
+        return False
+    if person["exit"] is not None:
+        return person["exit"] > day
+    # No usable exit date: an inactive record's separation date is
+    # unknown, so it is excluded from headcount (and counted in the
+    # coverage note) rather than assumed employed forever.
+    return person["active"]
+
+
+def _hra_separation_kind(reason):
+    text = (reason or "").lower()
+    if any(w in text for w in ("resign", "quit", "voluntary",
+                                "retir", "relocat", "moved away")):
+        return "voluntary"
+    if any(w in text for w in ("terminat", "fired", "dismiss",
+                                "layoff", "laid off", "involuntary",
+                                "elimination", "misconduct")):
+        return "involuntary"
+    return "unknown"
+
+
+def _hra_round(value, places=2):
+    return None if value is None else round(float(value), places)
+
+
+def _hra_compute(conn, start, end, department="", site=""):
+    """All metrics for [start, end] (dates). Returns (metrics, extra)
+    where metrics maps key -> {value, numerator, denominator,
+    coverage, ...}. Benchmarks/prior are attached by the caller."""
+    days = (end - start).days + 1
+    people_all = _hra_people(conn)
+    people = [p for p in people_all
+              if (not department or p["department"] == department)
+              and (not site or p["work_site"] == site)]
+    missing_hire = sum(1 for p in people if p["hire"] is None)
+    inactive_no_exit = sum(
+        1 for p in people if not p["active"] and p["exit"] is None)
+    bad_exit = sum(1 for p in people
+                   if p["has_offboarding"] and p["exit"] is None)
+    people_cov = (
+        "%d employee records in scope; %d without a hire date and "
+        "%d inactive without a usable exit date are excluded from "
+        "headcount (separation date unknown)%s."
+        % (len(people), missing_hire, inactive_no_exit,
+           ("; %d offboarding records have a blank/invalid exit date"
+            % bad_exit) if bad_exit else ""))
+    begin_day = start - timedelta(days=1)
+    hc_begin = sum(1 for p in people if _hra_employed_on(p, begin_day))
+    hc_end = sum(1 for p in people if _hra_employed_on(p, end))
+    avg_hc = (hc_begin + hc_end) / 2.0
+    hires = sum(1 for p in people
+                if p["hire"] and start <= p["hire"] <= end)
+    seps = [p for p in people
+            if p["exit"] and start <= p["exit"] <= end]
+    sep_kinds = {"voluntary": 0, "involuntary": 0, "unknown": 0}
+    for p in seps:
+        sep_kinds[_hra_separation_kind(p["reason"])] += 1
+    turnover = (len(seps) / avg_hc * 100.0) if avg_hc > 0 else None
+    annualized = (turnover * 365.0 / days) if turnover is not None \
+        else None
+    # Tenure of separations + current average tenure.
+    sep_tenure_days = [(p["exit"] - p["hire"]).days for p in seps
+                       if p["hire"] and p["exit"] >= p["hire"]]
+    buckets = {"under_90_days": 0, "90_days_to_1_year": 0,
+               "1_to_3_years": 0, "over_3_years": 0}
+    for d in sep_tenure_days:
+        if d < 90:
+            buckets["under_90_days"] += 1
+        elif d < 365:
+            buckets["90_days_to_1_year"] += 1
+        elif d < 1095:
+            buckets["1_to_3_years"] += 1
+        else:
+            buckets["over_3_years"] += 1
+    current = [p for p in people if _hra_employed_on(p, end)]
+    tenure_days = [(end - p["hire"]).days for p in current if p["hire"]]
+    avg_tenure = (sum(tenure_days) / len(tenure_days) / 365.25) \
+        if tenure_days else None
+
+    # --- recruiting: time to fill + offer acceptance (company-wide;
+    # requisitions carry no department/site) ---
+    filter_note = (" Company-wide: requisitions/offers carry no "
+                   "department or work site, so the department/site "
+                   "filter does not apply here."
+                   if (department or site) else "")
+    fill_days = []
+    fill_excluded = 0
+    fill_fallback = 0
+    reqs = conn.execute(
+        "SELECT id, posted_at, created_at FROM erp_hr_requisitions"
+    ).fetchall()
+    for req in reqs:
+        ends = []
+        for r in conn.execute(
+                "SELECT h.changed_at FROM"
+                " erp_hr_applicant_stage_history h"
+                " JOIN erp_hr_applicants a ON a.id = h.applicant_id"
+                " WHERE a.requisition_id = ? AND h.to_stage = 'hired'",
+                (req["id"],)).fetchall():
+            d = _hra_date(r["changed_at"])
+            if d:
+                ends.append(d)
+        for r in conn.execute(
+                "SELECT decided_at FROM erp_hr_offers"
+                " WHERE requisition_id = ? AND status = 'accepted'",
+                (req["id"],)).fetchall():
+            d = _hra_date(r["decided_at"])
+            if d:
+                ends.append(d)
+        ends = [d for d in ends if start <= d <= end]
+        if not ends:
+            continue
+        opened = _hra_date(req["posted_at"])
+        used_fallback = False
+        if opened is None:
+            opened = _hra_date(req["created_at"])
+            used_fallback = opened is not None
+        fill_end = min(ends)
+        if opened is None or fill_end < opened:
+            fill_excluded += 1
+            continue
+        if used_fallback:
+            fill_fallback += 1
+        fill_days.append((fill_end - opened).days)
+    ttf = statistics.median(fill_days) if fill_days else None
+    offers = conn.execute(
+        "SELECT status, decided_at FROM erp_hr_offers"
+        " WHERE status IN ('accepted', 'declined', 'expired')"
+    ).fetchall()
+    accepted = declined = expired = 0
+    for o in offers:
+        d = _hra_date(o["decided_at"])
+        if d is None or not (start <= d <= end):
+            continue
+        if o["status"] == "accepted":
+            accepted += 1
+        elif o["status"] == "declined":
+            declined += 1
+        else:
+            expired += 1
+    decided = accepted + declined
+    offer_rate = (accepted / decided * 100.0) if decided else None
+
+    # --- payroll: overtime + labor cost (paid pay runs whose period
+    # ends in the range; company-wide) ---
+    runs = conn.execute(
+        "SELECT id, gross_cents, employer_tax_cents"
+        " FROM erp_acct_payruns WHERE status = 'paid'"
+        " AND period_end >= ? AND period_end <= ?",
+        (start.isoformat(), end.isoformat())).fetchall()
+    labor_cents = sum(int(r["gross_cents"] or 0)
+                      + int(r["employer_tax_cents"] or 0) for r in runs)
+    run_ids = [r["id"] for r in runs]
+    ot_hours = total_hours = None
+    lines_total = lines_missing_hours = 0
+    if run_ids:
+        marks = ",".join("?" * len(run_ids))
+        lines = conn.execute(
+            "SELECT hours, ot_hours FROM erp_acct_payrun_lines"
+            " WHERE payrun_id IN (%s)" % marks, run_ids).fetchall()
+        lines_total = len(lines)
+        with_hours = [ln for ln in lines if ln["hours"] is not None]
+        lines_missing_hours = lines_total - len(with_hours)
+        if with_hours:
+            total_hours = sum(float(ln["hours"]) for ln in with_hours)
+            ot_hours = sum(float(ln["ot_hours"] or 0)
+                           for ln in with_hours)
+    ot_pct = (ot_hours / total_hours * 100.0) \
+        if (ot_hours is not None and total_hours) else None
+    revenue_cents = _acct_profit_loss(
+        conn, start.isoformat(), end.isoformat())["total_income_cents"]
+    labor_pct = (labor_cents / revenue_cents * 100.0) \
+        if (runs and revenue_cents) else None
+    payroll_cov = (
+        "%d paid pay run(s) with period end in range; labor = gross "
+        "+ employer taxes. Revenue is P&L total income (credits "
+        "minus debits on income accounts) for the same dates.%s"
+        % (len(runs), filter_note))
+
+    # --- attendance points (P2M3 events, recorded status only) ---
+    att_rows = conn.execute(
+        "SELECT ev.event_type, ev.points, e.department, e.work_site"
+        " FROM erp_attendance_events ev"
+        " LEFT JOIN erp_hr_employees e ON e.id = ev.employee_id"
+        " WHERE ev.status = 'recorded'"
+        " AND ev.event_date >= ? AND ev.event_date <= ?",
+        (start.isoformat(), end.isoformat())).fetchall()
+    att = [r for r in att_rows
+           if (not department
+               or (r["department"] or "").strip() == department)
+           and (not site
+                or (r["work_site"] or "").strip().lower() == site)]
+    att_points = sum(float(r["points"] or 0) for r in att)
+    att_by_type = {}
+    for r in att:
+        att_by_type[r["event_type"]] = \
+            att_by_type.get(r["event_type"], 0) + 1
+
+    # --- span of control from org-chart positions (current, not
+    # period-bound: positions carry no history) ---
+    positions = conn.execute(
+        "SELECT id, manager_position_id FROM erp_hr_positions"
+    ).fetchall()
+    holders = {}
+    for p in people_all:
+        if p["active"] and p["position_id"]:
+            holders[p["position_id"]] = p["id"]
+    reports = {}
+    for pos in positions:
+        mgr = pos["manager_position_id"]
+        if mgr and pos["id"] in holders and mgr in holders:
+            reports[mgr] = reports.get(mgr, 0) + 1
+    span = (sum(reports.values()) / len(reports)) if reports else None
+
+    def metric(key, value, numerator, denominator, coverage):
+        return {"key": key, "label": _HRA_METRICS[key][0],
+                "unit": _HRA_METRICS[key][1],
+                "value": _hra_round(value),
+                "numerator": numerator, "denominator": denominator,
+                "coverage": coverage}
+
+    metrics = {}
+    metrics["headcount"] = metric(
+        "headcount", hc_end, hc_end, hc_begin,
+        "Employed at period end (numerator) vs the day before the "
+        "period (denominator), from hire dates and offboarding exit "
+        "dates. " + people_cov)
+    metrics["headcount"]["avg_headcount"] = _hra_round(avg_hc)
+    metrics["hires"] = metric(
+        "hires", hires, hires, None,
+        "Hire date inside the period. " + people_cov)
+    metrics["separations"] = metric(
+        "separations", len(seps), len(seps), None,
+        "Offboarding exit date inside the period; voluntary/"
+        "involuntary split is read from the free-text offboarding "
+        "reason (resignation/quit/retirement vs termination/layoff "
+        "wording), anything else is unknown: %d voluntary, %d "
+        "involuntary, %d unknown. %s"
+        % (sep_kinds["voluntary"], sep_kinds["involuntary"],
+           sep_kinds["unknown"], people_cov))
+    metrics["separations"]["split"] = sep_kinds
+    metrics["turnover_rate_pct"] = metric(
+        "turnover_rate_pct", turnover, len(seps), _hra_round(avg_hc),
+        "Separations / average headcount ((beginning + ending) / 2)"
+        + ("." if turnover is not None else
+           " -- average headcount is 0, so the rate is unknown "
+           "(null), not 0."))
+    metrics["turnover_annualized_pct"] = metric(
+        "turnover_annualized_pct", annualized, len(seps),
+        _hra_round(avg_hc),
+        "Period turnover scaled to a year (x 365 / %d days); "
+        "labelled annualized, not a measured year." % days)
+    metrics["avg_tenure_years"] = metric(
+        "avg_tenure_years", avg_tenure,
+        sum(tenure_days) if tenure_days else None,
+        len(tenure_days) if tenure_days else None,
+        "Total tenure days (numerator) / people employed at period "
+        "end with a hire date (denominator), in years."
+        + ("" if tenure_days else
+           " Nobody employed at period end has a hire date, so this "
+           "is unknown (null)."))
+    metrics["time_to_fill_days"] = metric(
+        "time_to_fill_days", ttf,
+        sum(fill_days) if fill_days else None,
+        len(fill_days) if fill_days else None,
+        "Median days from requisition open (posted date, else "
+        "requisition created date for %d of them) to the first "
+        "offer accepted / applicant hired on that requisition, for "
+        "fills landing in the period. %d filled requisition(s) "
+        "excluded for a missing or out-of-order open date.%s"
+        % (fill_fallback, fill_excluded, filter_note))
+    metrics["time_to_fill_days"]["excluded"] = fill_excluded
+    metrics["offer_acceptance_pct"] = metric(
+        "offer_acceptance_pct", offer_rate, accepted,
+        decided if decided else None,
+        "Accepted / (accepted + declined) offers decided in the "
+        "period; %d expired offer(s) in the period are not in the "
+        "denominator.%s" % (expired, filter_note))
+    metrics["overtime_hours"] = metric(
+        "overtime_hours", ot_hours, _hra_round(ot_hours),
+        _hra_round(total_hours),
+        "Overtime hours (numerator) of total hours (denominator) "
+        "on paid pay-run lines (timecards feed those lines); %d of "
+        "%d line(s) have no hours recorded and are excluded.%s"
+        % (lines_missing_hours, lines_total, filter_note)
+        if ot_hours is not None else
+        "No paid pay-run lines with recorded hours in the period, "
+        "so overtime is unknown (null), not 0." + filter_note)
+    metrics["overtime_pct"] = metric(
+        "overtime_pct", ot_pct, _hra_round(ot_hours),
+        _hra_round(total_hours),
+        "Overtime hours / total recorded hours on paid pay-run "
+        "lines." + ("" if ot_pct is not None else
+                    " Hours are missing, so this is unknown (null).")
+        + filter_note)
+    metrics["labor_cost_pct"] = metric(
+        "labor_cost_pct", labor_pct,
+        labor_cents if runs else None,
+        revenue_cents if revenue_cents else None,
+        payroll_cov + ("" if labor_pct is not None else
+                       " %s, so the percentage is unknown (null)."
+                       % ("No paid pay runs in the period"
+                          if not runs else
+                          "Revenue is 0/missing for the period")))
+    metrics["labor_cost_pct"]["labor_cents"] = labor_cents if runs \
+        else None
+    metrics["labor_cost_pct"]["revenue_cents"] = revenue_cents
+    metrics["absence_points"] = metric(
+        "absence_points", att_points if att else None,
+        _hra_round(att_points) if att else None,
+        len(att) if att else None,
+        "Recorded attendance-event points (numerator) over %d "
+        "event(s) (denominator) in the period; excused/void events "
+        "excluded. No events in the period reads as unknown "
+        "(null), not 0 points." % len(att))
+    metrics["absence_points"]["by_type"] = att_by_type
+    metrics["span_of_control"] = metric(
+        "span_of_control", span,
+        sum(reports.values()) if reports else None,
+        len(reports) if reports else None,
+        "Direct reports (numerator) / managers with at least one "
+        "report (denominator), from current org-chart positions "
+        "with active holders; positions carry no history, so this "
+        "is as of today, not the period."
+        + ("" if reports else
+           " No manager/report links with active holders exist, so "
+           "this is unknown (null)."))
+
+    # Breakdowns by department and site (people metrics only).
+    def breakdown(field):
+        groups = {}
+        for p in people_all:
+            if department and p["department"] != department:
+                continue
+            if site and p["work_site"] != site:
+                continue
+            name = p[field] or "(not set)"
+            g = groups.setdefault(name, {"name": name, "begin": 0,
+                                         "end": 0, "hires": 0,
+                                         "separations": 0})
+            if _hra_employed_on(p, begin_day):
+                g["begin"] += 1
+            if _hra_employed_on(p, end):
+                g["end"] += 1
+            if p["hire"] and start <= p["hire"] <= end:
+                g["hires"] += 1
+            if p["exit"] and start <= p["exit"] <= end:
+                g["separations"] += 1
+        out = []
+        for name in sorted(groups):
+            g = groups[name]
+            avg = (g["begin"] + g["end"]) / 2.0
+            g["avg_headcount"] = _hra_round(avg)
+            g["turnover_rate_pct"] = _hra_round(
+                g["separations"] / avg * 100.0) if avg > 0 else None
+            out.append(g)
+        return out
+
+    extra = {
+        "separation_split": sep_kinds,
+        "separation_tenure_distribution": buckets,
+        "separation_tenure_known": len(sep_tenure_days),
+        "separation_tenure_missing": len(seps) - len(sep_tenure_days),
+        "avg_headcount": _hra_round(avg_hc),
+        "headcount_begin": hc_begin,
+        "headcount_end": hc_end,
+        "breakdown_department": breakdown("department"),
+        "breakdown_site": breakdown("work_site"),
+        "coverage_people": people_cov,
+    }
+    return metrics, extra
+
+
+def _hra_benchmark_payload(row):
+    return {"id": row["id"], "metric_key": row["metric_key"],
+            "label": _HRA_METRICS.get(row["metric_key"],
+                                      (row["metric_key"], ""))[0],
+            "value": row["value"], "unit": row["unit"],
+            "source_note": row["source_note"],
+            "entered_by": row["entered_by"],
+            "entered_at": row["entered_at"],
+            "active": bool(row["active"]),
+            "updated_by": row["updated_by"],
+            "updated_at": row["updated_at"]}
+
+
+def _hra_period_args():
+    """(start, end, label, error_response). period=month|quarter|
+    year|custom; start/end override the anchor for month/quarter/
+    year (start is the anchor date)."""
+    period = (request.args.get("period") or "month").strip().lower()
+    today = datetime.now(timezone.utc).date()
+    anchor = _hra_date(request.args.get("start")) or today
+    if period == "custom":
+        start = _hra_date(request.args.get("start"))
+        end = _hra_date(request.args.get("end"))
+        if not start or not end:
+            return None, None, None, (jsonify(
+                error="custom period needs start and end as "
+                      "YYYY-MM-DD"), 400)
+        if end < start:
+            return None, None, None, (jsonify(
+                error="end must not be before start"), 400)
+        if (end - start).days > 366 * 5:
+            return None, None, None, (jsonify(
+                error="custom period is longer than 5 years"), 400)
+        return start, end, "custom", None
+    if period == "month":
+        start = anchor.replace(day=1)
+        end = (start + timedelta(days=32)).replace(day=1) \
+            - timedelta(days=1)
+    elif period == "quarter":
+        start = anchor.replace(month=((anchor.month - 1) // 3) * 3 + 1,
+                               day=1)
+        end = (start + timedelta(days=95)).replace(day=1) \
+            - timedelta(days=1)
+        # trim to exactly 3 months
+        m = start.month + 2
+        end = date(start.year + (m - 1) // 12, (m - 1) % 12 + 1, 1)
+        end = (end + timedelta(days=32)).replace(day=1) \
+            - timedelta(days=1)
+    elif period == "year":
+        start = anchor.replace(month=1, day=1)
+        end = anchor.replace(month=12, day=31)
+    else:
+        return None, None, None, (jsonify(
+            error="period must be month, quarter, year or custom"), 400)
+    return start, end, period, None
+
+
+@app.get("/api/erp/hr/analytics")
+def hr_analytics():
+    _, err = _require_erp_admin()
+    if err:
+        return err
+    start, end, label, perr = _hra_period_args()
+    if perr:
+        return perr
+    department = (request.args.get("department") or "").strip()
+    site = (request.args.get("site") or "").strip().lower()
+    if site and site not in ("store", "corporate", "warehouse"):
+        return jsonify(error="site must be store, corporate or "
+                             "warehouse"), 400
+    days = (end - start).days + 1
+    prior_end = start - timedelta(days=1)
+    prior_start = prior_end - timedelta(days=days - 1)
+    conn = db()
+    metrics, extra = _hra_compute(conn, start, end, department, site)
+    prior, _ = _hra_compute(conn, prior_start, prior_end,
+                            department, site)
+    benchmarks = {}
+    for r in conn.execute(
+            "SELECT * FROM erp_hr_benchmarks WHERE active = 1"
+            " ORDER BY id").fetchall():
+        benchmarks[r["metric_key"]] = _hra_benchmark_payload(r)
+    departments = sorted({(r["department"] or "").strip()
+                          for r in conn.execute(
+                              "SELECT DISTINCT department"
+                              " FROM erp_hr_employees").fetchall()}
+                         - {""})
+    conn.close()
+    out = []
+    for key in _HRA_METRICS:
+        m = dict(metrics[key])
+        bench = benchmarks.get(key)
+        m["benchmark"] = bench
+        m["benchmark_note"] = (
+            "Admin-entered benchmark; source: " + bench["source_note"]
+            if bench else "No benchmark entered for this metric.")
+        p = prior[key]
+        m["prior"] = {"value": p["value"],
+                      "numerator": p["numerator"],
+                      "denominator": p["denominator"]}
+        m["change"] = _hra_round(m["value"] - p["value"]) \
+            if (m["value"] is not None and p["value"] is not None) \
+            else None
+        out.append(m)
+    return jsonify(period=label, start=start.isoformat(),
+                   end=end.isoformat(),
+                   prior_start=prior_start.isoformat(),
+                   prior_end=prior_end.isoformat(),
+                   department=department, site=site,
+                   departments=departments, metrics=out, **extra)
+
+
+@app.get("/api/erp/hr/analytics/trend")
+def hr_analytics_trend():
+    _, err = _require_erp_admin()
+    if err:
+        return err
+    try:
+        months = int(request.args.get("months") or 12)
+    except (TypeError, ValueError):
+        return jsonify(error="months must be a whole number"), 400
+    if months < 1 or months > 36:
+        return jsonify(error="months must be between 1 and 36"), 400
+    anchor = _hra_date(request.args.get("end")) \
+        or datetime.now(timezone.utc).date()
+    department = (request.args.get("department") or "").strip()
+    site = (request.args.get("site") or "").strip().lower()
+    if site and site not in ("store", "corporate", "warehouse"):
+        return jsonify(error="site must be store, corporate or "
+                             "warehouse"), 400
+    conn = db()
+    series = []
+    cursor = anchor.replace(day=1)
+    starts = []
+    for _ in range(months):
+        starts.append(cursor)
+        cursor = (cursor - timedelta(days=1)).replace(day=1)
+    for mstart in reversed(starts):
+        mend = (mstart + timedelta(days=32)).replace(day=1) \
+            - timedelta(days=1)
+        metrics, extra = _hra_compute(conn, mstart, mend,
+                                      department, site)
+        series.append({
+            "month": mstart.strftime("%Y-%m"),
+            "start": mstart.isoformat(), "end": mend.isoformat(),
+            "headcount": metrics["headcount"]["value"],
+            "hires": metrics["hires"]["value"],
+            "separations": metrics["separations"]["value"],
+            "turnover_rate_pct":
+                metrics["turnover_rate_pct"]["value"],
+            "labor_cost_pct": metrics["labor_cost_pct"]["value"],
+            "labor_cents": metrics["labor_cost_pct"]["labor_cents"],
+            "revenue_cents":
+                metrics["labor_cost_pct"]["revenue_cents"],
+        })
+    conn.close()
+    return jsonify(months=months, department=department, site=site,
+                   series=series,
+                   note="Months with no paid pay runs or no revenue "
+                        "show labor cost % as null (unknown), never "
+                        "0. Headcount/turnover follow hire and "
+                        "offboarding exit dates.")
+
+
+@app.get("/api/erp/hr/analytics/benchmarks")
+def hr_analytics_benchmarks_list():
+    _, err = _require_erp_admin()
+    if err:
+        return err
+    conn = db()
+    rows = conn.execute(
+        "SELECT * FROM erp_hr_benchmarks ORDER BY metric_key, id"
+    ).fetchall()
+    conn.close()
+    return jsonify(
+        benchmarks=[_hra_benchmark_payload(r) for r in rows],
+        metric_catalog=[{"key": k, "label": v[0], "unit": v[1]}
+                        for k, v in _HRA_METRICS.items()],
+        note="Benchmarks are admin-entered only, each with its "
+             "source. The ERP seeds no industry figures.")
+
+
+def _hra_benchmark_fields(data, partial=False):
+    """(fields, error). source_note is REQUIRED on create and may
+    never be blanked on edit."""
+    fields = {}
+    if not partial or "metric_key" in data:
+        key = str(data.get("metric_key") or "").strip()
+        if key not in _HRA_METRICS:
+            return None, "metric_key must be one of: " \
+                + ", ".join(sorted(_HRA_METRICS))
+        fields["metric_key"] = key
+    if not partial or "value" in data:
+        value = data.get("value")
+        if isinstance(value, bool) or value is None:
+            return None, "value is required (a number)"
+        try:
+            value = float(value)
+        except (TypeError, ValueError):
+            return None, "value must be a number"
+        fields["value"] = value
+    if not partial or "source_note" in data:
+        note = str(data.get("source_note") or "").strip()
+        if not note:
+            return None, ("source_note is required: cite where the "
+                          "benchmark came from (benchmarks are "
+                          "never invented)")
+        if len(note) > 500:
+            return None, "source_note must be 500 characters or fewer"
+        fields["source_note"] = note
+    return fields, None
+
+
+@app.post("/api/erp/hr/analytics/benchmarks")
+def hr_analytics_benchmark_create():
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    fields, ferr = _hra_benchmark_fields(data)
+    if ferr:
+        return jsonify(error=ferr), 400
+    conn = db()
+    existing = conn.execute(
+        "SELECT id FROM erp_hr_benchmarks WHERE metric_key = ?"
+        " AND active = 1", (fields["metric_key"],)).fetchone()
+    if existing:
+        conn.close()
+        return jsonify(error="an active benchmark already exists "
+                             "for %s; edit or deactivate it first"
+                             % fields["metric_key"]), 409
+    now = datetime.now(timezone.utc).isoformat()
+    cur = conn.execute(
+        "INSERT INTO erp_hr_benchmarks (metric_key, value, unit,"
+        " source_note, entered_by, entered_at, active, created_by,"
+        " created_at, updated_by, updated_at)"
+        " VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)",
+        (fields["metric_key"], fields["value"],
+         _HRA_METRICS[fields["metric_key"]][1], fields["source_note"],
+         actor, now, actor, now, actor, now))
+    _erp_staff_audit(conn, actor, "hr.benchmark_created",
+                     "hr_benchmark", cur.lastrowid,
+                     "entered %s benchmark %s %s (source: %s)"
+                     % (fields["metric_key"], fields["value"],
+                        _HRA_METRICS[fields["metric_key"]][1],
+                        fields["source_note"]))
+    conn.commit()
+    row = conn.execute("SELECT * FROM erp_hr_benchmarks WHERE id = ?",
+                       (cur.lastrowid,)).fetchone()
+    conn.close()
+    return jsonify(benchmark=_hra_benchmark_payload(row)), 201
+
+
+@app.post("/api/erp/hr/analytics/benchmarks/<int:benchmark_id>/edit")
+def hr_analytics_benchmark_edit(benchmark_id):
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    fields, ferr = _hra_benchmark_fields(data, partial=True)
+    if ferr:
+        return jsonify(error=ferr), 400
+    if not fields:
+        return jsonify(error="nothing to edit"), 400
+    conn = db()
+    row = conn.execute("SELECT * FROM erp_hr_benchmarks WHERE id = ?",
+                       (benchmark_id,)).fetchone()
+    if not row:
+        conn.close()
+        return jsonify(error="benchmark not found"), 404
+    new_key = fields.get("metric_key", row["metric_key"])
+    if row["active"]:
+        clash = conn.execute(
+            "SELECT id FROM erp_hr_benchmarks WHERE metric_key = ?"
+            " AND active = 1 AND id != ?",
+            (new_key, benchmark_id)).fetchone()
+        if clash:
+            conn.close()
+            return jsonify(error="an active benchmark already exists "
+                                 "for %s" % new_key), 409
+    sets, params = [], []
+    for col in ("metric_key", "value", "source_note"):
+        if col in fields:
+            sets.append(col + " = ?")
+            params.append(fields[col])
+    sets.append("unit = ?")
+    params.append(_HRA_METRICS[new_key][1])
+    sets.append("updated_by = ?")
+    params.append(actor)
+    sets.append("updated_at = ?")
+    params.append(datetime.now(timezone.utc).isoformat())
+    params.append(benchmark_id)
+    conn.execute("UPDATE erp_hr_benchmarks SET %s WHERE id = ?"
+                 % ", ".join(sets), params)
+    _erp_staff_audit(conn, actor, "hr.benchmark_edited",
+                     "hr_benchmark", benchmark_id,
+                     "edited %s benchmark" % new_key)
+    conn.commit()
+    row = conn.execute("SELECT * FROM erp_hr_benchmarks WHERE id = ?",
+                       (benchmark_id,)).fetchone()
+    conn.close()
+    return jsonify(benchmark=_hra_benchmark_payload(row))
+
+
+@app.post("/api/erp/hr/analytics/benchmarks/<int:benchmark_id>/"
+          "<action>")
+def hr_analytics_benchmark_toggle(benchmark_id, action):
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    if action not in ("activate", "deactivate"):
+        return jsonify(error="unknown action"), 404
+    conn = db()
+    row = conn.execute("SELECT * FROM erp_hr_benchmarks WHERE id = ?",
+                       (benchmark_id,)).fetchone()
+    if not row:
+        conn.close()
+        return jsonify(error="benchmark not found"), 404
+    want = 1 if action == "activate" else 0
+    if bool(row["active"]) == bool(want):
+        conn.close()
+        return jsonify(ok=True, already=True)
+    if want:
+        clash = conn.execute(
+            "SELECT id FROM erp_hr_benchmarks WHERE metric_key = ?"
+            " AND active = 1 AND id != ?",
+            (row["metric_key"], benchmark_id)).fetchone()
+        if clash:
+            conn.close()
+            return jsonify(error="an active benchmark already exists "
+                                 "for %s; deactivate it first"
+                                 % row["metric_key"]), 409
+    now = datetime.now(timezone.utc).isoformat()
+    conn.execute(
+        "UPDATE erp_hr_benchmarks SET active = ?, updated_by = ?,"
+        " updated_at = ? WHERE id = ?",
+        (want, actor, now, benchmark_id))
+    _erp_staff_audit(conn, actor, "hr.benchmark_" + action + "d",
+                     "hr_benchmark", benchmark_id,
+                     "%sd %s benchmark" % (action, row["metric_key"]))
+    conn.commit()
+    row = conn.execute("SELECT * FROM erp_hr_benchmarks WHERE id = ?",
+                       (benchmark_id,)).fetchone()
+    conn.close()
+    return jsonify(benchmark=_hra_benchmark_payload(row))
+
+
+@app.get("/api/erp/hr/analytics/export.csv")
+def hr_analytics_export_csv():
+    _, err = _require_erp_admin()
+    if err:
+        return err
+    start, end, label, perr = _hra_period_args()
+    if perr:
+        return perr
+    department = (request.args.get("department") or "").strip()
+    site = (request.args.get("site") or "").strip().lower()
+    if site and site not in ("store", "corporate", "warehouse"):
+        return jsonify(error="site must be store, corporate or "
+                             "warehouse"), 400
+    days = (end - start).days + 1
+    prior_end = start - timedelta(days=1)
+    prior_start = prior_end - timedelta(days=days - 1)
+    conn = db()
+    metrics, _ = _hra_compute(conn, start, end, department, site)
+    prior, _ = _hra_compute(conn, prior_start, prior_end,
+                            department, site)
+    benchmarks = {}
+    for r in conn.execute(
+            "SELECT * FROM erp_hr_benchmarks WHERE active = 1"
+    ).fetchall():
+        benchmarks[r["metric_key"]] = r
+    conn.close()
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(["metric_key", "metric", "value", "unit",
+                     "numerator", "denominator", "prior_value",
+                     "benchmark_value", "benchmark_source",
+                     "coverage", "period_start", "period_end",
+                     "department", "site"])
+    for key in _HRA_METRICS:
+        m = metrics[key]
+        bench = benchmarks.get(key)
+        writer.writerow([
+            key, m["label"],
+            "" if m["value"] is None else m["value"], m["unit"],
+            "" if m["numerator"] is None else m["numerator"],
+            "" if m["denominator"] is None else m["denominator"],
+            "" if prior[key]["value"] is None
+            else prior[key]["value"],
+            bench["value"] if bench else "",
+            bench["source_note"] if bench
+            else "no benchmark entered",
+            m["coverage"], start.isoformat(), end.isoformat(),
+            department, site])
+    return Response(buf.getvalue(), mimetype="text/csv", headers={
+        "Content-Disposition":
+            "attachment; filename=hr-analytics-%s-%s.csv"
+            % (start.isoformat(), end.isoformat())})
+
+
+
 # ---- Poppy search expansion (Nov 27, 2026) ----
 # The registry is the ONLY place a searchable type is added or removed.
 # Each entry is either a "fn" section (custom code: the 9 original
@@ -109025,6 +119182,11 @@ POPPY_SEARCHABLE = {
 
 # POPPY_EXCLUDED maps table -> one-line reason it is not searchable.
 POPPY_EXCLUDED = {
+    'erp_360_cycles': '360 feedback cycle definitions; shown in HR 360 reviews, never searchable',
+    'erp_360_requests': 'per-person 360 rater assignments; admin completion tracking only, never searchable',
+    'erp_360_responses': 'confidential 360 feedback responses; group aggregates only, never searchable',
+    'erp_calibration_entries': 'per-person calibration ratings; shown in HR Calibration, never searchable',
+    'erp_calibration_sessions': 'performance calibration sessions; shown in HR Calibration, never searchable',
     'cart_events': 'event rows of an abandoned cart; the cart is searchable',
     'erp_acct_audit': 'audit/log rows, not a findable record',
     'erp_acct_bank_txns': 'no list endpoint; rows on the bank account detail',
@@ -109036,6 +119198,11 @@ POPPY_EXCLUDED = {
     'erp_acct_migration_links': 'migration link rows',
     'erp_acct_payments': 'no list endpoint; child rows of an invoice or bill',
     'erp_acct_payroll_filings': 'no list endpoint; child rows of a payrun',
+    'erp_payroll_deposit_settings': 'payroll deposit schedule config; shown in Accounting Payroll, amounts never searchable',
+    'erp_payroll_deposits': 'payroll tax deposit register; amounts/confirmations never searchable',
+    'erp_payroll_filing_calendar': 'payroll filing calendar; shown in Accounting Payroll, not a findable record',
+    'erp_payroll_filing_rules': 'payroll filing due-date config rows',
+    'erp_state_withholding_tables': 'admin-entered state withholding tables (config); shown in Accounting Multi-state, never searchable',
     'erp_acct_payroll_tax_tables': 'config reference data',
     'erp_acct_payrun_lines': 'line rows of a payrun; amounts never searchable',
     'erp_acct_period_locks': 'config rows',
@@ -109046,9 +119213,14 @@ POPPY_EXCLUDED = {
     'erp_acct_tax_nexus': 'config reference data',
     'erp_acct_tax_rates': 'config reference data',
     'erp_acct_tax_remittances': 'no list endpoint; child rows of a tax filing',
+    'erp_aca_config': 'ACA reporting preparation config (incl. admin-entered affordability %); shown in Accounting ACA reporting, never searchable',
+    'erp_aca_employee_year': 'per-person ACA safe-harbor entries; shown in Accounting ACA reporting, never searchable',
     'erp_approval_steps': 'step rows of an approval template',
     'erp_atp_holds': 'allocation hold rows; shown in Order hub Availability (ATP), not a findable record',
+    'erp_attendance_events': 'per-person attendance points/discipline rows; shown in HR Attendance, never searchable',
+    'erp_attendance_policy': 'attendance points policy config; shown in HR Attendance, never searchable',
     'erp_audit_changes': 'audit/log rows, not a findable record',
+    'erp_benefits_elections': 'per-person benefit elections; shown in HR Benefits administration, never searchable',
     'erp_batch_ingredients': 'line rows of a production batch',
     'erp_batch_orders': 'link rows between a batch and an order; the batch is searchable',
     'erp_company_profile': 'singleton profile, not searchable',
@@ -109062,6 +119234,10 @@ POPPY_EXCLUDED = {
     'erp_edi_changes': 'change log rows of an EDI document',
     'erp_edi_ssccs': 'label rows of an EDI document',
     'erp_employee_availability': 'per-person availability windows; shown in HR Workforce scheduling, never searchable',
+    'erp_employee_dependents': 'per-person dependent records incl. dates of birth; admin/self only, never searchable',
+    'erp_ewa_config': 'earned-wage-access policy config; shown in Accounting Payroll Wage advances, never searchable',
+    'erp_ewa_repayments': 'per-person advance repayment rows; shown in Accounting Payroll Wage advances, never searchable',
+    'erp_ewa_requests': 'per-person wage advance requests with amounts; admin/self only, never searchable',
     'erp_faire_import_log': 'sync log rows',
     'erp_faire_oauth': 'secret/token rows',
     'erp_faire_orders': 'sync rows; the wholesale order is searchable',
@@ -109071,6 +119247,11 @@ POPPY_EXCLUDED = {
     'erp_fleet_maintenance': 'maintenance rows of a vehicle',
     'erp_freight_shipments': 'freight register rows; shown in Order hub Freight & delivery, not a findable record',
     'erp_fulfillment_history': 'history rows of an order',
+    'erp_garnishment_remittances': 'per-person garnishment remittance rows with amounts; shown in Accounting Payroll Garnishments, never searchable',
+    'erp_garnishment_withholdings': 'per-person garnishment withholding rows with amounts; shown in Accounting Payroll Garnishments, never searchable',
+    'erp_geofences': 'site geofence config rows (coordinates); shown in HR Time capture, never searchable',
+    'erp_hr_applicant_stage_history': 'stage-move history rows of an applicant; shown on the applicant detail, reasons never searchable',
+    'erp_hr_benchmarks': 'admin-entered HR benchmark rows with source notes; shown in HR analytics, never searchable',
     'erp_hr_benefit_eligibility': 'eligibility rows of a benefit plan',
     'erp_hr_benefits': 'per-employee enrollment rows',
     'erp_hr_bonus_payouts': 'per-person payout rows; amounts never searchable',
@@ -109095,6 +119276,8 @@ POPPY_EXCLUDED = {
     'erp_hr_pto_types': 'tiny config rows',
     'erp_hr_quiz_attempts': 'per-person attempt rows',
     'erp_hr_quiz_questions': 'question rows of a quiz',
+    'erp_hr_sla_config': 'HR help-desk SLA target config rows; shown in HR Help Desk, never searchable',
+    'erp_hr_ticket_escalations': 'HR help-case escalation history rows; shown in HR Help Desk, never searchable',
     'erp_hr_recurring_instances': 'instance rows of a recurring event',
     'erp_hr_training_categories': 'tiny config rows',
     'erp_hr_training_completions': 'per-person completion rows',
@@ -109105,6 +119288,9 @@ POPPY_EXCLUDED = {
     'erp_item_locations': 'location rows of an item',
     'erp_kit_assemblies': 'no list endpoint; assemblies shown on kit detail only',
     'erp_kit_components': 'component rows of a kit',
+    'erp_labor_forecast_config': 'per-department labor-model config rows; shown in HR Labor forecast, not searchable',
+    'erp_learning_assignments': 'per-person external-learning assignment/completion rows; shown in HR Learning library and My HR, never searchable',
+    'erp_learning_catalog': 'external/vendor learning catalog rows (links out, no hosted content); shown in HR Learning library, never searchable',
     'erp_legal_agreement_items': 'item rows of a legal agreement',
     'erp_legal_compliance': 'no list endpoint; compliance rows',
     'erp_loc_par_levels': 'config rows; location par levels shown in Inventory Replenishment, not a findable record',
@@ -109135,6 +119321,8 @@ POPPY_EXCLUDED = {
     'erp_npi_items': 'planning rows; NPI pipeline shown in Production Recipe changes & NPI, not a findable record',
     'erp_order_fulfillment': 'child rows of an order',
     'erp_order_pickup': 'child rows of an order',
+    'erp_paycard_enrollments': 'per-person paycard enrollment rows (card last-4 + split); shown in Accounting Payroll Paycards and own My HR, never searchable',
+    'erp_paycard_loads': 'per-person paycard load confirmation rows with amounts; shown in Accounting Payroll Paycards, never searchable',
     'erp_order_production_lines': 'line rows of an order',
     'erp_pick_list_lines': 'line rows of a pick list',
     'erp_pick_wave_lines': 'line rows of a pick wave',
@@ -109179,9 +119367,16 @@ POPPY_EXCLUDED = {
     'erp_sales_summaries': 'summary/aggregate rows',
     'erp_security_check_runs': 'audit/log rows, not a findable record',
     'erp_settings_audit': 'audit/log rows, not a findable record',
+    'erp_shift_swap_config': 'singleton shift-swap config; shown in HR Shift swaps, not searchable',
+    'erp_shift_swaps': 'per-person shift-swap postings/claims; shown in My HR Shift swaps and the HR queue, never searchable',
     'erp_sms_config': 'config rows',
     'erp_sop_plan_lines': 'line rows of an S&OP plan; planning data shown in Reports, not a findable record',
     'erp_sop_plans': 'planning rows; S&OP monthly plans shown in Reports, not a findable record',
+    'erp_surveys': 'employee pulse survey definitions; shown in HR Employee surveys, never searchable',
+    'erp_survey_answers': 'anonymous survey answer rows; aggregates only in HR Employee surveys, never searchable',
+    'erp_survey_participation': 'one-way participation tokens for anonymous surveys; never searchable or shown',
+    'erp_survey_questions': 'question rows of an employee survey',
+    'erp_survey_responses': 'anonymous survey response rows; aggregates only, never searchable',
     'erp_staff_audit': 'audit/log rows, not a findable record',
     'erp_staffing_config': 'singleton staffing-target config; shown in HR Workforce scheduling, not searchable',
     'erp_staff_perms': 'per-staff permission rows',
@@ -109189,7 +119384,10 @@ POPPY_EXCLUDED = {
     'erp_stock_ledger': 'ledger rows',
     'erp_store_delivery_lines': 'line rows of a store delivery',
     'erp_store_settings': 'config rows',
+    'erp_talent_pool_members': 'per-person talent-pool membership + readiness; confidential admin planning in HR Succession & talent pools, never searchable',
+    'erp_talent_pools': 'talent pool definitions; shown in HR Succession & talent pools, never searchable',
     'erp_tax_nexus_thresholds': 'config rows; admin-entered nexus thresholds shown in Sales Tax',
+    'erp_time_punches': 'per-person punch rows with location; shown in HR Time capture, never searchable',
     'erp_token_denylist': 'token/secret rows',
     'erp_trade_promos': 'planning rows; trade promos shown in Order hub Trade promos & deductions, not a findable record',
     'erp_vendor_approval_history': 'history rows of a vendor',
@@ -111326,6 +121524,10 @@ _ERP_RESET_TABLES = [
     # removes, so they wipe too; staffing config + availability
     # survive like the other HR records (asserted below).
     "erp_published_shifts",
+    # Phase 2 module 15: swap postings point at published shifts
+    # a wipe removes, so they wipe too, like the rota requests
+    # below; the swap config survives (asserted below).
+    "erp_shift_swaps",
     "erp_store_rota_shifts",
     "erp_store_rota_requests",
     "erp_store_maintenance",
@@ -111515,6 +121717,73 @@ assert "erp_hr_benefit_eligibility" not in _ERP_RESET_TABLES, \
 assert "erp_hr_enrollment_windows" not in _ERP_RESET_TABLES, \
     "erp_hr_enrollment_windows must survive the reset" \
     " (benefits admin)"
+# Phase 2 module 4: elections + dependents are people records.
+assert "erp_benefits_elections" not in _ERP_RESET_TABLES, \
+    "erp_benefits_elections must survive the reset (benefits enrollment)"
+assert "erp_employee_dependents" not in _ERP_RESET_TABLES, \
+    "erp_employee_dependents must survive the reset (dependents)"
+# Phase 2 module 5: applicant stage history is a people record.
+assert "erp_hr_applicant_stage_history" not in _ERP_RESET_TABLES, \
+    "erp_hr_applicant_stage_history must survive the reset (recruiting)"
+# Phase 2 module 8: ACA config + safe-harbor entries are payroll
+# records -- a wipe must never erase them.
+assert "erp_aca_config" not in _ERP_RESET_TABLES, \
+    "erp_aca_config must survive the reset (ACA preparation)"
+assert "erp_aca_employee_year" not in _ERP_RESET_TABLES, \
+    "erp_aca_employee_year must survive the reset (ACA preparation)"
+# Phase 2 module 9: EWA config/requests/repayments are payroll
+# records -- a wipe must never erase advance history.
+assert "erp_ewa_config" not in _ERP_RESET_TABLES, \
+    "erp_ewa_config must survive the reset (earned wage access)"
+assert "erp_ewa_requests" not in _ERP_RESET_TABLES, \
+    "erp_ewa_requests must survive the reset (earned wage access)"
+assert "erp_ewa_repayments" not in _ERP_RESET_TABLES, \
+    "erp_ewa_repayments must survive the reset (earned wage access)"
+# Phase 2 module 12: garnishment withholding/remittance rows are
+# payroll records -- a wipe must never erase them.
+assert "erp_garnishment_withholdings" not in _ERP_RESET_TABLES, \
+    "erp_garnishment_withholdings must survive the reset (garnishments)"
+assert "erp_garnishment_remittances" not in _ERP_RESET_TABLES, \
+    "erp_garnishment_remittances must survive the reset (garnishments)"
+# Phase 2 module 13: admin-entered HR benchmarks (with sources)
+# are config/history -- a wipe must never erase them.
+assert "erp_hr_benchmarks" not in _ERP_RESET_TABLES, \
+    "erp_hr_benchmarks must survive the reset (HR analytics)"
+# Phase 2 module 14: external learning catalog + per-person
+# assignments are people records -- a wipe must never erase them.
+assert "erp_learning_catalog" not in _ERP_RESET_TABLES, \
+    "erp_learning_catalog must survive the reset (learning library)"
+assert "erp_learning_assignments" not in _ERP_RESET_TABLES, \
+    "erp_learning_assignments must survive the reset (learning library)"
+# Phase 2 module 15: the swap config is an admin setting like the
+# staffing config -- a wipe must never silently re-enable or
+# disable manager approval. (erp_shift_swaps itself wipes with
+# the published shifts it points at.)
+assert "erp_shift_swap_config" not in _ERP_RESET_TABLES, \
+    "erp_shift_swap_config must survive the reset (shift swaps)"
+# Phase 2 module 16: paycard enrollments/loads are payroll
+# records -- a wipe must never erase enrollment or load history.
+assert "erp_paycard_enrollments" not in _ERP_RESET_TABLES, \
+    "erp_paycard_enrollments must survive the reset (paycards)"
+assert "erp_paycard_loads" not in _ERP_RESET_TABLES, \
+    "erp_paycard_loads must survive the reset (paycards)"
+# Phase 2 module 17: department labor-model config is an admin
+# setting like the staffing config -- a wipe must never erase
+# the ratios an admin entered.
+assert "erp_labor_forecast_config" not in _ERP_RESET_TABLES, \
+    "erp_labor_forecast_config must survive the reset (labor forecast)"
+# Phase 2 module 18: SLA targets are admin config and escalation
+# rows are case history -- a wipe must never erase either.
+assert "erp_hr_sla_config" not in _ERP_RESET_TABLES, \
+    "erp_hr_sla_config must survive the reset (HR SLA)"
+assert "erp_hr_ticket_escalations" not in _ERP_RESET_TABLES, \
+    "erp_hr_ticket_escalations must survive the reset (HR SLA)"
+# Phase 2 module 19: talent pools + members are confidential
+# people-planning records -- a wipe must never erase them.
+assert "erp_talent_pools" not in _ERP_RESET_TABLES, \
+    "erp_talent_pools must survive the reset (talent pools)"
+assert "erp_talent_pool_members" not in _ERP_RESET_TABLES, \
+    "erp_talent_pool_members must survive the reset (talent pools)"
 # HR Wave B: events, roster links and time records are people records
 # like the Wave A tables -- a wipe must never erase them.
 assert "erp_hr_events" not in _ERP_RESET_TABLES, \
@@ -119837,8 +130106,8 @@ def _sched_commitments(conn, dfrom, dto):
     out = []
     dated_emp_days = set()
     for r in conn.execute(
-            "SELECT employee_id, shift_date, start_time, end_time,"
-            " status FROM erp_store_rota_shifts"
+            "SELECT id, employee_id, shift_date, start_time,"
+            " end_time, status FROM erp_store_rota_shifts"
             " WHERE shift_date >= ? AND shift_date <= ?"
             " AND status != 'cancelled' AND employee_id IS NOT NULL",
             (dfrom.isoformat(), dto.isoformat())).fetchall():
@@ -119850,10 +130119,10 @@ def _sched_commitments(conn, dfrom, dto):
         out.append({"employee_id": int(r["employee_id"]),
                     "date": r["shift_date"], "start": start,
                     "end": end, "hours": round((end - start) / 60.0, 2),
-                    "source": "rota"})
+                    "source": "rota", "id": r["id"]})
     for r in conn.execute(
-            "SELECT employee_id, shift_date, start_time, end_time"
-            " FROM erp_published_shifts"
+            "SELECT id, employee_id, shift_date, start_time,"
+            " end_time FROM erp_published_shifts"
             " WHERE shift_date >= ? AND shift_date <= ?"
             " AND status = 'published'",
             (dfrom.isoformat(), dto.isoformat())).fetchall():
@@ -119865,9 +130134,9 @@ def _sched_commitments(conn, dfrom, dto):
         out.append({"employee_id": int(r["employee_id"]),
                     "date": r["shift_date"], "start": start,
                     "end": end, "hours": round((end - start) / 60.0, 2),
-                    "source": "published"})
+                    "source": "published", "id": r["id"]})
     templates = conn.execute(
-        "SELECT employee_id, weekday, start_time, end_time"
+        "SELECT id, employee_id, weekday, start_time, end_time"
         " FROM erp_store_shifts").fetchall()
     if templates:
         day = dfrom
@@ -119886,7 +130155,7 @@ def _sched_commitments(conn, dfrom, dto):
                             "date": day.isoformat(), "start": start,
                             "end": end,
                             "hours": round((end - start) / 60.0, 2),
-                            "source": "template"})
+                            "source": "template", "id": t["id"]})
             day += timedelta(days=1)
     return out
 
@@ -121032,6 +131301,1689 @@ def hr_scheduling_published():
     return jsonify(from_date=dfrom.isoformat(),
                    to_date=dto.isoformat(), shifts=shifts,
                    labor_cost=labor)
+
+
+# ---------- Phase 2 module 2: mobile time capture (SOPs 12.59-12.60) ----------
+# Employees punch in/out (+ meal start/end) from My HR on their own
+# phone/browser; the server stamps the time. Browser geolocation is
+# OPTIONAL: permission denied or no GPS still records the punch with
+# geofence_result='no_location'. Geofences (erp_geofences) start
+# empty -- no site coordinates exist until an admin types them, and
+# a punch with coordinates but no active fence reads 'no_fence'.
+# Outside a fence is FLAG-ONLY, never a hard block: the punch is
+# recorded and flagged, and the manager decides (reject/approve/
+# convert). There is deliberately no hard-block toggle.
+# Duplicate protection: the same punch_type for the same employee
+# within 5 minutes of an existing non-rejected punch is a 409, so a
+# double-tap cannot create two ins. Sequence oddities (out with no
+# in, in with no out) are recorded and listed as exceptions rather
+# than rejected -- a missing punch is a manager fix, not lost time.
+# Convert is the explicit admin action that pairs an in/out (meal
+# punches between them deducted) into the EXISTING store timeclock
+# (erp_store_timeclock); that row feeds payroll only through the
+# existing explicit feed-payrun action. The timeclock needs a real
+# shift template: convert takes an explicit shift_id, or resolves
+# the employee's one shift template at the matched store on that
+# weekday; zero/multiple matches is a 400 naming the fix -- no
+# shift is ever invented. Admin punches (source='admin', labelled)
+# may carry a punched_at for corrections; mobile punches always use
+# server time and any client time is ignored.
+
+_TC_PUNCH_TYPES = ("in", "out", "meal_start", "meal_end")
+_TC_DUP_WINDOW_MIN = 5
+
+
+def _tc_haversine_m(lat1, lng1, lat2, lng2):
+    """Great-circle distance in metres."""
+    import math
+    r = 6371000.0
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp = math.radians(lat2 - lat1)
+    dl = math.radians(lng2 - lng1)
+    a = (math.sin(dp / 2) ** 2
+         + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2)
+    return 2 * r * math.asin(min(1.0, math.sqrt(a)))
+
+
+def _tc_punch_dict(row):
+    d = dict(row)
+    for k in ("lat", "lng", "accuracy_m", "distance_m"):
+        if d.get(k) is not None:
+            d[k] = float(d[k])
+    if d.get("distance_m") is not None:
+        d["distance_m"] = round(d["distance_m"], 1)
+    return d
+
+
+def _tc_punch_row(conn, punch_id):
+    return conn.execute(
+        "SELECT p.*, e.name AS employee_name"
+        " FROM erp_time_punches p"
+        " LEFT JOIN erp_hr_employees e ON e.id = p.employee_id"
+        " WHERE p.id = ?", (punch_id,)).fetchone()
+
+
+def _tc_geofence_dict(row):
+    d = dict(row)
+    d["lat"] = float(d["lat"])
+    d["lng"] = float(d["lng"])
+    d["radius_m"] = float(d["radius_m"])
+    d["active"] = bool(int(d["active"] or 0))
+    return d
+
+
+def _tc_eval_geofence(conn, lat, lng):
+    """(result, fence_row_or_None, distance_m_or_None). Nearest
+    active fence wins; inside iff distance <= its radius. Accuracy
+    is stored on the punch but never widens a fence."""
+    if lat is None or lng is None:
+        return "no_location", None, None
+    fences = conn.execute(
+        "SELECT * FROM erp_geofences WHERE active = 1").fetchall()
+    if not fences:
+        return "no_fence", None, None
+    best, best_d = None, None
+    for f in fences:
+        d = _tc_haversine_m(lat, lng, float(f["lat"]), float(f["lng"]))
+        if best_d is None or d < best_d:
+            best, best_d = f, d
+    result = "inside" if best_d <= float(best["radius_m"]) else "outside"
+    return result, best, best_d
+
+
+def _tc_parse_coords(data):
+    """(lat, lng, accuracy_m, error). Both lat+lng or neither."""
+    lat, lng = data.get("lat"), data.get("lng")
+    if lat in (None, "") and lng in (None, ""):
+        lat = lng = None
+    elif lat in (None, "") or lng in (None, ""):
+        return None, None, None, "lat and lng must be sent together"
+    else:
+        try:
+            lat, lng = float(lat), float(lng)
+        except (TypeError, ValueError):
+            return None, None, None, "lat and lng must be numbers"
+        if not (-90 <= lat <= 90) or not (-180 <= lng <= 180):
+            return None, None, None, "lat/lng out of range"
+    acc = data.get("accuracy_m")
+    if acc in (None, ""):
+        acc = None
+    else:
+        try:
+            acc = float(acc)
+        except (TypeError, ValueError):
+            return None, None, None, "accuracy_m must be a number"
+        if acc < 0:
+            return None, None, None, "accuracy_m cannot be negative"
+    return lat, lng, acc, None
+
+
+def _tc_record_punch(conn, actor, employee_id, data, source,
+                     punched_at=None):
+    """Validate + insert one punch. Returns (row, None) or
+    (None, (response, status)). Caller commits."""
+    punch_type = (data.get("punch_type") or "").strip().lower()
+    if punch_type not in _TC_PUNCH_TYPES:
+        return None, (jsonify(
+            error="punch_type must be in, out, meal_start or meal_end"),
+            400)
+    emp = conn.execute(
+        "SELECT * FROM erp_hr_employees WHERE id = ?",
+        (employee_id,)).fetchone()
+    if not emp:
+        return None, (jsonify(error="employee not found"), 404)
+    if not int(emp["active"] or 0):
+        return None, (jsonify(error="employee is inactive"), 400)
+    lat, lng, acc, cerr = _tc_parse_coords(data)
+    if cerr:
+        return None, (jsonify(error=cerr), 400)
+    note = (data.get("device_note") or "").strip()
+    if len(note) > 500:
+        return None, (jsonify(
+            error="device_note must be 500 characters or fewer"), 400)
+    when = punched_at or datetime.now(timezone.utc)
+    # Duplicate protection: same type within the window either side
+    # (admin back-dated punches included), rejected punches ignored.
+    lo = (when - timedelta(minutes=_TC_DUP_WINDOW_MIN)).isoformat()
+    hi = (when + timedelta(minutes=_TC_DUP_WINDOW_MIN)).isoformat()
+    dup = conn.execute(
+        "SELECT id FROM erp_time_punches WHERE employee_id = ?"
+        " AND punch_type = ? AND status != 'rejected'"
+        " AND punched_at >= ? AND punched_at <= ?",
+        (employee_id, punch_type, lo, hi)).fetchone()
+    if dup:
+        return None, (jsonify(
+            error="duplicate %s punch within %d minutes (punch #%d);"
+                  " wait or ask an admin to fix the earlier punch"
+                  % (punch_type, _TC_DUP_WINDOW_MIN, dup["id"])), 409)
+    result, fence, dist = _tc_eval_geofence(conn, lat, lng)
+    now = datetime.now(timezone.utc).isoformat()
+    cur = conn.execute(
+        "INSERT INTO erp_time_punches (employee_id, punch_type,"
+        " punched_at, lat, lng, accuracy_m, geofence_id,"
+        " geofence_name, store_id, location_id, distance_m,"
+        " geofence_result, device_note, source, status, created_by,"
+        " created_at, updated_by, updated_at)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,"
+        " 'recorded', ?, ?, ?, ?)",
+        (employee_id, punch_type, when.isoformat(), lat, lng, acc,
+         fence["id"] if fence else None,
+         fence["name"] if fence else "",
+         fence["store_id"] if fence else None,
+         fence["location_id"] if fence else None,
+         dist, result, note, source, actor, now, actor, now))
+    _erp_staff_audit(
+        conn, actor, "hr.time_punch", "hr_employee", employee_id,
+        "%s punch #%d (%s, %s%s)" % (
+            punch_type, cur.lastrowid, source, result,
+            ", " + fence["name"] if fence else ""))
+    return _tc_punch_row(conn, cur.lastrowid), None
+
+
+@app.post("/api/erp/hr/time-capture/punch")
+def hr_time_capture_punch():
+    """The caller's OWN punch (My HR). The employee is resolved
+    server-side; a body employee_id naming someone else is 403.
+    Server time only -- any client timestamp is ignored."""
+    actor, err = _require_erp()
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    conn = db()
+    emp, err_resp = _hr_me_resolve(conn)
+    if err_resp:
+        conn.close()
+        return err_resp
+    claimed = data.get("employee_id")
+    if claimed not in (None, ""):
+        try:
+            claimed = int(claimed)
+        except (TypeError, ValueError):
+            conn.close()
+            return jsonify(error="employee_id must be a number"), 400
+        if claimed != int(emp["id"]):
+            conn.close()
+            return jsonify(
+                error="you can only punch for yourself"), 403
+    row, perr = _tc_record_punch(conn, actor, int(emp["id"]), data,
+                                 "mobile")
+    if perr:
+        conn.close()
+        return perr
+    conn.commit()
+    out = _tc_punch_dict(row)
+    conn.close()
+    return jsonify(punch=out), 201
+
+
+@app.post("/api/erp/hr/time-capture/admin-punch")
+def hr_time_capture_admin_punch():
+    """Admin records a punch for anyone (source='admin', labelled
+    in every list). punched_at (ISO) is optional for corrections;
+    default is server now. Same duplicate + geofence rules."""
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    try:
+        employee_id = int(data.get("employee_id"))
+    except (TypeError, ValueError):
+        return jsonify(error="employee_id is required"), 400
+    punched_at = None
+    if data.get("punched_at"):
+        punched_at = _stores_parse_dt(data.get("punched_at"))
+        if punched_at is None:
+            return jsonify(
+                error="punched_at must be an ISO timestamp"), 400
+    conn = db()
+    row, perr = _tc_record_punch(conn, actor, employee_id, data,
+                                 "admin", punched_at)
+    if perr:
+        conn.close()
+        return perr
+    conn.commit()
+    out = _tc_punch_dict(row)
+    conn.close()
+    return jsonify(punch=out), 201
+
+
+def _tc_status_for(conn, employee_id):
+    """Clocked-in / on-meal state from the latest non-rejected
+    in/out and meal punches (converted punches still count: the
+    person did clock in)."""
+    rows = conn.execute(
+        "SELECT * FROM erp_time_punches WHERE employee_id = ?"
+        " AND status != 'rejected'"
+        " ORDER BY punched_at DESC, id DESC LIMIT 50",
+        (employee_id,)).fetchall()
+    clocked_in, since, on_meal, meal_since = False, None, False, None
+    for r in rows:
+        if r["punch_type"] in ("in", "out"):
+            clocked_in = r["punch_type"] == "in"
+            since = r["punched_at"] if clocked_in else None
+            break
+    if clocked_in:
+        for r in rows:
+            if since and r["punched_at"] < since:
+                break
+            if r["punch_type"] in ("meal_start", "meal_end"):
+                on_meal = r["punch_type"] == "meal_start"
+                meal_since = r["punched_at"] if on_meal else None
+                break
+    return {"clocked_in": clocked_in, "clocked_in_since": since,
+            "on_meal": on_meal, "meal_since": meal_since,
+            "last_punch": _tc_punch_dict(rows[0]) if rows else None}
+
+
+@app.get("/api/erp/hr/time-capture/my")
+def hr_time_capture_my():
+    """Own status + today's punches (server UTC date; the UI shows
+    local times). Nobody else's punches are ever returned."""
+    _, err = _require_erp()
+    if err:
+        return err
+    conn = db()
+    emp, err_resp = _hr_me_resolve(conn)
+    if err_resp:
+        conn.close()
+        return err_resp
+    today = datetime.now(timezone.utc).date().isoformat()
+    rows = conn.execute(
+        "SELECT p.*, e.name AS employee_name FROM erp_time_punches p"
+        " LEFT JOIN erp_hr_employees e ON e.id = p.employee_id"
+        " WHERE p.employee_id = ? AND substr(p.punched_at, 1, 10) = ?"
+        " ORDER BY p.punched_at, p.id",
+        (emp["id"], today)).fetchall()
+    status = _tc_status_for(conn, int(emp["id"]))
+    conn.close()
+    return jsonify(employee_id=emp["id"], date=today, status=status,
+                   punches=[_tc_punch_dict(r) for r in rows])
+
+
+@app.get("/api/erp/hr/time-capture/punches")
+def hr_time_capture_punches():
+    """Admin punch list, newest first. Filters: employee_id, from,
+    to (YYYY-MM-DD on punch date), status, geofence_result,
+    punch_type, source."""
+    _, err = _require_erp_admin()
+    if err:
+        return err
+    where, params = [], []
+    emp_q = (request.args.get("employee_id") or "").strip()
+    if emp_q:
+        try:
+            params.append(int(emp_q))
+        except ValueError:
+            return jsonify(error="employee_id must be a number"), 400
+        where.append("p.employee_id = ?")
+    for key, col, op in (("from", "substr(p.punched_at, 1, 10)", ">="),
+                         ("to", "substr(p.punched_at, 1, 10)", "<=")):
+        val = (request.args.get(key) or "").strip()
+        if val:
+            if not _legal_valid_date(val):
+                return jsonify(error="from/to must be YYYY-MM-DD"), 400
+            where.append("%s %s ?" % (col, op))
+            params.append(val)
+    for key, allowed in (
+            ("status", ("recorded", "approved", "rejected",
+                        "converted")),
+            ("geofence_result", ("inside", "outside", "no_fence",
+                                 "no_location")),
+            ("punch_type", _TC_PUNCH_TYPES),
+            ("source", ("mobile", "admin"))):
+        val = (request.args.get(key) or "").strip()
+        if val:
+            if val not in allowed:
+                return jsonify(error="bad %s filter" % key), 400
+            where.append("p.%s = ?" % key)
+            params.append(val)
+    conn = db()
+    rows = conn.execute(
+        "SELECT p.*, e.name AS employee_name FROM erp_time_punches p"
+        " LEFT JOIN erp_hr_employees e ON e.id = p.employee_id"
+        + (" WHERE " + " AND ".join(where) if where else "")
+        + " ORDER BY p.punched_at DESC, p.id DESC LIMIT 500",
+        params).fetchall()
+    conn.close()
+    return jsonify(punches=[_tc_punch_dict(r) for r in rows])
+
+
+def _tc_pairing(conn):
+    """Pair recorded/approved in->out punches per employee in time
+    order. Returns (pairs, unpaired): each pair is a dict with the
+    in/out rows, meal punches between them, and net hours (meal
+    deducted only when both meal punches exist). Unpaired rows are
+    in/out/meal punches no pair consumed, each with a reason --
+    listed honestly, never dropped."""
+    rows = conn.execute(
+        "SELECT p.*, e.name AS employee_name FROM erp_time_punches p"
+        " LEFT JOIN erp_hr_employees e ON e.id = p.employee_id"
+        " WHERE p.status IN ('recorded', 'approved')"
+        " ORDER BY p.employee_id, p.punched_at, p.id").fetchall()
+    by_emp = {}
+    for r in rows:
+        by_emp.setdefault(int(r["employee_id"]), []).append(r)
+    pairs, unpaired = [], []
+    today = datetime.now(timezone.utc).date()
+    for emp_id, lst in by_emp.items():
+        open_in, meals = None, []
+        for r in lst:
+            t = r["punch_type"]
+            if t == "in":
+                if open_in is not None:
+                    unpaired.append((open_in, "missing_out"))
+                    for m in meals:
+                        unpaired.append((m, "unpaired_meal"))
+                open_in, meals = r, []
+            elif t in ("meal_start", "meal_end"):
+                if open_in is None:
+                    unpaired.append((r, "unpaired_meal"))
+                else:
+                    meals.append(r)
+            elif t == "out":
+                if open_in is None:
+                    unpaired.append((r, "out_without_in"))
+                else:
+                    in_dt = _stores_parse_dt(open_in["punched_at"])
+                    out_dt = _stores_parse_dt(r["punched_at"])
+                    meal_min, used_meals = 0.0, []
+                    starts = [m for m in meals
+                              if m["punch_type"] == "meal_start"]
+                    ends = [m for m in meals
+                            if m["punch_type"] == "meal_end"]
+                    if starts and ends:
+                        ms = _stores_parse_dt(starts[0]["punched_at"])
+                        me = _stores_parse_dt(ends[-1]["punched_at"])
+                        if ms and me and me > ms:
+                            meal_min = (me - ms).total_seconds() / 60.0
+                            used_meals = [starts[0], ends[-1]]
+                    for m in meals:
+                        if m not in used_meals:
+                            unpaired.append((m, "unpaired_meal"))
+                    gross = ((out_dt - in_dt).total_seconds() / 3600.0
+                             if in_dt and out_dt else 0.0)
+                    pairs.append({
+                        "employee_id": emp_id,
+                        "employee_name": open_in["employee_name"] or "",
+                        "in_punch": open_in, "out_punch": r,
+                        "meal_punches": used_meals,
+                        "meal_minutes": round(meal_min, 1),
+                        "gross_hours": round(gross, 2),
+                        "net_hours": round(
+                            gross - meal_min / 60.0, 2)})
+                    open_in, meals = None, []
+        if open_in is not None:
+            in_dt = _stores_parse_dt(open_in["punched_at"])
+            reason = "missing_out" if (
+                in_dt and in_dt.date() < today) else "open_in"
+            unpaired.append((open_in, reason))
+            for m in meals:
+                unpaired.append((m, "unpaired_meal"))
+    return pairs, unpaired
+
+
+@app.get("/api/erp/hr/time-capture/exceptions")
+def hr_time_capture_exceptions():
+    """Admin: flagged punches + pairable pairs ready to convert.
+    Exceptions: outside fence, no location, no fence configured,
+    unpaired (out without in / unpaired meal), missing out-punch
+    (in from before today), and currently-open ins."""
+    _, err = _require_erp_admin()
+    if err:
+        return err
+    conn = db()
+    pairs, unpaired = _tc_pairing(conn)
+    flagged = conn.execute(
+        "SELECT p.*, e.name AS employee_name FROM erp_time_punches p"
+        " LEFT JOIN erp_hr_employees e ON e.id = p.employee_id"
+        " WHERE p.status IN ('recorded', 'approved')"
+        " AND p.geofence_result IN ('outside', 'no_location',"
+        " 'no_fence')"
+        " ORDER BY p.punched_at DESC, p.id DESC LIMIT 500").fetchall()
+    conn.close()
+    return jsonify(
+        flagged=[dict(_tc_punch_dict(r),
+                      exception=r["geofence_result"]) for r in flagged],
+        unpaired=[dict(_tc_punch_dict(r), exception=reason)
+                  for r, reason in unpaired],
+        pairs=[{
+            "employee_id": p["employee_id"],
+            "employee_name": p["employee_name"],
+            "in_punch": _tc_punch_dict(p["in_punch"]),
+            "out_punch": _tc_punch_dict(p["out_punch"]),
+            "meal_punch_ids": [int(m["id"])
+                               for m in p["meal_punches"]],
+            "meal_minutes": p["meal_minutes"],
+            "gross_hours": p["gross_hours"],
+            "net_hours": p["net_hours"]} for p in pairs])
+
+
+@app.get("/api/erp/hr/time-capture/shifts")
+def hr_time_capture_shifts():
+    """Admin: one employee's shift templates (convert picker)."""
+    _, err = _require_erp_admin()
+    if err:
+        return err
+    try:
+        employee_id = int(request.args.get("employee_id"))
+    except (TypeError, ValueError):
+        return jsonify(error="employee_id is required"), 400
+    conn = db()
+    rows = conn.execute(
+        "SELECT s.*, st.name AS store_name FROM erp_store_shifts s"
+        " LEFT JOIN erp_stores st ON st.id = s.store_id"
+        " WHERE s.employee_id = ? ORDER BY s.weekday, s.start_time",
+        (employee_id,)).fetchall()
+    conn.close()
+    return jsonify(shifts=[dict(
+        dict(r), weekday_label=_STORE_WEEKDAYS[int(r["weekday"])]
+        if 0 <= int(r["weekday"]) <= 6 else "") for r in rows])
+
+
+def _tc_review(punch_id, new_status):
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    note = (data.get("review_note") or "").strip()
+    if new_status == "rejected" and not note:
+        return jsonify(error="review_note is required to reject a"
+                             " punch -- say what is wrong"), 400
+    if len(note) > 500:
+        return jsonify(error="review_note must be 500 characters"
+                             " or fewer"), 400
+    conn = db()
+    row = _tc_punch_row(conn, punch_id)
+    if not row:
+        conn.close()
+        return jsonify(error="punch not found"), 404
+    if row["status"] not in ("recorded", "approved"):
+        conn.close()
+        return jsonify(error="only a recorded/approved punch can be"
+                             " %s (status: %s)"
+                             % (new_status, row["status"])), 409
+    now = datetime.now(timezone.utc).isoformat()
+    conn.execute(
+        "UPDATE erp_time_punches SET status = ?, review_note = ?,"
+        " reviewed_by = ?, reviewed_at = ?, updated_by = ?,"
+        " updated_at = ? WHERE id = ?",
+        (new_status, note, actor, now, actor, now, punch_id))
+    _erp_staff_audit(
+        conn, actor, "hr.time_punch_" + new_status, "hr_employee",
+        row["employee_id"],
+        "punch #%d %s (%s %s)%s" % (
+            punch_id, new_status, row["punch_type"],
+            row["punched_at"], " -- " + note if note else ""))
+    conn.commit()
+    out = _tc_punch_dict(_tc_punch_row(conn, punch_id))
+    conn.close()
+    return jsonify(punch=out)
+
+
+@app.post("/api/erp/hr/time-capture/punches/<int:punch_id>/approve")
+def hr_time_capture_approve(punch_id):
+    """recorded -> approved (manager accepts the punch, flag and
+    all). Approved punches still need convert to become hours."""
+    return _tc_review(punch_id, "approved")
+
+
+@app.post("/api/erp/hr/time-capture/punches/<int:punch_id>/reject")
+def hr_time_capture_reject(punch_id):
+    """recorded/approved -> rejected, note required. Rejected
+    punches never pair, convert, or block a re-punch."""
+    return _tc_review(punch_id, "rejected")
+
+
+@app.post("/api/erp/hr/time-capture/convert")
+def hr_time_capture_convert():
+    """Explicit admin convert: pair in+out punches into ONE store
+    timeclock row (the existing timecard; meal deducted when both
+    meal punches sit between them). Body: in_punch_id, out_punch_id,
+    optional shift_id. Without shift_id the employee's single shift
+    template at the in-punch's matched store on that weekday is
+    used; zero/multiple is a 400 -- pick a shift, none is invented.
+    Both punches (+ used meal punches) become status='converted'
+    with timecard_id set. Nothing feeds payroll here."""
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    try:
+        in_id = int(data.get("in_punch_id"))
+        out_id = int(data.get("out_punch_id"))
+    except (TypeError, ValueError):
+        return jsonify(error="in_punch_id and out_punch_id are"
+                             " required"), 400
+    conn = db()
+    pairs, _unpaired = _tc_pairing(conn)
+    pair = None
+    for p in pairs:
+        if int(p["in_punch"]["id"]) == in_id \
+                and int(p["out_punch"]["id"]) == out_id:
+            pair = p
+            break
+    if pair is None:
+        conn.close()
+        return jsonify(error="those punches do not form a pairable"
+                             " in/out pair (check exceptions)"), 400
+    if pair["net_hours"] <= 0:
+        conn.close()
+        return jsonify(error="paired punches give no positive net"
+                             " hours; fix the punches first"), 400
+    in_row = pair["in_punch"]
+    shift = None
+    if data.get("shift_id") not in (None, ""):
+        try:
+            shift_id = int(data.get("shift_id"))
+        except (TypeError, ValueError):
+            conn.close()
+            return jsonify(error="shift_id must be a number"), 400
+        shift = conn.execute(
+            "SELECT * FROM erp_store_shifts WHERE id = ?",
+            (shift_id,)).fetchone()
+        if not shift:
+            conn.close()
+            return jsonify(error="shift not found"), 404
+        if int(shift["employee_id"]) != int(pair["employee_id"]):
+            conn.close()
+            return jsonify(error="that shift belongs to another"
+                                 " employee"), 400
+    else:
+        in_dt = _stores_parse_dt(in_row["punched_at"])
+        store_id = in_row["store_id"]
+        cands = []
+        if store_id and in_dt:
+            cands = conn.execute(
+                "SELECT * FROM erp_store_shifts WHERE employee_id = ?"
+                " AND store_id = ? AND weekday = ?",
+                (pair["employee_id"], store_id,
+                 in_dt.weekday())).fetchall()
+        if len(cands) == 1:
+            shift = cands[0]
+        elif len(cands) > 1:
+            conn.close()
+            return jsonify(error="employee has %d shift templates at"
+                                 " that store that weekday; pick one"
+                                 " (shift_id)" % len(cands)), 400
+        else:
+            conn.close()
+            return jsonify(error="no shift template found for this"
+                                 " employee at the matched store that"
+                                 " weekday; pick a shift (shift_id) or"
+                                 " add the shift template in Stores"
+                                 " first -- none is invented"), 400
+    now = datetime.now(timezone.utc).isoformat()
+    cur = conn.execute(
+        "INSERT INTO erp_store_timeclock (shift_id, employee_id,"
+        " clock_in, clock_out, hours, created_by, created_at,"
+        " updated_by, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (shift["id"], pair["employee_id"], in_row["punched_at"],
+         pair["out_punch"]["punched_at"], pair["net_hours"],
+         actor, now, actor, now))
+    timecard_id = cur.lastrowid
+    punch_ids = [in_id, out_id] + [int(m["id"])
+                                   for m in pair["meal_punches"]]
+    for pid in punch_ids:
+        conn.execute(
+            "UPDATE erp_time_punches SET status = 'converted',"
+            " timecard_id = ?, reviewed_by = ?, reviewed_at = ?,"
+            " updated_by = ?, updated_at = ? WHERE id = ?",
+            (timecard_id, actor, now, actor, now, pid))
+    _erp_staff_audit(
+        conn, actor, "hr.time_punch_converted", "hr_employee",
+        pair["employee_id"],
+        "punches %s converted to timeclock #%d (%.2f net h,"
+        " %.0f meal min)" % (
+            ",".join(str(i) for i in punch_ids), timecard_id,
+            pair["net_hours"], pair["meal_minutes"]))
+    conn.commit()
+    tc = _stores_timeclock_row(conn, timecard_id)
+    conn.close()
+    return jsonify(timecard=_stores_timeclock_dict(tc),
+                   net_hours=pair["net_hours"],
+                   meal_minutes=pair["meal_minutes"],
+                   punch_ids=punch_ids), 201
+
+
+def _tc_geofence_fields(conn, data, current=None):
+    """(fields, error). Name + lat/lng/radius required; store /
+    location refs optional but must exist when given."""
+    merged = dict(current) if current else {}
+    for k in ("name", "store_id", "location_id", "lat", "lng",
+              "radius_m", "active", "notes"):
+        if k in data:
+            merged[k] = data[k]
+    name = (merged.get("name") or "").strip()
+    if not name:
+        return None, "name is required"
+    if len(name) > 200:
+        return None, "name must be 200 characters or fewer"
+    lat, lng, _acc, cerr = _tc_parse_coords(merged)
+    if cerr or lat is None:
+        return None, cerr or "lat and lng are required for a geofence"
+    try:
+        radius = float(merged.get("radius_m"))
+    except (TypeError, ValueError):
+        return None, "radius_m is required (metres)"
+    if radius < 1 or radius > 100000:
+        return None, "radius_m must be between 1 and 100000"
+    store_id = merged.get("store_id")
+    if store_id in (None, ""):
+        store_id = None
+    else:
+        try:
+            store_id = int(store_id)
+        except (TypeError, ValueError):
+            return None, "store_id must be a number"
+        if not conn.execute("SELECT id FROM erp_stores WHERE id = ?",
+                            (store_id,)).fetchone():
+            return None, "store not found"
+    location_id = merged.get("location_id")
+    if location_id in (None, ""):
+        location_id = None
+    else:
+        try:
+            location_id = int(location_id)
+        except (TypeError, ValueError):
+            return None, "location_id must be a number"
+        if not conn.execute(
+                "SELECT id FROM erp_locations WHERE id = ?",
+                (location_id,)).fetchone():
+            return None, "location not found"
+    notes = (merged.get("notes") or "").strip()
+    if len(notes) > 1000:
+        return None, "notes must be 1000 characters or fewer"
+    active = merged.get("active", 1)
+    active = 0 if active in (0, False, "0", "false") else 1
+    return {"name": name, "store_id": store_id,
+            "location_id": location_id, "lat": lat, "lng": lng,
+            "radius_m": radius, "active": active, "notes": notes}, None
+
+
+def _tc_geofence_row(conn, fence_id):
+    return conn.execute(
+        "SELECT g.*, st.name AS store_name, loc.name AS location_name"
+        " FROM erp_geofences g"
+        " LEFT JOIN erp_stores st ON st.id = g.store_id"
+        " LEFT JOIN erp_locations loc ON loc.id = g.location_id"
+        " WHERE g.id = ?", (fence_id,)).fetchone()
+
+
+@app.get("/api/erp/hr/time-capture/geofences")
+def hr_time_capture_geofences():
+    """Admin geofence list. Starts empty -- no coordinates are
+    seeded or guessed."""
+    _, err = _require_erp_admin()
+    if err:
+        return err
+    conn = db()
+    rows = conn.execute(
+        "SELECT g.*, st.name AS store_name, loc.name AS location_name"
+        " FROM erp_geofences g"
+        " LEFT JOIN erp_stores st ON st.id = g.store_id"
+        " LEFT JOIN erp_locations loc ON loc.id = g.location_id"
+        " ORDER BY g.active DESC, g.name, g.id").fetchall()
+    conn.close()
+    return jsonify(geofences=[_tc_geofence_dict(r) for r in rows])
+
+
+@app.post("/api/erp/hr/time-capture/geofences")
+def hr_time_capture_geofence_create():
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    conn = db()
+    fields, ferr = _tc_geofence_fields(conn, data)
+    if ferr:
+        conn.close()
+        return jsonify(error=ferr), 400
+    now = datetime.now(timezone.utc).isoformat()
+    cur = conn.execute(
+        "INSERT INTO erp_geofences (name, store_id, location_id, lat,"
+        " lng, radius_m, active, notes, created_by, created_at,"
+        " updated_by, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?,"
+        " ?, ?, ?, ?)",
+        (fields["name"], fields["store_id"], fields["location_id"],
+         fields["lat"], fields["lng"], fields["radius_m"],
+         fields["active"], fields["notes"], actor, now, actor, now))
+    _erp_staff_audit(
+        conn, actor, "hr.geofence_created", "geofence",
+        cur.lastrowid, "geofence %s (%.0f m)" % (
+            fields["name"], fields["radius_m"]))
+    conn.commit()
+    out = _tc_geofence_dict(_tc_geofence_row(conn, cur.lastrowid))
+    conn.close()
+    return jsonify(geofence=out), 201
+
+
+@app.post("/api/erp/hr/time-capture/geofences/<int:fence_id>/update")
+def hr_time_capture_geofence_update(fence_id):
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    conn = db()
+    existing = conn.execute(
+        "SELECT * FROM erp_geofences WHERE id = ?",
+        (fence_id,)).fetchone()
+    if not existing:
+        conn.close()
+        return jsonify(error="geofence not found"), 404
+    fields, ferr = _tc_geofence_fields(conn, data, existing)
+    if ferr:
+        conn.close()
+        return jsonify(error=ferr), 400
+    now = datetime.now(timezone.utc).isoformat()
+    conn.execute(
+        "UPDATE erp_geofences SET name = ?, store_id = ?,"
+        " location_id = ?, lat = ?, lng = ?, radius_m = ?,"
+        " active = ?, notes = ?, updated_by = ?, updated_at = ?"
+        " WHERE id = ?",
+        (fields["name"], fields["store_id"], fields["location_id"],
+         fields["lat"], fields["lng"], fields["radius_m"],
+         fields["active"], fields["notes"], actor, now, fence_id))
+    _erp_staff_audit(
+        conn, actor, "hr.geofence_updated", "geofence", fence_id,
+        "geofence %s updated (%.0f m, %s)" % (
+            fields["name"], fields["radius_m"],
+            "active" if fields["active"] else "inactive"))
+    conn.commit()
+    out = _tc_geofence_dict(_tc_geofence_row(conn, fence_id))
+    conn.close()
+    return jsonify(geofence=out)
+
+
+@app.post("/api/erp/hr/time-capture/geofences/<int:fence_id>/delete")
+def hr_time_capture_geofence_delete(fence_id):
+    """Delete a fence config row. Past punches keep their recorded
+    result, fence name snapshot, and distance."""
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    conn = db()
+    existing = conn.execute(
+        "SELECT * FROM erp_geofences WHERE id = ?",
+        (fence_id,)).fetchone()
+    if not existing:
+        conn.close()
+        return jsonify(error="geofence not found"), 404
+    conn.execute("DELETE FROM erp_geofences WHERE id = ?", (fence_id,))
+    _erp_staff_audit(
+        conn, actor, "hr.geofence_deleted", "geofence", fence_id,
+        "geofence %s deleted" % existing["name"])
+    conn.commit()
+    conn.close()
+    return jsonify(ok=True, deleted_id=fence_id)
+
+
+# ---------- Phase 2 module 3: attendance points (SOPs 12.61-12.62) ----------
+# Advisory points system. The policy starts unset: a type with no
+# points configured is not tracked and detection creates nothing
+# for it. Detection is an explicit admin run (no cron) comparing
+# scheduled shifts -- published shifts (erp_published_shifts),
+# published rota shifts (erp_store_rota_shifts), and weekly store
+# shift templates (erp_store_shifts, expanded per date; a dated
+# shift supersedes a template with the same employee/date/times
+# so a generated rota never double-counts) -- against punches
+# (erp_time_punches, non-rejected, plus store-timeclock in/out
+# rows, de-duplicated against converted punches). Shift times are
+# local (America/Los_Angeles, _LA_TZ); punches are UTC and are
+# converted to local dates/times for comparison. Approved PTO
+# (erp_hr_pto_requests) excuses a scheduled shift. Only shifts
+# that have already ended are judged, so a future or in-progress
+# shift is never flagged. Early-leave points exist in the policy
+# for manual recording; detection deliberately does not auto-flag
+# early leaves (a manager may have sent the person home).
+# Warnings are flags only: crossing a threshold creates no
+# discipline, PIP, or form -- the manager follows the handbook
+# process (HR-10/HR-11/HR-15) and decides.
+
+_ATT_EVENT_TYPES = ("late", "early_leave", "no_show", "missed_punch",
+                    "excused", "other")
+_ATT_POLICY_POINTS = {
+    "late": "late_points",
+    "early_leave": "early_leave_points",
+    "no_show": "no_show_points",
+    "missed_punch": "missed_punch_points",
+}
+_ATT_STATUSES = ("recorded", "excused", "voided")
+
+
+def _att_policy_row(conn):
+    return conn.execute(
+        "SELECT * FROM erp_attendance_policy WHERE id = 1").fetchone()
+
+
+def _att_policy_dict(row):
+    """Policy as the API shows it. No row = everything unset."""
+    if row is None:
+        return {"configured": False, "late_points": None,
+                "early_leave_points": None, "no_show_points": None,
+                "missed_punch_points": None, "grace_minutes": None,
+                "rolling_window_days": None, "thresholds": [],
+                "notes": "", "updated_by": "", "updated_at": ""}
+    try:
+        thresholds = json.loads(row["thresholds_json"] or "[]")
+    except (TypeError, ValueError):
+        thresholds = []
+    if not isinstance(thresholds, list):
+        thresholds = []
+    out = {"configured": True, "thresholds": thresholds,
+           "notes": row["notes"] or "",
+           "updated_by": row["updated_by"] or "",
+           "updated_at": row["updated_at"] or ""}
+    for col in ("late_points", "early_leave_points", "no_show_points",
+                "missed_punch_points"):
+        out[col] = (float(row[col]) if row[col] is not None else None)
+    for col in ("grace_minutes", "rolling_window_days"):
+        out[col] = (int(row[col]) if row[col] is not None else None)
+    return out
+
+
+def _att_event_dict(row):
+    d = dict(row)
+    d["points"] = float(d["points"] or 0)
+    return d
+
+
+def _att_event_row(conn, event_id):
+    return conn.execute(
+        "SELECT ev.*, e.name AS employee_name"
+        " FROM erp_attendance_events ev"
+        " LEFT JOIN erp_hr_employees e ON e.id = ev.employee_id"
+        " WHERE ev.id = ?", (event_id,)).fetchone()
+
+
+def _att_num(value, label, lo, hi):
+    """(float_or_None, error). Blank/None means unset."""
+    if value in (None, ""):
+        return None, None
+    if isinstance(value, bool):
+        return None, "%s must be a number" % label
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None, "%s must be a number" % label
+    if num < lo or num > hi:
+        return None, "%s must be between %s and %s" % (label, lo, hi)
+    return num, None
+
+
+def _att_int(value, label, lo, hi):
+    num, err = _att_num(value, label, lo, hi)
+    if err or num is None:
+        return num, err
+    if num != int(num):
+        return None, "%s must be a whole number" % label
+    return int(num), None
+
+
+@app.get("/api/erp/hr/attendance/policy")
+def hr_attendance_policy_get():
+    _, err = _require_erp_admin()
+    if err:
+        return err
+    conn = db()
+    policy = _att_policy_dict(_att_policy_row(conn))
+    conn.close()
+    return jsonify(policy=policy)
+
+
+@app.post("/api/erp/hr/attendance/policy")
+def hr_attendance_policy_save():
+    """Save the single-row policy. Blank points = not tracked.
+    Partial saves merge over the current row (or unset)."""
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    conn = db()
+    current = _att_policy_dict(_att_policy_row(conn))
+    fields = {}
+    for col in ("late_points", "early_leave_points", "no_show_points",
+                "missed_punch_points"):
+        if col in data:
+            val, verr = _att_num(data.get(col), col, 0, 100)
+            if verr:
+                conn.close()
+                return jsonify(error=verr), 400
+            fields[col] = val
+        else:
+            fields[col] = current[col]
+    for col, hi in (("grace_minutes", 240),
+                    ("rolling_window_days", 1095)):
+        if col in data:
+            val, verr = _att_int(data.get(col), col, 0 if
+                                 col == "grace_minutes" else 1, hi)
+            if verr:
+                conn.close()
+                return jsonify(error=verr), 400
+            fields[col] = val
+        else:
+            fields[col] = current[col]
+    if "thresholds" in data:
+        raw = data.get("thresholds")
+        if raw in (None, ""):
+            raw = []
+        if not isinstance(raw, list) or len(raw) > 20:
+            conn.close()
+            return jsonify(
+                error="thresholds must be a list of at most 20"
+                      " {points, label} entries"), 400
+        thresholds, seen_pts = [], set()
+        for entry in raw:
+            if not isinstance(entry, dict):
+                conn.close()
+                return jsonify(
+                    error="each threshold needs points and a label"), 400
+            pts, perr = _att_num(entry.get("points"),
+                                 "threshold points", 0, 1000)
+            label = (entry.get("label") or "").strip()
+            if perr or pts is None or pts <= 0:
+                conn.close()
+                return jsonify(
+                    error="threshold points must be above 0"), 400
+            if not label or len(label) > 80:
+                conn.close()
+                return jsonify(
+                    error="threshold label is required"
+                          " (80 characters or fewer)"), 400
+            if pts in seen_pts:
+                conn.close()
+                return jsonify(
+                    error="two thresholds share %s points" % pts), 400
+            seen_pts.add(pts)
+            thresholds.append({"points": pts, "label": label})
+        thresholds.sort(key=lambda t: t["points"])
+    else:
+        thresholds = current["thresholds"]
+    if "notes" in data:
+        notes = (data.get("notes") or "").strip()
+        if len(notes) > 2000:
+            conn.close()
+            return jsonify(
+                error="notes must be 2000 characters or fewer"), 400
+    else:
+        notes = current["notes"]
+    now = datetime.now(timezone.utc).isoformat()
+    conn.execute(
+        "INSERT INTO erp_attendance_policy (id, late_points,"
+        " early_leave_points, no_show_points, missed_punch_points,"
+        " grace_minutes, rolling_window_days, thresholds_json, notes,"
+        " created_by, created_at, updated_by, updated_at)"
+        " VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        " ON CONFLICT(id) DO UPDATE SET late_points = excluded.late_points,"
+        " early_leave_points = excluded.early_leave_points,"
+        " no_show_points = excluded.no_show_points,"
+        " missed_punch_points = excluded.missed_punch_points,"
+        " grace_minutes = excluded.grace_minutes,"
+        " rolling_window_days = excluded.rolling_window_days,"
+        " thresholds_json = excluded.thresholds_json,"
+        " notes = excluded.notes, updated_by = excluded.updated_by,"
+        " updated_at = excluded.updated_at",
+        (fields["late_points"], fields["early_leave_points"],
+         fields["no_show_points"], fields["missed_punch_points"],
+         fields["grace_minutes"], fields["rolling_window_days"],
+         json.dumps(thresholds), notes, actor, now, actor, now))
+    _erp_staff_audit(
+        conn, actor, "hr.attendance_policy_saved", "attendance_policy",
+        1, "attendance policy saved (late=%s early=%s no-show=%s"
+           " missed=%s grace=%s window=%s thresholds=%d)" % (
+               fields["late_points"], fields["early_leave_points"],
+               fields["no_show_points"], fields["missed_punch_points"],
+               fields["grace_minutes"], fields["rolling_window_days"],
+               len(thresholds)))
+    conn.commit()
+    policy = _att_policy_dict(_att_policy_row(conn))
+    conn.close()
+    return jsonify(policy=policy)
+
+
+def _att_level(thresholds, total):
+    """(current level dict or None, next threshold or None)."""
+    level, nxt = None, None
+    for t in sorted(thresholds or [], key=lambda x: x["points"]):
+        if total >= t["points"]:
+            level = t
+        elif nxt is None:
+            nxt = t
+    return level, nxt
+
+
+def _att_summary(conn, as_of, employee_id=None):
+    """Per-employee rolling totals + trend. Only status='recorded'
+    events count points; excused/voided are counted separately."""
+    policy = _att_policy_dict(_att_policy_row(conn))
+    window_days = policy["rolling_window_days"]
+    if window_days:
+        from_date = as_of - timedelta(days=window_days - 1)
+        window = {"days": window_days,
+                  "from_date": from_date.isoformat(),
+                  "to_date": as_of.isoformat(),
+                  "label": "last %d days (%s to %s)" % (
+                      window_days, from_date.isoformat(),
+                      as_of.isoformat())}
+    else:
+        from_date = None
+        window = {"days": None, "from_date": None,
+                  "to_date": as_of.isoformat(),
+                  "label": "all time (no rolling window set)"}
+    # Trend: last 12 calendar months ending with as_of's month.
+    trend_start = date(as_of.year, as_of.month, 1)
+    for _ in range(11):
+        trend_start = (trend_start - timedelta(days=1)).replace(day=1)
+    if employee_id is not None:
+        emps = conn.execute(
+            "SELECT * FROM erp_hr_employees WHERE id = ?",
+            (employee_id,)).fetchall()
+    else:
+        emps = conn.execute(
+            "SELECT * FROM erp_hr_employees"
+            " WHERE active = 1 OR id IN (SELECT DISTINCT employee_id"
+            " FROM erp_attendance_events)"
+            " ORDER BY name").fetchall()
+    out_emps = []
+    agg_trend = {}
+    for emp in emps:
+        rows = conn.execute(
+            "SELECT * FROM erp_attendance_events"
+            " WHERE employee_id = ? ORDER BY event_date, id",
+            (emp["id"],)).fetchall()
+        total = all_time = 0.0
+        counts = {"recorded": 0, "excused": 0, "voided": 0}
+        by_type = {}
+        trend = {}
+        for r in rows:
+            ev_date = r["event_date"]
+            if r["status"] == "recorded":
+                all_time += float(r["points"] or 0)
+                if (from_date is None
+                        or from_date.isoformat() <= ev_date
+                        <= as_of.isoformat()):
+                    total += float(r["points"] or 0)
+                    counts["recorded"] += 1
+                    by_type[r["event_type"]] = \
+                        by_type.get(r["event_type"], 0) + 1
+                if trend_start.isoformat() <= ev_date \
+                        <= as_of.isoformat():
+                    month = ev_date[:7]
+                    slot = trend.setdefault(
+                        month, {"month": month, "points": 0.0,
+                                "events": 0})
+                    slot["points"] += float(r["points"] or 0)
+                    slot["events"] += 1
+                    agg = agg_trend.setdefault(
+                        month, {"month": month, "points": 0.0,
+                                "events": 0})
+                    agg["points"] += float(r["points"] or 0)
+                    agg["events"] += 1
+            elif r["status"] in counts:
+                if (from_date is None
+                        or from_date.isoformat() <= ev_date
+                        <= as_of.isoformat()):
+                    counts[r["status"]] += 1
+        total = round(total, 2)
+        level, nxt = _att_level(policy["thresholds"], total)
+        out_emps.append({
+            "employee_id": emp["id"], "employee_name": emp["name"],
+            "active": bool(int(emp["active"] or 0)),
+            "total_points": total,
+            "all_time_points": round(all_time, 2),
+            "event_counts": counts, "by_type": by_type,
+            "level": level, "next_threshold": nxt,
+            "trend_by_month": [trend[m] for m in sorted(trend)],
+        })
+    out_emps.sort(key=lambda e: (-e["total_points"],
+                                 e["employee_name"].lower()))
+    return {"policy": policy, "window": window,
+            "as_of": as_of.isoformat(), "employees": out_emps,
+            "trend_by_month": [agg_trend[m] for m in sorted(agg_trend)]}
+
+
+def _att_as_of():
+    """(date, error_response). ?as_of=YYYY-MM-DD, default today
+    in America/Los_Angeles (shift times are local)."""
+    raw = (request.args.get("as_of") or "").strip()
+    if not raw:
+        return datetime.now(_LA_TZ).date(), None
+    if not _legal_valid_date(raw):
+        return None, (jsonify(error="as_of must be YYYY-MM-DD"), 400)
+    return datetime.strptime(raw, "%Y-%m-%d").date(), None
+
+
+@app.get("/api/erp/hr/attendance/summary")
+def hr_attendance_summary():
+    _, err = _require_erp_admin()
+    if err:
+        return err
+    as_of, aerr = _att_as_of()
+    if aerr:
+        return aerr
+    conn = db()
+    out = _att_summary(conn, as_of)
+    conn.close()
+    return jsonify(out)
+
+
+@app.get("/api/erp/hr/attendance/my")
+def hr_attendance_my():
+    """Own points only (My HR, read-only)."""
+    _, err = _require_erp()
+    if err:
+        return err
+    as_of, aerr = _att_as_of()
+    if aerr:
+        return aerr
+    conn = db()
+    emp, err_resp = _hr_me_resolve(conn)
+    if err_resp:
+        conn.close()
+        return err_resp
+    summary = _att_summary(conn, as_of, employee_id=int(emp["id"]))
+    rows = conn.execute(
+        "SELECT ev.*, e.name AS employee_name"
+        " FROM erp_attendance_events ev"
+        " LEFT JOIN erp_hr_employees e ON e.id = ev.employee_id"
+        " WHERE ev.employee_id = ?"
+        " ORDER BY ev.event_date DESC, ev.id DESC LIMIT 100",
+        (emp["id"],)).fetchall()
+    conn.close()
+    mine = summary["employees"][0] if summary["employees"] else None
+    return jsonify(employee_id=emp["id"], policy=summary["policy"],
+                   window=summary["window"], as_of=summary["as_of"],
+                   summary=mine,
+                   events=[_att_event_dict(r) for r in rows])
+
+
+@app.get("/api/erp/hr/attendance/events")
+def hr_attendance_events_list():
+    _, err = _require_erp_admin()
+    if err:
+        return err
+    where, params = [], []
+    emp_q = (request.args.get("employee_id") or "").strip()
+    if emp_q:
+        try:
+            params.append(int(emp_q))
+        except ValueError:
+            return jsonify(error="employee_id must be a number"), 400
+        where.append("ev.employee_id = ?")
+    for key, allowed in (("status", _ATT_STATUSES),
+                         ("event_type", _ATT_EVENT_TYPES),
+                         ("source", ("manual", "auto_detected"))):
+        val = (request.args.get(key) or "").strip()
+        if val:
+            if val not in allowed:
+                return jsonify(error="bad %s filter" % key), 400
+            where.append("ev.%s = ?" % key)
+            params.append(val)
+    for key, op in (("from", ">="), ("to", "<=")):
+        val = (request.args.get(key) or "").strip()
+        if val:
+            if not _legal_valid_date(val):
+                return jsonify(error="from/to must be YYYY-MM-DD"), 400
+            where.append("ev.event_date %s ?" % op)
+            params.append(val)
+    conn = db()
+    rows = conn.execute(
+        "SELECT ev.*, e.name AS employee_name"
+        " FROM erp_attendance_events ev"
+        " LEFT JOIN erp_hr_employees e ON e.id = ev.employee_id"
+        + (" WHERE " + " AND ".join(where) if where else "")
+        + " ORDER BY ev.event_date DESC, ev.id DESC LIMIT 500",
+        params).fetchall()
+    conn.close()
+    return jsonify(events=[_att_event_dict(r) for r in rows])
+
+
+@app.post("/api/erp/hr/attendance/events")
+def hr_attendance_event_create():
+    """Manual event. Points snapshot: the typed points, else the
+    policy value for the type; excused/other default to 0. A type
+    with no policy points and no typed points is a 400 -- the ERP
+    never invents a points value."""
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    try:
+        employee_id = int(data.get("employee_id"))
+    except (TypeError, ValueError):
+        return jsonify(error="employee_id is required"), 400
+    event_date = (data.get("event_date") or "").strip()
+    if not event_date or not _legal_valid_date(event_date):
+        return jsonify(error="event_date must be YYYY-MM-DD"), 400
+    event_type = (data.get("event_type") or "").strip().lower()
+    if event_type not in _ATT_EVENT_TYPES:
+        return jsonify(error="event_type must be one of %s"
+                             % ", ".join(_ATT_EVENT_TYPES)), 400
+    notes = (data.get("notes") or "").strip()
+    if len(notes) > 2000:
+        return jsonify(
+            error="notes must be 2000 characters or fewer"), 400
+    points, perr = _att_num(data.get("points"), "points", 0, 100)
+    if perr:
+        return jsonify(error=perr), 400
+    conn = db()
+    emp = conn.execute("SELECT * FROM erp_hr_employees WHERE id = ?",
+                       (employee_id,)).fetchone()
+    if not emp:
+        conn.close()
+        return jsonify(error="employee not found"), 404
+    if points is None:
+        policy = _att_policy_dict(_att_policy_row(conn))
+        col = _ATT_POLICY_POINTS.get(event_type)
+        if col and policy[col] is not None:
+            points = policy[col]
+        elif event_type in ("excused", "other"):
+            points = 0.0
+        else:
+            conn.close()
+            return jsonify(
+                error="no points are configured for %s; type the"
+                      " points or set them in the attendance policy"
+                      % event_type), 400
+    status = "excused" if event_type == "excused" else "recorded"
+    now = datetime.now(timezone.utc).isoformat()
+    cur = conn.execute(
+        "INSERT INTO erp_attendance_events (employee_id, event_date,"
+        " event_type, points, source, punch_id, shift_ref, status,"
+        " notes, recorded_by, created_by, created_at, updated_by,"
+        " updated_at) VALUES (?, ?, ?, ?, 'manual', NULL, '', ?, ?,"
+        " ?, ?, ?, ?, ?)",
+        (employee_id, event_date, event_type, points, status, notes,
+         actor, actor, now, actor, now))
+    _erp_staff_audit(
+        conn, actor, "hr.attendance_event_recorded", "hr_employee",
+        employee_id,
+        "attendance %s on %s for %s: %s points (manual, %s)" % (
+            event_type, event_date, emp["name"], points, status))
+    conn.commit()
+    out = _att_event_dict(_att_event_row(conn, cur.lastrowid))
+    conn.close()
+    return jsonify(event=out), 201
+
+
+def _att_transition(event_id, new_status):
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    note = (data.get("notes") or "").strip()
+    if len(note) > 2000:
+        return jsonify(
+            error="notes must be 2000 characters or fewer"), 400
+    conn = db()
+    row = _att_event_row(conn, event_id)
+    if not row:
+        conn.close()
+        return jsonify(error="attendance event not found"), 404
+    if row["status"] != "recorded":
+        conn.close()
+        return jsonify(
+            error="event is already %s; only a recorded event can"
+                  " be %s" % (row["status"], new_status)), 409
+    notes = row["notes"] or ""
+    if note:
+        notes = (notes + "\n" if notes else "") + "%s: %s" % (
+            new_status, note)
+    now = datetime.now(timezone.utc).isoformat()
+    conn.execute(
+        "UPDATE erp_attendance_events SET status = ?, notes = ?,"
+        " updated_by = ?, updated_at = ? WHERE id = ?",
+        (new_status, notes, actor, now, event_id))
+    _erp_staff_audit(
+        conn, actor, "hr.attendance_event_" + new_status, "hr_employee",
+        row["employee_id"],
+        "attendance %s on %s for %s %s (%s points no longer count)%s"
+        % (row["event_type"], row["event_date"],
+           row["employee_name"] or row["employee_id"], new_status,
+           float(row["points"] or 0),
+           ": " + note if note else ""))
+    conn.commit()
+    out = _att_event_dict(_att_event_row(conn, event_id))
+    conn.close()
+    return jsonify(event=out)
+
+
+@app.post("/api/erp/hr/attendance/events/<int:event_id>/excuse")
+def hr_attendance_event_excuse(event_id):
+    return _att_transition(event_id, "excused")
+
+
+@app.post("/api/erp/hr/attendance/events/<int:event_id>/void")
+def hr_attendance_event_void(event_id):
+    return _att_transition(event_id, "voided")
+
+
+def _att_local_dt(day, hhmm):
+    """Local (America/Los_Angeles) aware datetime for a shift time,
+    or None when the HH:MM is malformed."""
+    mins = _stores_time_minutes(hhmm)
+    if mins is None:
+        return None
+    return datetime(day.year, day.month, day.day, mins // 60,
+                    mins % 60, tzinfo=_LA_TZ)
+
+
+def _att_scheduled_shifts(conn, from_date, to_date):
+    """Deduped scheduled shifts in range. Dated shifts (published,
+    then rota) supersede a weekly template with the same employee,
+    date, and start/end times."""
+    shifts = {}
+    rows = conn.execute(
+        "SELECT * FROM erp_published_shifts"
+        " WHERE status = 'published' AND shift_date >= ?"
+        " AND shift_date <= ?",
+        (from_date.isoformat(), to_date.isoformat())).fetchall()
+    for r in rows:
+        key = (r["employee_id"], r["shift_date"], r["start_time"],
+               r["end_time"])
+        shifts[key] = {"employee_id": r["employee_id"],
+                       "shift_date": r["shift_date"],
+                       "start_time": r["start_time"],
+                       "end_time": r["end_time"],
+                       "shift_ref": "published:%d" % r["id"],
+                       "source_label": "published shift"}
+    rows = conn.execute(
+        "SELECT * FROM erp_store_rota_shifts"
+        " WHERE status = 'published' AND employee_id IS NOT NULL"
+        " AND shift_date >= ? AND shift_date <= ?",
+        (from_date.isoformat(), to_date.isoformat())).fetchall()
+    for r in rows:
+        key = (r["employee_id"], r["shift_date"], r["start_time"],
+               r["end_time"])
+        shifts.setdefault(key, {
+            "employee_id": r["employee_id"],
+            "shift_date": r["shift_date"],
+            "start_time": r["start_time"], "end_time": r["end_time"],
+            "shift_ref": "rota:%d" % r["id"],
+            "source_label": "rota shift"})
+    templates = conn.execute(
+        "SELECT * FROM erp_store_shifts").fetchall()
+    day = from_date
+    while day <= to_date:
+        for t in templates:
+            if int(t["weekday"]) != day.weekday():
+                continue
+            key = (t["employee_id"], day.isoformat(),
+                   t["start_time"], t["end_time"])
+            shifts.setdefault(key, {
+                "employee_id": t["employee_id"],
+                "shift_date": day.isoformat(),
+                "start_time": t["start_time"],
+                "end_time": t["end_time"],
+                "shift_ref": "template:%d:%s" % (t["id"],
+                                                day.isoformat()),
+                "source_label": "weekly shift template"})
+        day += timedelta(days=1)
+    # Inactive employees are not judged: a departed person's stale
+    # template must not keep generating no-shows.
+    active = {r["id"] for r in conn.execute(
+        "SELECT id FROM erp_hr_employees WHERE active = 1")}
+    return sorted(
+        (sh for sh in shifts.values()
+         if sh["employee_id"] in active),
+        key=lambda s: (s["shift_date"], s["start_time"],
+                       s["employee_id"]))
+
+
+def _att_punches(conn, from_date, to_date):
+    """employee_id -> [{kind, dt (UTC aware), punch_id, local_date}]
+    from time punches + store timeclock, de-duplicated so a
+    converted punch and its timeclock row count once."""
+    lo = (from_date - timedelta(days=2)).isoformat()
+    hi = (to_date + timedelta(days=2)).isoformat()
+    by_emp = {}
+
+    def add(emp_id, kind, dt, punch_id):
+        if dt is None:
+            return
+        by_emp.setdefault(int(emp_id), []).append({
+            "kind": kind, "dt": dt, "punch_id": punch_id,
+            "local_date": dt.astimezone(_LA_TZ).date().isoformat()})
+
+    for r in conn.execute(
+            "SELECT * FROM erp_time_punches"
+            " WHERE status != 'rejected'"
+            " AND punch_type IN ('in', 'out')"
+            " AND substr(punched_at, 1, 10) >= ?"
+            " AND substr(punched_at, 1, 10) <= ?", (lo, hi)):
+        add(r["employee_id"], r["punch_type"],
+            _stores_parse_dt(r["punched_at"]), r["id"])
+    for r in conn.execute(
+            "SELECT * FROM erp_store_timeclock"
+            " WHERE substr(clock_in, 1, 10) >= ?"
+            " AND substr(clock_in, 1, 10) <= ?", (lo, hi)):
+        for kind, raw in (("in", r["clock_in"]),
+                          ("out", r["clock_out"])):
+            dt = _stores_parse_dt(raw) if raw else None
+            if dt is None:
+                continue
+            dup = any(p["kind"] == kind and p["punch_id"] is not None
+                      and abs((p["dt"] - dt).total_seconds()) <= 120
+                      for p in by_emp.get(int(r["employee_id"]), []))
+            if not dup:
+                add(r["employee_id"], kind, dt, None)
+    for lst in by_emp.values():
+        lst.sort(key=lambda p: p["dt"])
+    return by_emp
+
+
+@app.post("/api/erp/hr/attendance/detect")
+def hr_attendance_detect():
+    """Explicit admin detection run over a date range (no cron).
+    Creates auto_detected events only for types with points
+    configured; re-running the same range creates nothing twice.
+    Advisory: points and flags only, never discipline."""
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    from_raw = (data.get("from_date") or data.get("start_date")
+                or "").strip()
+    to_raw = (data.get("to_date") or data.get("end_date")
+              or "").strip()
+    if not from_raw or not _legal_valid_date(from_raw) \
+            or not to_raw or not _legal_valid_date(to_raw):
+        return jsonify(
+            error="from_date and to_date must be YYYY-MM-DD"), 400
+    from_date = datetime.strptime(from_raw, "%Y-%m-%d").date()
+    to_date = datetime.strptime(to_raw, "%Y-%m-%d").date()
+    if to_date < from_date:
+        return jsonify(error="to_date is before from_date"), 400
+    if (to_date - from_date).days > 92:
+        return jsonify(
+            error="detection range is at most 93 days; run it in"
+                  " smaller pieces"), 400
+    conn = db()
+    policy = _att_policy_dict(_att_policy_row(conn))
+    grace = policy["grace_minutes"] or 0
+    points_for = {t: policy[col]
+                  for t, col in _ATT_POLICY_POINTS.items()}
+    now_utc = datetime.now(timezone.utc)
+    today_local = now_utc.astimezone(_LA_TZ).date()
+    shifts = _att_scheduled_shifts(conn, from_date, to_date)
+    punches = _att_punches(conn, from_date, to_date)
+    # Approved PTO excuses a scheduled shift outright.
+    pto_days = set()
+    for r in conn.execute(
+            "SELECT employee_id, start_date, end_date"
+            " FROM erp_hr_pto_requests WHERE status = 'approved'"
+            " AND start_date <= ? AND end_date >= ?",
+            (to_raw, from_raw)):
+        try:
+            start = max(from_date, datetime.strptime(
+                r["start_date"], "%Y-%m-%d").date())
+            end = min(to_date, datetime.strptime(
+                r["end_date"], "%Y-%m-%d").date())
+        except (TypeError, ValueError):
+            continue
+        day = start
+        while day <= end:
+            pto_days.add((int(r["employee_id"]), day.isoformat()))
+            day += timedelta(days=1)
+    created, skipped = [], {"dedupe": 0, "pto": 0, "not_ended": 0,
+                            "not_configured": {}}
+    emp_names = {r["id"]: r["name"] for r in conn.execute(
+        "SELECT id, name FROM erp_hr_employees")}
+
+    def record(emp_id, event_date, event_type, punch_id, shift_ref,
+               detail):
+        """Create one auto event unless unconfigured or a duplicate.
+        Dedupe: same employee/date/type with the same shift_ref,
+        the same punch, or an existing manual event that day (a
+        manager already recorded it -- never double the points)."""
+        pts = points_for.get(event_type)
+        if pts is None:
+            skipped["not_configured"][event_type] = \
+                skipped["not_configured"].get(event_type, 0) + 1
+            return
+        dup = conn.execute(
+            "SELECT id FROM erp_attendance_events"
+            " WHERE employee_id = ? AND event_date = ?"
+            " AND event_type = ?"
+            " AND ((shift_ref != '' AND shift_ref = ?)"
+            "      OR (? IS NOT NULL AND punch_id = ?)"
+            "      OR source = 'manual')",
+            (emp_id, event_date, event_type, shift_ref,
+             punch_id, punch_id)).fetchone()
+        if dup:
+            skipped["dedupe"] += 1
+            return
+        now = datetime.now(timezone.utc).isoformat()
+        cur = conn.execute(
+            "INSERT INTO erp_attendance_events (employee_id,"
+            " event_date, event_type, points, source, punch_id,"
+            " shift_ref, status, notes, recorded_by, created_by,"
+            " created_at, updated_by, updated_at) VALUES (?, ?, ?,"
+            " ?, 'auto_detected', ?, ?, 'recorded', ?, ?, ?, ?, ?, ?)",
+            (emp_id, event_date, event_type, pts, punch_id,
+             shift_ref, detail, actor, actor, now, actor, now))
+        _erp_staff_audit(
+            conn, actor, "hr.attendance_event_detected", "hr_employee",
+            emp_id, "attendance %s on %s for %s: %s points"
+                    " (auto-detected; %s)" % (
+                        event_type, event_date,
+                        emp_names.get(emp_id, emp_id), pts, detail))
+        created.append(_att_event_dict(
+            _att_event_row(conn, cur.lastrowid)))
+
+    missed_punch_ids = set()
+    for shift in shifts:
+        emp_id = int(shift["employee_id"])
+        day = datetime.strptime(shift["shift_date"],
+                                "%Y-%m-%d").date()
+        start_local = _att_local_dt(day, shift["start_time"])
+        end_local = _att_local_dt(day, shift["end_time"])
+        if start_local is None or end_local is None:
+            continue
+        if end_local <= start_local:
+            end_local += timedelta(days=1)  # overnight shift
+        if end_local.astimezone(timezone.utc) > now_utc:
+            skipped["not_ended"] += 1
+            continue
+        if (emp_id, shift["shift_date"]) in pto_days:
+            skipped["pto"] += 1
+            continue
+        day_punches = [p for p in punches.get(emp_id, [])
+                       if p["local_date"] == shift["shift_date"]]
+        ins = [p for p in day_punches if p["kind"] == "in"]
+        outs = [p for p in day_punches if p["kind"] == "out"]
+        label = "%s %s-%s (%s)" % (shift["shift_date"],
+                                   shift["start_time"],
+                                   shift["end_time"],
+                                   shift["source_label"])
+        if not ins and not outs:
+            record(emp_id, shift["shift_date"], "no_show", None,
+                   shift["shift_ref"],
+                   "scheduled %s, no punches, no approved PTO"
+                   % label)
+            continue
+        # The in-punch for this shift: earliest in from 4h before
+        # start to 4h after end (an earlier punch belongs to an
+        # earlier shift).
+        window_ins = [
+            p for p in ins
+            if start_local - timedelta(hours=4)
+            <= p["dt"].astimezone(_LA_TZ)
+            <= end_local + timedelta(hours=4)]
+        if not window_ins:
+            continue
+        first_in = window_ins[0]
+        in_local = first_in["dt"].astimezone(_LA_TZ)
+        if in_local > start_local + timedelta(minutes=grace):
+            late_min = int((in_local - start_local).total_seconds()
+                           // 60)
+            record(emp_id, shift["shift_date"], "late",
+                   first_in["punch_id"], shift["shift_ref"],
+                   "scheduled %s, clocked in %s (%d min late,"
+                   " grace %d min)" % (
+                       label, in_local.strftime("%H:%M"), late_min,
+                       grace))
+        has_out = any(first_in["dt"] < p["dt"]
+                      <= first_in["dt"] + timedelta(hours=24)
+                      for p in punches.get(emp_id, [])
+                      if p["kind"] == "out")
+        if not has_out:
+            if first_in["punch_id"] is not None:
+                missed_punch_ids.add(first_in["punch_id"])
+            record(emp_id, shift["shift_date"], "missed_punch",
+                   first_in["punch_id"], shift["shift_ref"],
+                   "scheduled %s, clocked in %s with no clock-out"
+                   % (label, in_local.strftime("%H:%M")))
+    # Missed punches with no scheduled shift: an in-punch from
+    # before today with no out within 24h. Today's open ins are
+    # never flagged (the person may still be working).
+    active_ids = {r["id"] for r in conn.execute(
+        "SELECT id FROM erp_hr_employees WHERE active = 1")}
+    for emp_id, lst in punches.items():
+        if emp_id not in active_ids:
+            continue
+        for p in lst:
+            if p["kind"] != "in" or p["punch_id"] is None:
+                continue
+            if p["punch_id"] in missed_punch_ids:
+                continue
+            if not (from_raw <= p["local_date"] <= to_raw):
+                continue
+            if p["local_date"] >= today_local.isoformat():
+                continue
+            if (emp_id, p["local_date"]) in pto_days:
+                continue
+            has_out = any(p["dt"] < q["dt"]
+                          <= p["dt"] + timedelta(hours=24)
+                          for q in lst if q["kind"] == "out")
+            if not has_out:
+                record(emp_id, p["local_date"], "missed_punch",
+                       p["punch_id"], "",
+                       "clocked in %s with no clock-out"
+                       " (no scheduled shift found)"
+                       % p["dt"].astimezone(_LA_TZ).strftime(
+                           "%Y-%m-%d %H:%M"))
+    _erp_staff_audit(
+        conn, actor, "hr.attendance_detect_run", "attendance_policy",
+        1, "attendance detection %s..%s: %d shifts scanned, %d events"
+           " created, %d deduped, %d PTO-excused, %d not ended,"
+           " not-configured %s" % (
+               from_raw, to_raw, len(shifts), len(created),
+               skipped["dedupe"], skipped["pto"],
+               skipped["not_ended"], skipped["not_configured"]))
+    conn.commit()
+    conn.close()
+    return jsonify(
+        from_date=from_raw, to_date=to_raw,
+        policy_configured=policy["configured"],
+        grace_minutes_used=grace,
+        grace_note=("grace is not set in the policy; treated as"
+                    " 0 minutes" if policy["grace_minutes"] is None
+                    else ""),
+        shifts_scanned=len(shifts), created=len(created),
+        created_events=created, skipped=skipped,
+        note="Advisory only: points and threshold flags for the"
+             " manager. No discipline, PIP, or form was created.")
+
 
 
 # ---------- Tier 1 module 5: S&OP monthly plan ----------
@@ -129350,6 +141302,8612 @@ def erp_qb_receipt_push(summary_id):
         return jsonify(error="already pushed to QuickBooks"), 409
     conn.close()
     return jsonify({"ok": True, "qb_sales_receipt_id": str(receipt["Id"])}), 201
+
+# ---------- Phase 2 module 4: benefits open enrollment (SOPs 12.63-12.64) ----------
+# The employee election workflow on top of the existing benefits
+# administration (SOP 12.23): plans (erp_hr_benefit_plans) and
+# enrollment windows (erp_hr_enrollment_windows, extended with
+# plan_year / effective_date / notes) are reused, never duplicated.
+# An election is one row per window + employee + plan type
+# (erp_benefits_elections): the employee saves a draft or submits
+# from My HR while a window is open, an admin approves or declines,
+# and waiving coverage is an explicit election (coverage_tier
+# 'waived', with or without a specific plan). Approving writes the
+# existing tracking register (erp_hr_benefits) so the per-employee
+# Benefits view stays the record of coverage; declining an approved
+# election flips that row to declined. Nothing here talks to a
+# carrier: the carrier export is a preparation file for the admin
+# to send by hand, labelled as such, and nothing posts to the
+# ledger or payroll (pay runs have no benefit-deduction hook, so an
+# approved election does not change anyone's pay). Costs snapshot
+# the plan's admin-entered employee share; NULL stays NULL.
+# Dependents (erp_employee_dependents) are managed by the employee
+# (own only) or an admin (any). Date of birth is sensitive:
+# admin/self reads only, Poppy-excluded, and the only export that
+# carries it is the admin carrier-feed preparation file.
+
+_BEN_ELECTION_TIERS = ("employee", "employee_spouse",
+                       "employee_children", "family", "waived")
+_BEN_ELECTION_STATUSES = ("draft", "submitted", "approved", "declined")
+_BEN_CARRIER_LABEL = ("carrier feed preparation — not transmitted: "
+                      "the ERP does not send this file to any carrier; "
+                      "review it and send it by hand")
+
+
+def _ben_open_window(conn):
+    return conn.execute(
+        "SELECT * FROM erp_hr_enrollment_windows WHERE status = 'open'"
+        " ORDER BY start_date DESC, id DESC LIMIT 1").fetchone()
+
+
+def _ben_election_dict(conn, row):
+    emp = _hr_get_employee(conn, row["employee_id"])
+    window = _hr_benefit_window_row(conn, row["window_id"])
+    carrier = ""
+    if row["plan_id"]:
+        plan = _hr_benefit_plan_row(conn, row["plan_id"])
+        if plan:
+            carrier = plan["carrier"] or ""
+    return {"id": row["id"], "window_id": row["window_id"],
+            "window_name": window["name"] if window else "",
+            "employee_id": row["employee_id"],
+            "employee_name": emp["name"] if emp else "",
+            "employee_email": (emp["email"] or "") if emp else "",
+            "plan_id": row["plan_id"],
+            "plan_name": row["plan_name"] or "",
+            "plan_type": row["plan_type"] or "",
+            "carrier": carrier,
+            "coverage_tier": row["coverage_tier"],
+            "status": row["status"],
+            "submitted_at": row["submitted_at"] or "",
+            "decided_by": row["decided_by"] or "",
+            "decided_at": row["decided_at"] or "",
+            "employee_cost_cents": row["employee_cost_cents"],
+            "benefit_id": row["benefit_id"],
+            "notes": row["notes"] or "",
+            "created_by": row["created_by"] or "",
+            "created_at": row["created_at"],
+            "updated_by": row["updated_by"] or "",
+            "updated_at": row["updated_at"] or ""}
+
+
+def _ben_dependent_dict(row):
+    return {"id": row["id"], "employee_id": row["employee_id"],
+            "name": row["name"] or "",
+            "relationship": row["relationship"] or "",
+            "date_of_birth": row["date_of_birth"],
+            "covered": bool(row["covered"]),
+            "notes": row["notes"] or "",
+            "created_by": row["created_by"] or "",
+            "created_at": row["created_at"],
+            "updated_by": row["updated_by"] or "",
+            "updated_at": row["updated_at"] or ""}
+
+
+def _ben_dependent_fields(data, base=None):
+    """Merged, validated dependent fields. Returns the dict, or
+    (error_response, status). Date of birth is optional (NULL when
+    not given) but must be a real past YYYY-MM-DD when present."""
+    def pick(key, default=None):
+        if key in data:
+            return data.get(key)
+        if base is not None:
+            return base[key]
+        return default
+    name = (pick("name", "") or "")
+    name = name.strip() if isinstance(name, str) else ""
+    if not name or len(name) > 200:
+        return jsonify(error="name must be 1-200 characters"), 400
+    relationship = (pick("relationship", "") or "")
+    relationship = relationship.strip() \
+        if isinstance(relationship, str) else ""
+    if not relationship or len(relationship) > 100:
+        return jsonify(error="relationship must be 1-100 characters"), 400
+    dob = pick("date_of_birth", None)
+    if dob in ("", None):
+        dob = None
+    else:
+        dob = str(dob).strip()
+        if not _hr_valid_hire_date(dob) or not dob:
+            return jsonify(error="date_of_birth must be YYYY-MM-DD"), 400
+        if dob > datetime.now(timezone.utc).date().isoformat():
+            return jsonify(error="date_of_birth must not be in the"
+                                 " future"), 400
+    covered_raw = pick("covered", 1)
+    if isinstance(covered_raw, bool):
+        covered = 1 if covered_raw else 0
+    elif covered_raw in (0, 1, "0", "1"):
+        covered = int(covered_raw)
+    else:
+        return jsonify(error="covered must be true or false"), 400
+    notes = (pick("notes", "") or "")
+    notes = notes.strip() if isinstance(notes, str) else ""
+    if len(notes) > 2000:
+        return jsonify(error="notes must be 2000 characters or fewer"), 400
+    return {"name": name, "relationship": relationship,
+            "date_of_birth": dob, "covered": covered, "notes": notes}
+
+
+def _ben_dependents_for(conn, employee_id):
+    rows = conn.execute(
+        "SELECT * FROM erp_employee_dependents WHERE employee_id = ?"
+        " ORDER BY id", (employee_id,)).fetchall()
+    return [_ben_dependent_dict(r) for r in rows]
+
+
+def _ben_create_dependent(conn, actor, employee_id, data):
+    fields = _ben_dependent_fields(data)
+    if isinstance(fields, tuple):
+        return fields
+    now = datetime.now(timezone.utc).isoformat()
+    cur = conn.execute(
+        "INSERT INTO erp_employee_dependents (employee_id, name,"
+        " relationship, date_of_birth, covered, notes, created_by,"
+        " created_at, updated_by, updated_at)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (employee_id, fields["name"], fields["relationship"],
+         fields["date_of_birth"], fields["covered"], fields["notes"],
+         actor, now, actor, now))
+    _erp_staff_audit(conn, actor, "hr.dependent_created",
+                     "hr_employee", employee_id,
+                     "dependent #%d added" % cur.lastrowid)
+    conn.commit()
+    row = conn.execute(
+        "SELECT * FROM erp_employee_dependents WHERE id = ?",
+        (cur.lastrowid,)).fetchone()
+    return jsonify(dependent=_ben_dependent_dict(row)), 201
+
+
+def _ben_update_dependent(conn, actor, row, data):
+    fields = _ben_dependent_fields(data, base=row)
+    if isinstance(fields, tuple):
+        return fields
+    now = datetime.now(timezone.utc).isoformat()
+    conn.execute(
+        "UPDATE erp_employee_dependents SET name = ?, relationship = ?,"
+        " date_of_birth = ?, covered = ?, notes = ?, updated_by = ?,"
+        " updated_at = ? WHERE id = ?",
+        (fields["name"], fields["relationship"], fields["date_of_birth"],
+         fields["covered"], fields["notes"], actor, now, row["id"]))
+    _erp_staff_audit(conn, actor, "hr.dependent_updated",
+                     "hr_employee", row["employee_id"],
+                     "dependent #%d updated" % row["id"])
+    conn.commit()
+    row = conn.execute(
+        "SELECT * FROM erp_employee_dependents WHERE id = ?",
+        (row["id"],)).fetchone()
+    return jsonify(dependent=_ben_dependent_dict(row))
+
+
+def _ben_delete_dependent(conn, actor, row):
+    conn.execute("DELETE FROM erp_employee_dependents WHERE id = ?",
+                 (row["id"],))
+    _erp_staff_audit(conn, actor, "hr.dependent_deleted",
+                     "hr_employee", row["employee_id"],
+                     "dependent #%d deleted" % row["id"])
+    conn.commit()
+    return jsonify(ok=True, deleted_id=row["id"])
+
+
+# ---- My HR: own enrollment picture, elections, dependents ----
+
+@app.get("/api/erp/hr/benefits-enrollment/my")
+def hr_benefits_enrollment_my():
+    """The caller's own open-enrollment picture: the open window
+    (or null -- no open enrollment), active plans with this
+    employee's eligibility evaluated live, their own elections in
+    the open window, and their own dependents. Nobody else's data."""
+    _, err = _require_erp()
+    if err:
+        return err
+    conn = db()
+    emp, err_resp = _hr_me_resolve(conn)
+    if err_resp:
+        conn.close()
+        return err_resp
+    window = _ben_open_window(conn)
+    plans = []
+    if window:
+        for plan in conn.execute(
+                "SELECT * FROM erp_hr_benefit_plans WHERE active = 1"
+                " ORDER BY benefit_type, name, id").fetchall():
+            failures = _hr_plan_eligibility_failures(
+                conn, plan["id"], emp)
+            payload = _hr_benefit_plan_payload(conn, plan)
+            payload["eligible"] = not failures
+            payload["eligibility_failures"] = failures
+            plans.append(payload)
+    elections = []
+    if window:
+        rows = conn.execute(
+            "SELECT * FROM erp_benefits_elections WHERE window_id = ?"
+            " AND employee_id = ? ORDER BY plan_type, id",
+            (window["id"], emp["id"])).fetchall()
+        elections = [_ben_election_dict(conn, r) for r in rows]
+    out = {"employee_id": emp["id"],
+           "window": _hr_enrollment_window_payload(window)
+           if window else None,
+           "window_open": bool(window),
+           "plans": plans, "elections": elections,
+           "dependents": _ben_dependents_for(conn, emp["id"]),
+           "coverage_tiers": list(_BEN_ELECTION_TIERS),
+           "plan_types": list(HR_BENEFIT_PLAN_TYPES)}
+    conn.close()
+    return jsonify(out)
+
+
+@app.post("/api/erp/hr/benefits-enrollment/my/elections")
+def hr_benefits_enrollment_my_submit():
+    """Save a draft or submit the caller's own election in the open
+    window (201 new, 200 updated). One election per plan type:
+    submitting again for the same type replaces the choice while
+    the window is open. Refused when no window is open, the plan is
+    inactive, the employee fails the plan's eligibility rules (the
+    message names them), or the election is already approved (an
+    admin must decline it first). Waiving needs a plan or a
+    plan_type and records an explicit waived election. The cost
+    snapshots the plan's employee share; NULL stays NULL."""
+    actor, err = _require_erp()
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    conn = db()
+    emp, err_resp = _hr_me_resolve(conn)
+    if err_resp:
+        conn.close()
+        return err_resp
+    if not emp["active"]:
+        conn.close()
+        return jsonify(error="your employee record is inactive;"
+                             " ask an admin"), 400
+    window = _ben_open_window(conn)
+    if not window:
+        conn.close()
+        return jsonify(error="no enrollment window is open"), 400
+    tier = (data.get("coverage_tier") or "").strip()
+    if tier not in _BEN_ELECTION_TIERS:
+        conn.close()
+        return jsonify(error="coverage_tier must be one of: "
+                       + ", ".join(_BEN_ELECTION_TIERS)), 400
+    notes = (data.get("notes") or "").strip()
+    if len(notes) > 2000:
+        conn.close()
+        return jsonify(error="notes must be 2000 characters or fewer"), 400
+    plan = None
+    plan_raw = data.get("plan_id")
+    if plan_raw not in (None, ""):
+        plan = _hr_benefit_plan_row(conn, plan_raw)
+        if not plan:
+            conn.close()
+            return jsonify(error="plan not found"), 404
+        if not plan["active"]:
+            conn.close()
+            return jsonify(error="plan is not active"), 400
+        plan_type = plan["benefit_type"]
+    else:
+        plan_type = (data.get("plan_type") or "").strip()
+        if tier != "waived":
+            conn.close()
+            return jsonify(error="plan_id is required unless waiving"
+                                 " coverage"), 400
+        if plan_type not in HR_BENEFIT_PLAN_TYPES:
+            conn.close()
+            return jsonify(error="plan_type must be one of: "
+                           + ", ".join(HR_BENEFIT_PLAN_TYPES)), 400
+    if plan is not None and tier != "waived":
+        failures = _hr_plan_eligibility_failures(conn, plan["id"], emp)
+        if failures:
+            conn.close()
+            return jsonify(error="you are not eligible for this plan: "
+                           + "; ".join(failures)), 400
+    draft = bool(data.get("draft"))
+    status = "draft" if draft else "submitted"
+    cost = None
+    if plan is not None and tier != "waived":
+        cost = plan["employee_cost_cents"]
+    now = datetime.now(timezone.utc).isoformat()
+    existing = conn.execute(
+        "SELECT * FROM erp_benefits_elections WHERE window_id = ?"
+        " AND employee_id = ? AND plan_type = ?",
+        (window["id"], emp["id"], plan_type)).fetchone()
+    if existing and existing["status"] == "approved":
+        conn.close()
+        return jsonify(error="this election is already approved;"
+                             " ask an admin to decline it before"
+                             " changing it"), 409
+    if existing and draft and existing["status"] == "submitted":
+        conn.close()
+        return jsonify(error="this election is already submitted;"
+                             " submit again to change it"), 409
+    plan_id = plan["id"] if plan else None
+    plan_name = plan["name"] if plan else ""
+    if existing:
+        conn.execute(
+            "UPDATE erp_benefits_elections SET plan_id = ?,"
+            " plan_name = ?, coverage_tier = ?, status = ?,"
+            " submitted_at = ?, decided_by = '', decided_at = '',"
+            " employee_cost_cents = ?, notes = ?, updated_by = ?,"
+            " updated_at = ? WHERE id = ?",
+            (plan_id, plan_name, tier, status,
+             "" if draft else now, cost, notes, actor, now,
+             existing["id"]))
+        election_id = existing["id"]
+        code = 200
+    else:
+        cur = conn.execute(
+            "INSERT INTO erp_benefits_elections (window_id,"
+            " employee_id, plan_id, plan_name, plan_type,"
+            " coverage_tier, status, submitted_at,"
+            " employee_cost_cents, notes, created_by, created_at,"
+            " updated_by, updated_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (window["id"], emp["id"], plan_id, plan_name, plan_type,
+             tier, status, "" if draft else now, cost, notes,
+             actor, now, actor, now))
+        election_id = cur.lastrowid
+        code = 201
+    _erp_staff_audit(
+        conn, actor,
+        "hr.benefits_election_draft" if draft
+        else "hr.benefits_election_submitted",
+        "hr_employee", emp["id"],
+        "%s election %s (%s)" % (plan_type, status, tier))
+    conn.commit()
+    row = conn.execute(
+        "SELECT * FROM erp_benefits_elections WHERE id = ?",
+        (election_id,)).fetchone()
+    out = _ben_election_dict(conn, row)
+    conn.close()
+    return jsonify(election=out), code
+
+
+@app.get("/api/erp/hr/benefits-enrollment/my/dependents")
+def hr_benefits_my_dependents():
+    """The caller's own dependents only."""
+    _, err = _require_erp()
+    if err:
+        return err
+    conn = db()
+    emp, err_resp = _hr_me_resolve(conn)
+    if err_resp:
+        conn.close()
+        return err_resp
+    out = _ben_dependents_for(conn, emp["id"])
+    conn.close()
+    return jsonify(dependents=out)
+
+
+@app.post("/api/erp/hr/benefits-enrollment/my/dependents")
+def hr_benefits_my_dependent_create():
+    """Add a dependent to the caller's own record (201)."""
+    actor, err = _require_erp()
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    conn = db()
+    emp, err_resp = _hr_me_resolve(conn)
+    if err_resp:
+        conn.close()
+        return err_resp
+    out = _ben_create_dependent(conn, actor, emp["id"], data)
+    conn.close()
+    return out
+
+
+@app.post("/api/erp/hr/benefits-enrollment/my/dependents"
+          "/<int:dependent_id>/update")
+def hr_benefits_my_dependent_update(dependent_id):
+    """Edit one of the caller's own dependents. Another employee's
+    dependent reads as not found -- it is never confirmed to exist."""
+    actor, err = _require_erp()
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    conn = db()
+    emp, err_resp = _hr_me_resolve(conn)
+    if err_resp:
+        conn.close()
+        return err_resp
+    row = conn.execute(
+        "SELECT * FROM erp_employee_dependents WHERE id = ?"
+        " AND employee_id = ?", (dependent_id, emp["id"])).fetchone()
+    if not row:
+        conn.close()
+        return jsonify(error="dependent not found"), 404
+    out = _ben_update_dependent(conn, actor, row, data)
+    conn.close()
+    return out
+
+
+@app.post("/api/erp/hr/benefits-enrollment/my/dependents"
+          "/<int:dependent_id>/delete")
+def hr_benefits_my_dependent_delete(dependent_id):
+    """Delete one of the caller's own dependents."""
+    actor, err = _require_erp()
+    if err:
+        return err
+    conn = db()
+    emp, err_resp = _hr_me_resolve(conn)
+    if err_resp:
+        conn.close()
+        return err_resp
+    row = conn.execute(
+        "SELECT * FROM erp_employee_dependents WHERE id = ?"
+        " AND employee_id = ?", (dependent_id, emp["id"])).fetchone()
+    if not row:
+        conn.close()
+        return jsonify(error="dependent not found"), 404
+    out = _ben_delete_dependent(conn, actor, row)
+    conn.close()
+    return out
+
+
+# ---- Admin: elections, decisions, summary, carrier export ----
+
+def _ben_window_arg(conn):
+    """(window_row, error) from ?window_id=, defaulting to the open
+    window, else the most recent one, else (None, None)."""
+    raw = request.args.get("window_id")
+    if raw not in (None, ""):
+        window = _hr_benefit_window_row(conn, raw)
+        if not window:
+            return None, (jsonify(
+                error="enrollment window not found"), 404)
+        return window, None
+    window = _ben_open_window(conn)
+    if window:
+        return window, None
+    return conn.execute(
+        "SELECT * FROM erp_hr_enrollment_windows"
+        " ORDER BY start_date DESC, id DESC LIMIT 1").fetchone(), None
+
+
+@app.get("/api/erp/hr/benefits-enrollment/elections")
+def hr_benefits_elections_list():
+    """Admin: elections for a window (default the open one), with
+    optional ?status= filter. Includes employee and plan names."""
+    _, err = _require_erp_admin()
+    if err:
+        return err
+    status = (request.args.get("status") or "").strip()
+    if status and status not in _BEN_ELECTION_STATUSES:
+        return jsonify(error="status must be one of: "
+                       + ", ".join(_BEN_ELECTION_STATUSES)), 400
+    conn = db()
+    window, werr = _ben_window_arg(conn)
+    if werr:
+        conn.close()
+        return werr
+    elections = []
+    if window:
+        sql = ("SELECT * FROM erp_benefits_elections"
+               " WHERE window_id = ?")
+        args = [window["id"]]
+        if status:
+            sql += " AND status = ?"
+            args.append(status)
+        sql += " ORDER BY employee_id, plan_type, id"
+        rows = conn.execute(sql, args).fetchall()
+        elections = [_ben_election_dict(conn, r) for r in rows]
+    out = {"window": _hr_enrollment_window_payload(window)
+           if window else None, "elections": elections}
+    conn.close()
+    return jsonify(out)
+
+
+def _ben_sync_benefit_row(conn, actor, election, benefit_status):
+    """Write the approved/declined election onto the existing
+    per-employee tracking register (erp_hr_benefits), reusing the
+    row this election already wrote (or an identical plan+window
+    row from the admin enroll path) instead of duplicating it.
+    Returns the benefit row id. Tracking only -- no carrier, no
+    ledger, no payroll."""
+    now = datetime.now(timezone.utc).isoformat()
+    plan = _hr_benefit_plan_row(conn, election["plan_id"]) \
+        if election["plan_id"] else None
+    benefit_type = (election["plan_name"] or election["plan_type"])[:100]
+    carrier = (plan["carrier"] or "") if plan else ""
+    cost = election["employee_cost_cents"] \
+        if benefit_status == "enrolled" else None
+    row = None
+    if election["benefit_id"]:
+        row = conn.execute(
+            "SELECT * FROM erp_hr_benefits WHERE id = ?",
+            (election["benefit_id"],)).fetchone()
+    if row is None and election["plan_id"]:
+        row = conn.execute(
+            "SELECT * FROM erp_hr_benefits WHERE employee_id = ?"
+            " AND plan_id = ? AND window_id = ? ORDER BY id LIMIT 1",
+            (election["employee_id"], election["plan_id"],
+             election["window_id"])).fetchone()
+    if row is not None:
+        conn.execute(
+            "UPDATE erp_hr_benefits SET benefit_type = ?, carrier = ?,"
+            " status = ?, monthly_cost_cents = ?, plan_id = ?,"
+            " window_id = ?, updated_by = ?, updated_at = ?"
+            " WHERE id = ?",
+            (benefit_type, carrier, benefit_status, cost,
+             election["plan_id"], election["window_id"], actor, now,
+             row["id"]))
+        return row["id"]
+    cur = conn.execute(
+        "INSERT INTO erp_hr_benefits (employee_id, benefit_type,"
+        " carrier, status, monthly_cost_cents, notes, plan_id,"
+        " window_id, created_by, created_at, updated_by, updated_at)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (election["employee_id"], benefit_type, carrier,
+         benefit_status, cost,
+         "from open-enrollment election #%d" % election["id"],
+         election["plan_id"], election["window_id"], actor, now,
+         actor, now))
+    return cur.lastrowid
+
+
+@app.post("/api/erp/hr/benefits-enrollment/elections"
+          "/<int:election_id>/approve")
+def hr_benefits_election_approve(election_id):
+    """Admin: approve a submitted election. Writes the tracking
+    register (enrolled, or declined for a waived election). A draft
+    cannot be approved -- the employee must submit first."""
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    conn = db()
+    row = conn.execute(
+        "SELECT * FROM erp_benefits_elections WHERE id = ?",
+        (election_id,)).fetchone()
+    if not row:
+        conn.close()
+        return jsonify(error="election not found"), 404
+    if row["status"] != "submitted":
+        conn.close()
+        return jsonify(error="only a submitted election can be"
+                             " approved (this one is %s)"
+                       % row["status"]), 409
+    now = datetime.now(timezone.utc).isoformat()
+    benefit_status = "declined" if row["coverage_tier"] == "waived" \
+        else "enrolled"
+    benefit_id = _ben_sync_benefit_row(conn, actor, row, benefit_status)
+    conn.execute(
+        "UPDATE erp_benefits_elections SET status = 'approved',"
+        " decided_by = ?, decided_at = ?, benefit_id = ?,"
+        " updated_by = ?, updated_at = ? WHERE id = ?",
+        (actor, now, benefit_id, actor, now, election_id))
+    _erp_staff_audit(conn, actor, "hr.benefits_election_approved",
+                     "hr_employee", row["employee_id"],
+                     "%s election approved (%s)"
+                     % (row["plan_type"], row["coverage_tier"]))
+    conn.commit()
+    row = conn.execute(
+        "SELECT * FROM erp_benefits_elections WHERE id = ?",
+        (election_id,)).fetchone()
+    out = _ben_election_dict(conn, row)
+    conn.close()
+    return jsonify(election=out)
+
+
+@app.post("/api/erp/hr/benefits-enrollment/elections"
+          "/<int:election_id>/decline")
+def hr_benefits_election_decline(election_id):
+    """Admin: decline a submitted election, or revoke an approved
+    one (its tracking row flips to declined; the employee can then
+    submit again while the window is open)."""
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    conn = db()
+    row = conn.execute(
+        "SELECT * FROM erp_benefits_elections WHERE id = ?",
+        (election_id,)).fetchone()
+    if not row:
+        conn.close()
+        return jsonify(error="election not found"), 404
+    if row["status"] not in ("submitted", "approved"):
+        conn.close()
+        return jsonify(error="only a submitted or approved election"
+                             " can be declined (this one is %s)"
+                       % row["status"]), 409
+    reason = (data.get("notes") or "").strip()
+    if len(reason) > 2000:
+        conn.close()
+        return jsonify(error="notes must be 2000 characters or fewer"), 400
+    now = datetime.now(timezone.utc).isoformat()
+    benefit_id = row["benefit_id"]
+    if row["status"] == "approved":
+        benefit_id = _ben_sync_benefit_row(conn, actor, row, "declined")
+    notes = row["notes"] or ""
+    if reason:
+        notes = (notes + "\nDeclined: " + reason).strip()[:2000]
+    conn.execute(
+        "UPDATE erp_benefits_elections SET status = 'declined',"
+        " decided_by = ?, decided_at = ?, benefit_id = ?, notes = ?,"
+        " updated_by = ?, updated_at = ? WHERE id = ?",
+        (actor, now, benefit_id, notes, actor, now, election_id))
+    _erp_staff_audit(conn, actor, "hr.benefits_election_declined",
+                     "hr_employee", row["employee_id"],
+                     "%s election declined" % row["plan_type"])
+    conn.commit()
+    row = conn.execute(
+        "SELECT * FROM erp_benefits_elections WHERE id = ?",
+        (election_id,)).fetchone()
+    out = _ben_election_dict(conn, row)
+    conn.close()
+    return jsonify(election=out)
+
+
+@app.get("/api/erp/hr/benefits-enrollment/summary")
+def hr_benefits_enrollment_summary():
+    """Admin: election counts by status / tier / plan for a window
+    (default the open one), the waived count, and the honest list
+    of active employees with no submitted or approved election yet
+    (their current state named: none, draft, or declined)."""
+    _, err = _require_erp_admin()
+    if err:
+        return err
+    conn = db()
+    window, werr = _ben_window_arg(conn)
+    if werr:
+        conn.close()
+        return werr
+    by_status = {s: 0 for s in _BEN_ELECTION_STATUSES}
+    by_tier = {t: 0 for t in _BEN_ELECTION_TIERS}
+    by_plan = {}
+    waived_count = 0
+    total = 0
+    acted = {}
+    if window:
+        rows = conn.execute(
+            "SELECT * FROM erp_benefits_elections WHERE window_id = ?",
+            (window["id"],)).fetchall()
+        total = len(rows)
+        for r in rows:
+            by_status[r["status"]] = by_status.get(r["status"], 0) + 1
+            by_tier[r["coverage_tier"]] = \
+                by_tier.get(r["coverage_tier"], 0) + 1
+            key = (r["plan_id"], r["plan_name"] or r["plan_type"],
+                   r["plan_type"])
+            by_plan[key] = by_plan.get(key, 0) + 1
+            if r["coverage_tier"] == "waived" \
+                    and r["status"] in ("submitted", "approved"):
+                waived_count += 1
+            prev = acted.get(r["employee_id"])
+            rank = {"approved": 3, "submitted": 2, "declined": 1,
+                    "draft": 0}
+            if prev is None or rank.get(r["status"], 0) > rank.get(prev, 0):
+                acted[r["employee_id"]] = r["status"]
+    employees = conn.execute(
+        "SELECT * FROM erp_hr_employees WHERE active = 1"
+        " ORDER BY name, id").fetchall()
+    no_election = []
+    if window:
+        for emp in employees:
+            state = acted.get(emp["id"])
+            if state not in ("submitted", "approved"):
+                no_election.append({
+                    "employee_id": emp["id"], "name": emp["name"],
+                    "email": emp["email"] or "",
+                    "election_status": state or "none"})
+    out = {"window": _hr_enrollment_window_payload(window)
+           if window else None,
+           "window_open": bool(window)
+           and window["status"] == "open",
+           "total_elections": total,
+           "by_status": by_status, "by_tier": by_tier,
+           "by_plan": [{"plan_id": k[0], "plan_name": k[1],
+                        "plan_type": k[2], "count": v}
+                       for k, v in sorted(
+                           by_plan.items(),
+                           key=lambda kv: (kv[0][2], kv[0][1]))],
+           "waived_count": waived_count,
+           "active_employees": len(employees),
+           "employees_no_election": no_election}
+    conn.close()
+    return jsonify(out)
+
+
+@app.get("/api/erp/hr/benefits-enrollment/carrier-export")
+def hr_benefits_carrier_export():
+    """Admin: carrier-feed PREPARATION export for a window --
+    approved elections with their covered dependents, as CSV
+    (default) or ?format=json. This file is never transmitted by
+    the ERP; the label says so in the file itself. Dependent dates
+    of birth are included because a carrier file needs them; this
+    is the only export that carries them."""
+    _, err = _require_erp_admin()
+    if err:
+        return err
+    fmt = (request.args.get("format") or "csv").strip().lower()
+    if fmt not in ("csv", "json"):
+        return jsonify(error="format must be csv or json"), 400
+    conn = db()
+    window, werr = _ben_window_arg(conn)
+    if werr:
+        conn.close()
+        return werr
+    if not window:
+        conn.close()
+        return jsonify(error="no enrollment window exists yet"), 404
+    rows = conn.execute(
+        "SELECT * FROM erp_benefits_elections WHERE window_id = ?"
+        " AND status = 'approved' ORDER BY employee_id, plan_type, id",
+        (window["id"],)).fetchall()
+    elections = []
+    for r in rows:
+        entry = _ben_election_dict(conn, r)
+        deps = []
+        if r["coverage_tier"] != "waived":
+            deps = [d for d in _ben_dependents_for(conn, r["employee_id"])
+                    if d["covered"]]
+        entry["dependents"] = deps
+        elections.append(entry)
+    win_payload = _hr_enrollment_window_payload(window)
+    conn.close()
+    if fmt == "json":
+        return jsonify(label=_BEN_CARRIER_LABEL, transmitted=False,
+                       window=win_payload, elections=elections)
+    header = ["window_name", "plan_year", "effective_date",
+              "employee_id", "employee_name", "employee_email",
+              "plan_name", "plan_type", "carrier", "coverage_tier",
+              "employee_cost_cents", "dependent_name",
+              "dependent_relationship", "dependent_date_of_birth"]
+    csv_rows = []
+    for e in elections:
+        base = [win_payload["name"], win_payload.get("plan_year"),
+                win_payload.get("effective_date") or "",
+                e["employee_id"], e["employee_name"],
+                e["employee_email"], e["plan_name"], e["plan_type"],
+                e["carrier"], e["coverage_tier"],
+                e["employee_cost_cents"]]
+        if e["dependents"]:
+            for d in e["dependents"]:
+                csv_rows.append(base + [d["name"], d["relationship"],
+                                        d["date_of_birth"] or ""])
+        else:
+            csv_rows.append(base + ["", "", ""])
+    body = "# " + _BEN_CARRIER_LABEL + "\n" \
+        + _erp_csv_text(header, csv_rows)
+    resp = Response(body, mimetype="text/csv")
+    resp.headers["Content-Disposition"] = \
+        "attachment; filename=carrier-feed-preparation.csv"
+    return resp
+
+
+# ---- Admin: dependents for any employee ----
+
+@app.get("/api/erp/hr/employees/<int:employee_id>/dependents")
+def hr_list_dependents(employee_id):
+    """Admin: one employee's dependents (includes dates of birth --
+    admin/self only, never Poppy, never other exports)."""
+    _, err = _require_erp_admin()
+    if err:
+        return err
+    conn = db()
+    if not _hr_get_employee(conn, employee_id):
+        conn.close()
+        return jsonify(error="employee not found"), 404
+    out = _ben_dependents_for(conn, employee_id)
+    conn.close()
+    return jsonify(dependents=out)
+
+
+@app.post("/api/erp/hr/employees/<int:employee_id>/dependents")
+def hr_create_dependent(employee_id):
+    """Admin: add a dependent for any employee (201)."""
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    conn = db()
+    if not _hr_get_employee(conn, employee_id):
+        conn.close()
+        return jsonify(error="employee not found"), 404
+    out = _ben_create_dependent(conn, actor, employee_id, data)
+    conn.close()
+    return out
+
+
+@app.post("/api/erp/hr/dependents/<int:dependent_id>/update")
+def hr_update_dependent(dependent_id):
+    """Admin: edit any dependent (omitted fields keep their value)."""
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    conn = db()
+    row = conn.execute(
+        "SELECT * FROM erp_employee_dependents WHERE id = ?",
+        (dependent_id,)).fetchone()
+    if not row:
+        conn.close()
+        return jsonify(error="dependent not found"), 404
+    out = _ben_update_dependent(conn, actor, row, data)
+    conn.close()
+    return out
+
+
+@app.post("/api/erp/hr/dependents/<int:dependent_id>/delete")
+def hr_delete_dependent(dependent_id):
+    """Admin: delete any dependent."""
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    conn = db()
+    row = conn.execute(
+        "SELECT * FROM erp_employee_dependents WHERE id = ?",
+        (dependent_id,)).fetchone()
+    if not row:
+        conn.close()
+        return jsonify(error="dependent not found"), 404
+    out = _ben_delete_dependent(conn, actor, row)
+    conn.close()
+    return out
+
+
+# Moved out of the HR Wave B section (Dec 13, 2026): that
+# section's static tripwire forbids any ledger/payroll table
+# reference, and these endpoints legitimately READ paid pay
+# runs. Behavior, permissions and responses are unchanged.
+# ---- Phase 2 module 6 (SOP 12.68): pay-stub + W-2 self-service ----
+# Reads the EXISTING paid pay-run lines (erp_acct_payrun_lines joined
+# to erp_acct_payruns, status 'paid' only -- an approved-but-unpaid
+# run is not a pay stub yet). The employee link is
+# erp_hr_employees.payroll_employee_id -> erp_acct_employees.id, the
+# row pay runs pay. Own-only endpoints resolve the caller with
+# _hr_me_resolve and take no employee id; the admin views need
+# payroll.read. Nothing here writes, posts, or files anything. The
+# W-2 view is a DATA SUMMARY from ERP paid runs, never the official
+# form: boxes the ERP cannot derive are null ("not tracked"), and a
+# year with no paid runs shows nulls, never invented zeros.
+
+def _hr_pay_stub_payload(conn, hr_emp, row):
+    """One stored pay-run line as a pay stub. Amounts are the stored
+    cents; fields the line/stub never recorded stay null (shown as
+    — in the UI), never 0."""
+    try:
+        stub = json.loads(row["pay_stub_json"] or "{}")
+    except (ValueError, TypeError):
+        stub = {}
+    if not isinstance(stub, dict):
+        stub = {}
+    federal = row["federal_cents"]
+    ss = row["ss_cents"]
+    medicare = row["medicare_cents"]
+    # P2M7: state withholding joins deductions only when it was
+    # actually computed/no-tax; a not-configured line keeps its
+    # flag visible instead of a silent zero.
+    state_cents = row["state_cents"] if "state_cents" in row.keys() else None
+    ewa_cents = (row["ewa_deduction_cents"]
+                 if "ewa_deduction_cents" in row.keys() else None)
+    garn_cents = (row["garnishment_deduction_cents"]
+                  if "garnishment_deduction_cents" in row.keys()
+                  else None)
+    deductions = None
+    if None not in (federal, ss, medicare):
+        deductions = (int(federal) + int(ss) + int(medicare)
+                      + int(state_cents or 0)
+                      + int(ewa_cents or 0)
+                      + int(garn_cents or 0))
+    return {
+        "payrun_id": row["payrun_id"], "line_id": row["line_id"],
+        "employee_id": hr_emp["id"], "employee_name": hr_emp["name"],
+        "payroll_employee_id": row["payroll_employee_id"],
+        "period_start": row["period_start"],
+        "period_end": row["period_end"],
+        "pay_date": row["pay_date"], "status": row["status"],
+        "hours": row["hours"],
+        "regular_hours": row["regular_hours"],
+        "ot_hours": row["ot_hours"],
+        "rate_cents": stub.get("rate_cents"),
+        "pay_type": stub.get("pay_type"),
+        "pay_schedule": stub.get("pay_schedule"),
+        "gross_cents": row["gross_cents"],
+        "federal_cents": federal, "ss_cents": ss,
+        "medicare_cents": medicare,
+        "work_state": (row["work_state"]
+                       if "work_state" in row.keys() else "") or "",
+        "state_cents": state_cents,
+        "state_withholding_status": (
+            row["state_withholding_status"]
+            if "state_withholding_status" in row.keys() else "") or "",
+        "deductions_cents": deductions,
+        "ewa_deduction_cents": ewa_cents,
+        "ewa_deduction_label": ("EWA advance repayment"
+                                if ewa_cents else ""),
+        "garnishment_deduction_cents": garn_cents,
+        "garnishment_deduction_label": (
+            "Garnishment withholding" if garn_cents else ""),
+        "net_cents": row["net_cents"],
+        "ytd_gross_cents": stub.get("ytd_gross_cents"),
+    }
+
+
+def _hr_pay_stub_rows(conn, payroll_employee_id, payrun_id=None):
+    query = (
+        "SELECT l.id AS line_id, l.payrun_id, l.employee_id AS"
+        " payroll_employee_id, l.hours, l.regular_hours, l.ot_hours,"
+        " l.gross_cents, l.federal_cents, l.ss_cents,"
+        " l.medicare_cents, l.net_cents, l.pay_stub_json,"
+        " l.work_state, l.state_cents, l.state_withholding_status,"
+        " l.ewa_deduction_cents, l.garnishment_deduction_cents,"
+        " r.period_start, r.period_end, r.pay_date, r.status"
+        " FROM erp_acct_payrun_lines l"
+        " JOIN erp_acct_payruns r ON r.id = l.payrun_id"
+        " WHERE l.employee_id = ? AND r.status = 'paid'")
+    params = [payroll_employee_id]
+    if payrun_id is not None:
+        query += " AND r.id = ?"
+        params.append(payrun_id)
+    query += " ORDER BY r.pay_date DESC, r.id DESC, l.id DESC"
+    return conn.execute(query, params).fetchall()
+
+
+def _hr_pay_stubs_for(conn, hr_emp):
+    payroll_id = hr_emp["payroll_employee_id"]
+    if not payroll_id:
+        return {"payroll_linked": False, "pay_stubs": [],
+                "note": "No payroll record is linked to your HR"
+                        " record yet — ask an admin to link one."
+                        " Pay stubs appear here once a paid pay run"
+                        " exists."}
+    rows = _hr_pay_stub_rows(conn, payroll_id)
+    return {"payroll_linked": True,
+            "pay_stubs": [_hr_pay_stub_payload(conn, hr_emp, r)
+                          for r in rows],
+            "note": "Paid pay runs only, from the amounts stored on"
+                    " each run. A field the run never recorded shows"
+                    " as —."}
+
+
+def _hr_w2_summary(conn, hr_emp, year):
+    """W-2 data summary for one employee + year from PAID pay runs
+    (pay_date in the year). SS wages use the same wage-base walk as
+    the generated W-2 (SOP 9.38); with no FICA table for the year
+    they are null, not guessed."""
+    payroll_id = hr_emp["payroll_employee_id"]
+    label = ("W-2 data summary — official W-2 issued by"
+             " employer/provider")
+    base = {"year": year, "label": label, "official": False,
+            "employee_id": hr_emp["id"],
+            "employee_name": hr_emp["name"],
+            "payroll_linked": bool(payroll_id),
+            "note": "Built from paid pay runs in the ERP only. This"
+                    " is not the official W-2 form and cannot be"
+                    " filed; boxes marked not tracked are not held"
+                    " in the ERP."}
+    not_tracked = ["box7_ss_tips_cents", "box8_allocated_tips_cents",
+                   "box10_dependent_care_cents", "box12_cents",
+                   "box14_other_cents", "box16_state_wages_cents",
+                   "box17_state_tax_cents", "box18_local_wages_cents",
+                   "box19_local_tax_cents"]
+    rows = []
+    if payroll_id:
+        rows = [r for r in _hr_pay_stub_rows(conn, payroll_id)
+                if (r["pay_date"] or "")[:4] == str(year)]
+        rows.sort(key=lambda r: (r["pay_date"], r["payrun_id"],
+                                 r["line_id"]))
+    if not rows:
+        boxes = {k: None for k in (
+            "box1_wages_cents", "box2_federal_withheld_cents",
+            "box3_ss_wages_cents", "box4_ss_tax_cents",
+            "box5_medicare_wages_cents", "box6_medicare_tax_cents")}
+        boxes.update({k: None for k in not_tracked})
+        return {**base, "run_count": 0, "boxes": boxes,
+                "not_tracked": (["box1_wages_cents",
+                                 "box2_federal_withheld_cents",
+                                 "box3_ss_wages_cents",
+                                 "box4_ss_tax_cents",
+                                 "box5_medicare_wages_cents",
+                                 "box6_medicare_tax_cents"]
+                                + not_tracked),
+                "state_boxes": [],
+                "empty_reason": ("No payroll record is linked."
+                                 if not payroll_id else
+                                 "No paid pay runs in the ERP for"
+                                 " %d." % year)}
+    gross = sum(int(r["gross_cents"] or 0) for r in rows)
+    federal = sum(int(r["federal_cents"] or 0) for r in rows)
+    ss_tax = sum(int(r["ss_cents"] or 0) for r in rows)
+    med_tax = sum(int(r["medicare_cents"] or 0) for r in rows)
+    fica = _acct_payroll_fica(conn, year)
+    ss_wages = None
+    if fica and fica.get("ss_wage_base_cents") is not None:
+        ytd = 0
+        ss_wages = 0
+        for r in rows:
+            line_gross = int(r["gross_cents"] or 0)
+            ss_wages += max(0, min(
+                line_gross, int(fica["ss_wage_base_cents"]) - ytd))
+            ytd += line_gross
+    else:
+        not_tracked = ["box3_ss_wages_cents"] + not_tracked
+    boxes = {
+        "box1_wages_cents": gross,
+        "box2_federal_withheld_cents": federal,
+        "box3_ss_wages_cents": ss_wages,
+        "box4_ss_tax_cents": ss_tax,
+        "box5_medicare_wages_cents": gross,
+        "box6_medicare_tax_cents": med_tax,
+    }
+    # P2M7: state wages/tax per work state from tracked lines.
+    # Box 16/17 fill only when every line is tracked in exactly
+    # one state; multi-state or untracked lines keep them null
+    # (state_boxes carries the honest per-state split).
+    state_boxes = {}
+    all_tracked = True
+    for r in rows:
+        ws = (r["work_state"] or "") if "work_state" in r.keys() else ""
+        status = ((r["state_withholding_status"] or "")
+                  if "state_withholding_status" in r.keys() else "")
+        bucket = state_boxes.setdefault(ws, {
+            "state": ws or None, "wages_cents": 0,
+            "tax_cents": 0, "not_tracked_lines": 0})
+        bucket["wages_cents"] += int(r["gross_cents"] or 0)
+        if status in ("no_tax", "computed") \
+                and r["state_cents"] is not None:
+            bucket["tax_cents"] += int(r["state_cents"])
+        else:
+            bucket["not_tracked_lines"] += 1
+            all_tracked = False
+    for bucket in state_boxes.values():
+        if bucket["not_tracked_lines"]:
+            bucket["tax_cents"] = None
+    if all_tracked and len(state_boxes) == 1:
+        only = next(iter(state_boxes.values()))
+        boxes["box16_state_wages_cents"] = only["wages_cents"]
+        boxes["box17_state_tax_cents"] = only["tax_cents"]
+        not_tracked = [k for k in not_tracked if k not in (
+            "box16_state_wages_cents", "box17_state_tax_cents")]
+    boxes.update({k: None for k in not_tracked
+                  if k not in boxes})
+    return {**base, "run_count": len({r["payrun_id"] for r in rows}),
+            "boxes": boxes, "not_tracked": not_tracked,
+            "state_boxes": [state_boxes[k]
+                            for k in sorted(state_boxes)],
+            "empty_reason": None}
+
+
+def _hr_w2_year_arg():
+    raw = request.args.get("year")
+    if raw is None or raw == "":
+        return datetime.now(timezone.utc).year, None
+    try:
+        year = int(raw)
+    except (TypeError, ValueError):
+        return None, (jsonify(error="year must be a year like 2026"), 400)
+    if year < 2000 or year > 2100:
+        return None, (jsonify(error="year must be a year like 2026"), 400)
+    return year, None
+
+
+@app.get("/api/erp/hr/me/pay-stubs")
+def hr_my_pay_stubs():
+    """Own pay history only (My HR). No id is taken or trusted."""
+    _, err = _require_erp()
+    if err:
+        return err
+    conn = db()
+    emp, err_resp = _hr_me_resolve(conn)
+    if err_resp:
+        conn.close()
+        return err_resp
+    out = _hr_pay_stubs_for(conn, emp)
+    conn.close()
+    return jsonify(out)
+
+
+@app.get("/api/erp/hr/me/pay-stubs/<int:payrun_id>")
+def hr_my_pay_stub(payrun_id):
+    """One own pay stub. A run that is not the caller's paid run is
+    a 404 -- another employee's stub is never confirmed to exist."""
+    _, err = _require_erp()
+    if err:
+        return err
+    conn = db()
+    emp, err_resp = _hr_me_resolve(conn)
+    if err_resp:
+        conn.close()
+        return err_resp
+    rows = (_hr_pay_stub_rows(conn, emp["payroll_employee_id"], payrun_id)
+            if emp["payroll_employee_id"] else [])
+    if not rows:
+        conn.close()
+        return jsonify(error="pay stub not found"), 404
+    out = _hr_pay_stub_payload(conn, emp, rows[0])
+    conn.close()
+    return jsonify(pay_stub=out)
+
+
+@app.get("/api/erp/hr/me/w2-summary")
+def hr_my_w2_summary():
+    """Own W-2 data summary only (My HR); ?year= defaults to the
+    current year. Never the official form."""
+    _, err = _require_erp()
+    if err:
+        return err
+    year, err_resp = _hr_w2_year_arg()
+    if err_resp:
+        return err_resp
+    conn = db()
+    emp, err_resp = _hr_me_resolve(conn)
+    if err_resp:
+        conn.close()
+        return err_resp
+    out = _hr_w2_summary(conn, emp, year)
+    conn.close()
+    return jsonify(w2_summary=out)
+
+
+@app.get("/api/erp/hr/employees/<int:employee_id>/pay-stubs")
+def hr_employee_pay_stubs(employee_id):
+    """Admin/payroll view of one employee's paid pay stubs."""
+    _, err = _erp_check_perm("payroll.read")
+    if err:
+        return err
+    conn = db()
+    emp = _hr_get_employee(conn, employee_id)
+    if not emp:
+        conn.close()
+        return jsonify(error="employee not found"), 404
+    out = _hr_pay_stubs_for(conn, emp)
+    conn.close()
+    return jsonify(out)
+
+
+@app.get("/api/erp/hr/employees/<int:employee_id>/w2-summary")
+def hr_employee_w2_summary(employee_id):
+    """Admin/payroll view of one employee's W-2 data summary."""
+    _, err = _erp_check_perm("payroll.read")
+    if err:
+        return err
+    year, err_resp = _hr_w2_year_arg()
+    if err_resp:
+        return err_resp
+    conn = db()
+    emp = _hr_get_employee(conn, employee_id)
+    if not emp:
+        conn.close()
+        return jsonify(error="employee not found"), 404
+    out = _hr_w2_summary(conn, emp, year)
+    conn.close()
+    return jsonify(w2_summary=out)
+
+
+# ---- Phase 2 module 9 (SOPs 9.53-9.54): earned wage access ----
+# Employer-funded advances against earned wages. There is NO
+# external EWA provider and no funding integration: an admin
+# approves a request, pays it through the existing manual /
+# payroll disbursement route, and records the payment reference
+# here. Marking paid posts a balanced journal (debit 1150
+# Employee Wage Advances for amount + fee, credit default cash
+# for the amount paid out, credit 4300 Other Income for any
+# fee). Repayment IS wired into pay runs: when a draft pay-run
+# line is created (manual run, HR time-record feed, or store
+# timeclock feed), _ewa_schedule_deduction reserves a deduction
+# labelled "EWA advance repayment" on that line, capped so net
+# never falls below the admin-configured floor (default floor
+# $0, i.e. never more than net). The reservation is a
+# 'scheduled' repayment row; it becomes 'applied' only when the
+# run is paid, and the pay journal credits 1150 for the
+# deduction instead of paying it out in cash. A scheduled
+# deduction on a draft line can be released by an admin (the
+# line/run nets are restored); un-feeding a store-timeclock
+# line releases its scheduled deduction too. Partial repayment
+# carries the balance to the next run. A manual repayment
+# (cash/check outside a pay run) can also be recorded; it posts
+# debit cash / credit 1150. Wage-payment law varies by state:
+# caps and any fee are admin-configured policy, and the ERP
+# does not assert that a configured policy is lawful anywhere.
+# Garnishments (P2M12) are deducted before EWA: a court/agency
+# order takes precedence over a voluntary advance repayment.
+
+ERP_EWA_STATUSES = ("requested", "approved", "denied", "paid",
+                    "repaid", "cancelled")
+ERP_EWA_RECEIVABLE_CODE = "1150"
+ERP_EWA_FEE_INCOME_CODE = "4300"
+ERP_EWA_LABEL = ("Earned wage access — employer-funded advance "
+                 "against earned wages (internal; no external "
+                 "provider)")
+ERP_EWA_LIMITS = (
+    "Internal advances only: no external earned-wage-access "
+    "provider funds or pays these. The company pays an approved "
+    "advance itself through its normal manual payment route and "
+    "records the reference here; repayment is deducted from a "
+    "later pay run (or recorded manually). The earned figure is "
+    "an estimate from recorded hours / salary pro-rating, not a "
+    "payroll calculation, and approval is never automatic. "
+    "Wage-payment and fee rules vary by state — the caps and "
+    "fee configured here are company policy set by an admin; "
+    "the ERP does not assert they are lawful in any state.")
+
+
+def _ewa_config_row(conn):
+    return conn.execute(
+        "SELECT * FROM erp_ewa_config WHERE id = 1").fetchone()
+
+
+def _ewa_config_payload(conn):
+    row = _ewa_config_row(conn)
+    if row is None:
+        return {"enabled": False, "configured": False,
+                "max_pct_of_earned_bps": None,
+                "max_amount_cents": None, "min_amount_cents": None,
+                "requests_per_period": None, "fee_cents": 0,
+                "fee_is_default": True, "min_net_pay_cents": None,
+                "label": ERP_EWA_LABEL, "limits": ERP_EWA_LIMITS,
+                "updated_by": "", "updated_at": ""}
+    return {"enabled": bool(row["enabled"]), "configured": True,
+            "max_pct_of_earned_bps": row["max_pct_of_earned_bps"],
+            "max_amount_cents": row["max_amount_cents"],
+            "min_amount_cents": row["min_amount_cents"],
+            "requests_per_period": row["requests_per_period"],
+            "fee_cents": int(row["fee_cents"] or 0),
+            "fee_is_default": False,
+            "min_net_pay_cents": row["min_net_pay_cents"],
+            "label": ERP_EWA_LABEL, "limits": ERP_EWA_LIMITS,
+            "updated_by": row["updated_by"] or "",
+            "updated_at": row["updated_at"] or ""}
+
+
+def _ewa_outstanding_cents(conn, employee_id):
+    """Unrepaid balance of PAID advances (partial repayment keeps
+    status 'paid' until the balance reaches zero)."""
+    row = conn.execute(
+        "SELECT COALESCE(SUM(total_owed_cents - repaid_cents), 0)"
+        " AS s FROM erp_ewa_requests"
+        " WHERE employee_id = ? AND status = 'paid'",
+        (employee_id,)).fetchone()
+    return int(row["s"] or 0)
+
+
+def _ewa_committed_cents(conn, employee_id):
+    """Approved-but-unpaid advances: committed money that also
+    reduces what a new request may draw against."""
+    row = conn.execute(
+        "SELECT COALESCE(SUM(total_owed_cents), 0) AS s"
+        " FROM erp_ewa_requests"
+        " WHERE employee_id = ? AND status = 'approved'",
+        (employee_id,)).fetchone()
+    return int(row["s"] or 0)
+
+
+def _ewa_estimate(conn, hr_emp):
+    """Earned-wage estimate since the last PAID pay run.
+
+    Returns a dict; accrued_cents / available_cents are None
+    (with an honest reason) when the figure cannot be derived
+    -- never guessed and never shown as 0. Hourly: recorded
+    closed store-timeclock hours + approved HR time records +
+    unconverted paired punches, at straight-time payroll rate
+    (overtime premium is not estimated, so the figure may
+    understate). Salary: annual rate pro-rated by days since
+    the last paid period, capped at one pay period's gross.
+    Available = accrued minus outstanding paid advances minus
+    approved-but-unpaid advances, floored at 0."""
+    today = datetime.now(timezone.utc).date()
+    base = {"employee_id": hr_emp["id"],
+            "employee_name": hr_emp["name"],
+            "as_of": today.isoformat(),
+            "accrued_cents": None, "available_cents": None,
+            "outstanding_cents": _ewa_outstanding_cents(
+                conn, hr_emp["id"]),
+            "committed_cents": _ewa_committed_cents(
+                conn, hr_emp["id"]),
+            "accrual_start": None, "last_paid_period_end": None,
+            "hours": None, "basis": None,
+            "reason": None, "label": "Estimate only — not a "
+            "payroll calculation"}
+    payroll_id = hr_emp["payroll_employee_id"]
+    if not payroll_id:
+        base["reason"] = ("cannot estimate: no payroll record is "
+                          "linked to your HR record — ask an admin "
+                          "to link one")
+        return base
+    pay_emp = conn.execute(
+        "SELECT * FROM erp_acct_employees WHERE id = ?",
+        (payroll_id,)).fetchone()
+    if not pay_emp:
+        base["reason"] = ("cannot estimate: the linked payroll "
+                          "record no longer exists")
+        return base
+    last = conn.execute(
+        "SELECT MAX(r.period_end) AS pe FROM erp_acct_payruns r"
+        " JOIN erp_acct_payrun_lines l ON l.payrun_id = r.id"
+        " WHERE l.employee_id = ? AND r.status = 'paid'",
+        (payroll_id,)).fetchone()
+    last_end = last["pe"] if last else None
+    base["last_paid_period_end"] = last_end
+    if last_end:
+        try:
+            start = (datetime.strptime(last_end, "%Y-%m-%d").date()
+                     + timedelta(days=1))
+        except ValueError:
+            base["reason"] = ("cannot estimate: the last paid pay "
+                              "run has an unreadable period end")
+            return base
+    else:
+        hire = (hr_emp["hire_date"] or "").strip()
+        try:
+            start = datetime.strptime(hire, "%Y-%m-%d").date()
+        except (ValueError, TypeError):
+            base["reason"] = ("cannot estimate: no paid pay run "
+                              "yet and no hire date on file")
+            return base
+    base["accrual_start"] = start.isoformat()
+    if start > today:
+        base.update(accrued_cents=0, available_cents=0,
+                    basis="the current pay period has not started "
+                          "accruing yet (last paid period ended "
+                          "%s)" % last_end)
+        return base
+    rate = int(pay_emp["rate_cents"] or 0)
+    if rate <= 0:
+        base["reason"] = ("cannot estimate: no pay rate on the "
+                          "payroll record")
+        return base
+    if pay_emp["pay_type"] == "salary":
+        periods = ERP_PAYROLL_SCHEDULES.get(
+            pay_emp["pay_schedule"], 26)
+        days = (today - start).days + 1
+        accrued = int(rate * days / 365.0 + 0.5)
+        cap = _acct_round_div(rate, periods)
+        capped = accrued > cap
+        accrued = min(accrued, cap)
+        base.update(
+            accrued_cents=accrued,
+            basis="salary pro-rated %d day(s) since %s%s"
+                  % (days, start.isoformat(),
+                     ", capped at one pay period's gross"
+                     if capped else ""))
+    else:
+        start_s, today_s = start.isoformat(), today.isoformat()
+        hours = 0.0
+        records = 0
+        accrued = 0
+        for r in conn.execute(
+                "SELECT hours FROM erp_store_timeclock"
+                " WHERE employee_id = ? AND hours IS NOT NULL"
+                " AND hours > 0 AND substr(clock_in, 1, 10) >= ?"
+                " AND substr(clock_in, 1, 10) <= ?",
+                (hr_emp["id"], start_s, today_s)).fetchall():
+            hours += float(r["hours"])
+            records += 1
+        accrued += int(hours * rate + 0.5)
+        hr_hours = 0.0
+        for r in conn.execute(
+                "SELECT t.hours, t.cash_owed_cents,"
+                " t.cash_paid_cents FROM erp_hr_time_records t"
+                " JOIN erp_hr_events ev ON ev.id = t.event_id"
+                " WHERE t.employee_id = ?"
+                " AND t.approval_status = 'approved'"
+                " AND ev.date >= ? AND ev.date <= ?",
+                (hr_emp["id"], start_s, today_s)).fetchall():
+            records += 1
+            hr_hours += float(r["hours"] or 0)
+            if r["cash_owed_cents"] is not None:
+                accrued += max(0, int(r["cash_owed_cents"])
+                               - int(r["cash_paid_cents"] or 0))
+            else:
+                accrued += int(float(r["hours"] or 0) * rate + 0.5)
+        punch_hours = 0.0
+        try:
+            pairs, _unpaired = _tc_pairing(conn)
+        except Exception:
+            pairs = []
+        for p in pairs:
+            if int(p["employee_id"]) != int(hr_emp["id"]):
+                continue
+            if (p["in_punch"]["timecard_id"]
+                    or p["out_punch"]["timecard_id"]):
+                continue  # converted: already in the timeclock
+            day = (p["in_punch"]["punched_at"] or "")[:10]
+            if start_s <= day <= today_s and p["net_hours"] > 0:
+                punch_hours += float(p["net_hours"])
+                records += 1
+        accrued += int(punch_hours * rate + 0.5)
+        total_hours = round(hours + hr_hours + punch_hours, 2)
+        if records == 0:
+            base["reason"] = ("cannot estimate: no recorded hours "
+                              "since %s (closed timeclock rows, "
+                              "approved time records, or paired "
+                              "punches)" % start_s)
+            return base
+        base.update(
+            accrued_cents=accrued, hours=total_hours,
+            basis="%.2f recorded hour(s) since %s at straight-"
+                  "time rate (overtime premium not estimated)"
+                  % (total_hours, start_s))
+    base["available_cents"] = max(
+        0, base["accrued_cents"] - base["outstanding_cents"]
+        - base["committed_cents"])
+    return base
+
+
+def _ewa_max_requestable(config, estimate):
+    """(max_cents or None, refusal_reason or None)."""
+    if not config["enabled"]:
+        return None, ("earned wage access is not enabled — an "
+                      "admin must turn it on and set caps first")
+    if (config["max_pct_of_earned_bps"] is None
+            and config["max_amount_cents"] is None):
+        return None, ("earned wage access caps are not set — an "
+                      "admin must set a maximum percent of earned "
+                      "wages and/or a maximum amount first")
+    if estimate["available_cents"] is None:
+        return None, estimate["reason"] or "cannot estimate"
+    cap = estimate["available_cents"]
+    if config["max_pct_of_earned_bps"] is not None:
+        cap = min(cap, estimate["accrued_cents"]
+                  * int(config["max_pct_of_earned_bps"]) // 10000
+                  - estimate["outstanding_cents"]
+                  - estimate["committed_cents"])
+    if config["max_amount_cents"] is not None:
+        cap = min(cap, int(config["max_amount_cents"]))
+    return max(0, cap), None
+
+
+def _ewa_request_payload(conn, row):
+    d = dict(row)
+    d["outstanding_cents"] = (
+        max(0, int(row["total_owed_cents"] or 0)
+            - int(row["repaid_cents"] or 0))
+        if row["status"] in ("paid", "approved") else 0)
+    d["scheduled_cents"] = int(conn.execute(
+        "SELECT COALESCE(SUM(amount_cents), 0) AS s"
+        " FROM erp_ewa_repayments WHERE request_id = ?"
+        " AND status = 'scheduled'", (row["id"],)).fetchone()["s"]
+        or 0)
+    emp = conn.execute(
+        "SELECT name FROM erp_hr_employees WHERE id = ?",
+        (row["employee_id"],)).fetchone()
+    d["employee_name"] = emp["name"] if emp else ""
+    d["repayments"] = [dict(r) for r in conn.execute(
+        "SELECT * FROM erp_ewa_repayments WHERE request_id = ?"
+        " ORDER BY id", (row["id"],)).fetchall()]
+    return d
+
+
+def _ewa_get_request(conn, request_id):
+    return conn.execute(
+        "SELECT * FROM erp_ewa_requests WHERE id = ?",
+        (request_id,)).fetchone()
+
+
+def _ewa_audit(conn, actor, action, request_id, detail):
+    _erp_staff_audit(conn, actor, action, "ewa_request",
+                     request_id, detail)
+
+
+# ---- EWA repayment wiring into pay runs ----
+
+def _ewa_schedule_deduction(conn, actor, run_id, line_id):
+    """Reserve an EWA repayment deduction on a DRAFT pay-run
+    line. Called by every line-creation path (manual run, HR
+    feed, store feed) inside the caller's transaction. Caps at
+    net minus the configured net-pay floor (default floor $0:
+    never more than net); allocates oldest paid advance first;
+    partial allocation carries the balance. Returns the
+    deduction in cents (0 when nothing is outstanding)."""
+    line = conn.execute(
+        "SELECT * FROM erp_acct_payrun_lines WHERE id = ?",
+        (line_id,)).fetchone()
+    if not line:
+        return 0
+    existing = int(line["ewa_deduction_cents"] or 0) \
+        if "ewa_deduction_cents" in line.keys() else 0
+    if existing:
+        return existing
+    config = _ewa_config_payload(conn)
+    floor = int(config["min_net_pay_cents"] or 0)
+    capacity = max(0, int(line["net_cents"] or 0) - floor)
+    if capacity <= 0:
+        return 0
+    advances = conn.execute(
+        "SELECT * FROM erp_ewa_requests"
+        " WHERE payroll_employee_id = ? AND status = 'paid'"
+        " ORDER BY paid_date, id", (line["employee_id"],)).fetchall()
+    now = datetime.now(timezone.utc).isoformat()
+    total = 0
+    for adv in advances:
+        if capacity - total <= 0:
+            break
+        scheduled = int(conn.execute(
+            "SELECT COALESCE(SUM(amount_cents), 0) AS s"
+            " FROM erp_ewa_repayments WHERE request_id = ?"
+            " AND status = 'scheduled'",
+            (adv["id"],)).fetchone()["s"] or 0)
+        due = (int(adv["total_owed_cents"] or 0)
+               - int(adv["repaid_cents"] or 0) - scheduled)
+        take = min(due, capacity - total)
+        if take <= 0:
+            continue
+        conn.execute(
+            "INSERT INTO erp_ewa_repayments (request_id,"
+            " employee_id, payroll_employee_id, payrun_id,"
+            " payrun_line_id, amount_cents, kind, status,"
+            " created_by, created_at, updated_by, updated_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, 'payroll_deduction',"
+            " 'scheduled', ?, ?, ?, ?)",
+            (adv["id"], adv["employee_id"], line["employee_id"],
+             run_id, line_id, take, actor or "", now,
+             actor or "", now))
+        total += take
+    if total <= 0:
+        return 0
+    new_net = int(line["net_cents"] or 0) - total
+    try:
+        stub = json.loads(line["pay_stub_json"] or "{}")
+    except (ValueError, TypeError):
+        stub = {}
+    if not isinstance(stub, dict):
+        stub = {}
+    stub["ewa_deduction_cents"] = total
+    stub["ewa_deduction_label"] = "EWA advance repayment"
+    stub["net_cents"] = new_net
+    conn.execute(
+        "UPDATE erp_acct_payrun_lines SET ewa_deduction_cents = ?,"
+        " net_cents = ?, pay_stub_json = ? WHERE id = ?",
+        (total, new_net, json.dumps(stub), line_id))
+    conn.execute(
+        "UPDATE erp_acct_payruns SET ewa_deduction_cents ="
+        " ewa_deduction_cents + ?, net_cents = net_cents - ?"
+        " WHERE id = ?", (total, total, run_id))
+    _acct_audit(conn, actor, "payroll.ewa.deduction_scheduled",
+                "payroll_run", run_id,
+                "EWA advance repayment deduction %d cents "
+                "scheduled on line #%d (net now %d)"
+                % (total, line_id, new_net))
+    return total
+
+
+def _ewa_release_line_deduction(conn, actor, line_id, reason):
+    """Release a scheduled deduction (draft lines only; caller
+    checks run status). Restores line/run nets, marks the
+    repayment rows released (never deleted). Returns cents."""
+    line = conn.execute(
+        "SELECT * FROM erp_acct_payrun_lines WHERE id = ?",
+        (line_id,)).fetchone()
+    if not line:
+        return 0
+    amount = int(line["ewa_deduction_cents"] or 0) \
+        if "ewa_deduction_cents" in line.keys() else 0
+    if amount <= 0:
+        return 0
+    now = datetime.now(timezone.utc).isoformat()
+    conn.execute(
+        "UPDATE erp_ewa_repayments SET status = 'released',"
+        " notes = ?, updated_by = ?, updated_at = ?"
+        " WHERE payrun_line_id = ? AND status = 'scheduled'",
+        (reason, actor or "", now, line_id))
+    new_net = int(line["net_cents"] or 0) + amount
+    try:
+        stub = json.loads(line["pay_stub_json"] or "{}")
+    except (ValueError, TypeError):
+        stub = {}
+    if isinstance(stub, dict):
+        stub["ewa_deduction_cents"] = 0
+        stub["net_cents"] = new_net
+    conn.execute(
+        "UPDATE erp_acct_payrun_lines SET ewa_deduction_cents = 0,"
+        " net_cents = ?, pay_stub_json = ? WHERE id = ?",
+        (new_net, json.dumps(stub), line_id))
+    conn.execute(
+        "UPDATE erp_acct_payruns SET ewa_deduction_cents ="
+        " ewa_deduction_cents - ?, net_cents = net_cents + ?"
+        " WHERE id = ?", (amount, amount, line["payrun_id"]))
+    _acct_audit(conn, actor, "payroll.ewa.deduction_released",
+                "payroll_run", line["payrun_id"],
+                "EWA deduction %d cents released from line #%d "
+                "(%s)" % (amount, line_id, reason))
+    return amount
+
+
+def _ewa_apply_run_repayments(conn, actor, run_id):
+    """When a pay run is PAID: scheduled deductions become
+    applied, advance balances fall, fully repaid advances flip
+    to 'repaid'. Caller commits; the pay journal credits 1150
+    for the run's ewa_deduction_cents."""
+    now = datetime.now(timezone.utc).isoformat()
+    rows = conn.execute(
+        "SELECT * FROM erp_ewa_repayments WHERE payrun_id = ?"
+        " AND status = 'scheduled' ORDER BY id",
+        (run_id,)).fetchall()
+    for rep in rows:
+        conn.execute(
+            "UPDATE erp_ewa_repayments SET status = 'applied',"
+            " applied_at = ?, updated_by = ?, updated_at = ?"
+            " WHERE id = ?", (now, actor or "", now, rep["id"]))
+        adv = _ewa_get_request(conn, rep["request_id"])
+        if not adv:
+            continue
+        repaid = int(adv["repaid_cents"] or 0) \
+            + int(rep["amount_cents"] or 0)
+        status = ("repaid" if repaid
+                  >= int(adv["total_owed_cents"] or 0)
+                  else adv["status"])
+        conn.execute(
+            "UPDATE erp_ewa_requests SET repaid_cents = ?,"
+            " status = ?, repay_payrun_id = ?, updated_by = ?,"
+            " updated_at = ? WHERE id = ?",
+            (repaid, status, run_id, actor or "", now, adv["id"]))
+        _ewa_audit(conn, actor, "ewa.repayment.payroll",
+                   adv["id"],
+                   "advance #%d repaid %d cents via pay run #%d"
+                   " (balance %d)" % (
+                       adv["id"], int(rep["amount_cents"] or 0),
+                       run_id,
+                       max(0, int(adv["total_owed_cents"] or 0)
+                           - repaid)))
+    return len(rows)
+
+
+# ---- EWA endpoints: employee (My HR, own only) ----
+
+@app.get("/api/erp/hr/me/ewa")
+def hr_my_ewa():
+    """Own earned-wage-access picture: config summary, earned
+    estimate, max requestable, own request history."""
+    _, err = _require_erp()
+    if err:
+        return err
+    conn = db()
+    emp, err_resp = _hr_me_resolve(conn)
+    if err_resp:
+        conn.close()
+        return err_resp
+    config = _ewa_config_payload(conn)
+    estimate = _ewa_estimate(conn, emp)
+    max_req, refusal = _ewa_max_requestable(config, estimate)
+    rows = conn.execute(
+        "SELECT * FROM erp_ewa_requests WHERE employee_id = ?"
+        " ORDER BY id DESC", (emp["id"],)).fetchall()
+    out = {"config": config, "estimate": estimate,
+           "max_requestable_cents": max_req,
+           "refusal_reason": refusal,
+           "requests": [_ewa_request_payload(conn, r)
+                        for r in rows]}
+    conn.close()
+    return jsonify(out)
+
+
+@app.post("/api/erp/hr/me/ewa/requests")
+def hr_my_ewa_request():
+    """Request an advance against own earned wages (201).
+    Refused honestly when disabled, uncapped, unestimable, or
+    outside the configured caps."""
+    actor, err = _require_erp()
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    amount = _acct_int_cents(data.get("amount_cents"))
+    if amount is None or amount <= 0:
+        return jsonify(error="amount_cents must be whole cents "
+                             "greater than zero"), 400
+    notes = data.get("notes") or ""
+    if not isinstance(notes, str) or len(notes) > 500:
+        return jsonify(error="notes must be 500 characters or "
+                             "fewer"), 400
+    conn = db()
+    emp, err_resp = _hr_me_resolve(conn)
+    if err_resp:
+        conn.close()
+        return err_resp
+    if not int(emp["active"] or 0):
+        conn.close()
+        return jsonify(error="your HR record is inactive — "
+                             "advances are for active employees"), 400
+    config = _ewa_config_payload(conn)
+    estimate = _ewa_estimate(conn, emp)
+    max_req, refusal = _ewa_max_requestable(config, estimate)
+    if refusal:
+        conn.close()
+        return jsonify(error=refusal), 400
+    if config["min_amount_cents"] is not None \
+            and amount < int(config["min_amount_cents"]):
+        conn.close()
+        return jsonify(error="amount is below the configured "
+                             "minimum advance"), 400
+    if amount > max_req:
+        conn.close()
+        return jsonify(error="amount exceeds the maximum you "
+                             "can request right now (%d cents)"
+                             % max_req), 400
+    if config["requests_per_period"] is not None:
+        since = estimate["accrual_start"] or "0000-01-01"
+        count = conn.execute(
+            "SELECT COUNT(*) AS c FROM erp_ewa_requests"
+            " WHERE employee_id = ?"
+            " AND status IN ('requested', 'approved', 'paid',"
+            " 'repaid') AND substr(requested_at, 1, 10) >= ?",
+            (emp["id"], since)).fetchone()["c"]
+        if int(count) >= int(config["requests_per_period"]):
+            conn.close()
+            return jsonify(error="you have reached the configured"
+                                 " number of advance requests for"
+                                 " this pay period"), 400
+    fee = int(config["fee_cents"] or 0)
+    now = datetime.now(timezone.utc).isoformat()
+    cur = conn.execute(
+        "INSERT INTO erp_ewa_requests (employee_id,"
+        " payroll_employee_id, amount_cents, fee_cents,"
+        " total_owed_cents, status, earned_estimate_cents,"
+        " estimate_basis, requested_at, notes, created_by,"
+        " created_at, updated_by, updated_at)"
+        " VALUES (?, ?, ?, ?, ?, 'requested', ?, ?, ?, ?, ?, ?,"
+        " ?, ?)",
+        (emp["id"], emp["payroll_employee_id"], amount, fee,
+         amount + fee, estimate["accrued_cents"],
+         estimate["basis"] or "", now, notes.strip(),
+         actor or "", now, actor or "", now))
+    request_id = cur.lastrowid
+    _ewa_audit(conn, actor, "ewa.request.create", request_id,
+               "advance #%d requested: %d cents (fee %d, earned"
+               " estimate %s)" % (request_id, amount, fee,
+                                  estimate["accrued_cents"]))
+    conn.commit()
+    out = _ewa_request_payload(conn, _ewa_get_request(conn,
+                                                      request_id))
+    conn.close()
+    return jsonify(request=out), 201
+
+
+@app.post("/api/erp/hr/me/ewa/requests/<int:request_id>/cancel")
+def hr_my_ewa_cancel(request_id):
+    """Cancel own still-requested advance. Another employee's
+    request is a 404 — never confirmed to exist."""
+    actor, err = _require_erp()
+    if err:
+        return err
+    conn = db()
+    emp, err_resp = _hr_me_resolve(conn)
+    if err_resp:
+        conn.close()
+        return err_resp
+    row = _ewa_get_request(conn, request_id)
+    if not row or int(row["employee_id"]) != int(emp["id"]):
+        conn.close()
+        return jsonify(error="advance request not found"), 404
+    if row["status"] != "requested":
+        conn.close()
+        return jsonify(error="only a requested advance can be "
+                             "cancelled (this one is %s)"
+                             % row["status"]), 409
+    now = datetime.now(timezone.utc).isoformat()
+    conn.execute(
+        "UPDATE erp_ewa_requests SET status = 'cancelled',"
+        " updated_by = ?, updated_at = ? WHERE id = ?",
+        (actor or "", now, request_id))
+    _ewa_audit(conn, actor, "ewa.request.cancel", request_id,
+               "advance #%d cancelled by employee" % request_id)
+    conn.commit()
+    out = _ewa_request_payload(conn, _ewa_get_request(conn,
+                                                      request_id))
+    conn.close()
+    return jsonify(request=out)
+
+
+# ---- EWA endpoints: admin / payroll ----
+
+@app.get("/api/erp/accounting/payroll/ewa/config")
+def erp_ewa_get_config():
+    _, err = _erp_check_perm("payroll.read")
+    if err:
+        return err
+    conn = db()
+    out = _ewa_config_payload(conn)
+    conn.close()
+    return jsonify(config=out)
+
+
+@app.post("/api/erp/accounting/payroll/ewa/config")
+def erp_ewa_set_config():
+    """Admin-only policy setup. Enabling requires at least one
+    cap; unset optional fields stay unset (null = no limit,
+    labelled), never invented."""
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    enabled = data.get("enabled")
+    if not isinstance(enabled, bool):
+        return jsonify(error="enabled must be true or false"), 400
+    fields = {}
+    for key, lo, hi in (("max_pct_of_earned_bps", 1, 10000),
+                        ("max_amount_cents", 1, None),
+                        ("min_amount_cents", 1, None),
+                        ("requests_per_period", 1, 100),
+                        ("min_net_pay_cents", 0, None)):
+        raw = data.get(key)
+        if raw is None:
+            fields[key] = None
+            continue
+        val = _acct_int_cents(raw)
+        if val is None or val < lo or (hi and val > hi):
+            return jsonify(error="%s is out of range" % key), 400
+        fields[key] = val
+    fee = _acct_int_cents(data.get("fee_cents", 0))
+    if fee is None or fee < 0:
+        return jsonify(error="fee_cents must be whole cents of "
+                             "zero or more"), 400
+    if fields["min_amount_cents"] is not None \
+            and fields["max_amount_cents"] is not None \
+            and fields["min_amount_cents"] \
+            > fields["max_amount_cents"]:
+        return jsonify(error="min_amount_cents cannot exceed "
+                             "max_amount_cents"), 400
+    if enabled and fields["max_pct_of_earned_bps"] is None \
+            and fields["max_amount_cents"] is None:
+        return jsonify(error="set a maximum percent of earned "
+                             "wages and/or a maximum amount "
+                             "before enabling"), 400
+    conn = db()
+    now = datetime.now(timezone.utc).isoformat()
+    conn.execute(
+        "INSERT INTO erp_ewa_config (id, enabled,"
+        " max_pct_of_earned_bps, max_amount_cents,"
+        " min_amount_cents, requests_per_period, fee_cents,"
+        " min_net_pay_cents, created_by, created_at,"
+        " updated_by, updated_at) VALUES (1, ?, ?, ?, ?, ?, ?,"
+        " ?, ?, ?, ?, ?)"
+        " ON CONFLICT(id) DO UPDATE SET enabled = excluded.enabled,"
+        " max_pct_of_earned_bps ="
+        " excluded.max_pct_of_earned_bps,"
+        " max_amount_cents = excluded.max_amount_cents,"
+        " min_amount_cents = excluded.min_amount_cents,"
+        " requests_per_period = excluded.requests_per_period,"
+        " fee_cents = excluded.fee_cents,"
+        " min_net_pay_cents = excluded.min_net_pay_cents,"
+        " updated_by = excluded.updated_by,"
+        " updated_at = excluded.updated_at",
+        (1 if enabled else 0, fields["max_pct_of_earned_bps"],
+         fields["max_amount_cents"], fields["min_amount_cents"],
+         fields["requests_per_period"], fee,
+         fields["min_net_pay_cents"], actor or "", now,
+         actor or "", now))
+    _erp_staff_audit(
+        conn, actor, "ewa.config.update", "ewa_config", 1,
+        "EWA %s, max_pct_bps %s, max_amount %s, min_amount %s,"
+        " requests_per_period %s, fee %d, min_net %s" % (
+            "enabled" if enabled else "disabled",
+            fields["max_pct_of_earned_bps"],
+            fields["max_amount_cents"], fields["min_amount_cents"],
+            fields["requests_per_period"], fee,
+            fields["min_net_pay_cents"]))
+    conn.commit()
+    out = _ewa_config_payload(conn)
+    conn.close()
+    return jsonify(config=out)
+
+
+@app.get("/api/erp/accounting/payroll/ewa")
+def erp_ewa_admin_list():
+    """Request queue + outstanding ledger with aging."""
+    _, err = _erp_check_perm("payroll.read")
+    if err:
+        return err
+    status = (request.args.get("status") or "").strip()
+    if status and status not in ERP_EWA_STATUSES:
+        return jsonify(error="status must be one of "
+                             + ", ".join(ERP_EWA_STATUSES)), 400
+    conn = db()
+    query = "SELECT * FROM erp_ewa_requests"
+    params = []
+    if status:
+        query += " WHERE status = ?"
+        params.append(status)
+    query += " ORDER BY id DESC"
+    rows = conn.execute(query, params).fetchall()
+    requests_out = [_ewa_request_payload(conn, r) for r in rows]
+    today = datetime.now(timezone.utc).date()
+    ledger = {}
+    for r in conn.execute(
+            "SELECT * FROM erp_ewa_requests WHERE status = 'paid'"
+            " ORDER BY paid_date, id").fetchall():
+        balance = (int(r["total_owed_cents"] or 0)
+                   - int(r["repaid_cents"] or 0))
+        if balance <= 0:
+            continue
+        entry = ledger.setdefault(int(r["employee_id"]), {
+            "employee_id": int(r["employee_id"]),
+            "employee_name": "", "outstanding_cents": 0,
+            "scheduled_cents": 0, "advance_count": 0,
+            "oldest_paid_date": r["paid_date"] or "",
+            "oldest_age_days": None})
+        entry["outstanding_cents"] += balance
+        entry["advance_count"] += 1
+        entry["scheduled_cents"] += int(conn.execute(
+            "SELECT COALESCE(SUM(amount_cents), 0) AS s"
+            " FROM erp_ewa_repayments WHERE request_id = ?"
+            " AND status = 'scheduled'",
+            (r["id"],)).fetchone()["s"] or 0)
+    for entry in ledger.values():
+        emp = conn.execute(
+            "SELECT name FROM erp_hr_employees WHERE id = ?",
+            (entry["employee_id"],)).fetchone()
+        entry["employee_name"] = emp["name"] if emp else ""
+        try:
+            paid_day = datetime.strptime(
+                entry["oldest_paid_date"], "%Y-%m-%d").date()
+            entry["oldest_age_days"] = (today - paid_day).days
+        except (ValueError, TypeError):
+            entry["oldest_age_days"] = None
+    out = {"config": _ewa_config_payload(conn),
+           "requests": requests_out,
+           "ledger": sorted(ledger.values(),
+                            key=lambda e: -e["outstanding_cents"]),
+           "total_outstanding_cents": sum(
+               e["outstanding_cents"] for e in ledger.values())}
+    conn.close()
+    return jsonify(out)
+
+
+@app.get("/api/erp/accounting/payroll/ewa/employees/"
+         "<int:employee_id>/estimate")
+def erp_ewa_admin_estimate(employee_id):
+    _, err = _erp_check_perm("payroll.read")
+    if err:
+        return err
+    conn = db()
+    emp = _hr_get_employee(conn, employee_id)
+    if not emp:
+        conn.close()
+        return jsonify(error="employee not found"), 404
+    config = _ewa_config_payload(conn)
+    estimate = _ewa_estimate(conn, emp)
+    max_req, refusal = _ewa_max_requestable(config, estimate)
+    conn.close()
+    return jsonify(estimate=estimate,
+                   max_requestable_cents=max_req,
+                   refusal_reason=refusal)
+
+
+def _ewa_decide(request_id, approve):
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    conn = db()
+    row = _ewa_get_request(conn, request_id)
+    if not row:
+        conn.close()
+        return jsonify(error="advance request not found"), 404
+    if row["status"] != "requested":
+        conn.close()
+        return jsonify(error="only a requested advance can be "
+                             "decided (this one is %s)"
+                             % row["status"]), 409
+    now = datetime.now(timezone.utc).isoformat()
+    if approve:
+        emp = _hr_get_employee(conn, row["employee_id"])
+        if not emp:
+            conn.close()
+            return jsonify(error="employee not found"), 404
+        config = _ewa_config_payload(conn)
+        estimate = _ewa_estimate(conn, emp)
+        max_req, refusal = _ewa_max_requestable(config, estimate)
+        if refusal:
+            conn.close()
+            return jsonify(error="cannot approve: " + refusal), 409
+        if int(row["amount_cents"]) > max_req:
+            conn.close()
+            return jsonify(error="cannot approve: the amount now"
+                                 " exceeds the maximum requestable"
+                                 " (%d cents) — deny it and have"
+                                 " the employee re-request"
+                                 % max_req), 409
+        conn.execute(
+            "UPDATE erp_ewa_requests SET status = 'approved',"
+            " decided_by = ?, decided_at = ?, updated_by = ?,"
+            " updated_at = ? WHERE id = ?",
+            (actor or "", now, actor or "", now, request_id))
+        _ewa_audit(conn, actor, "ewa.request.approve", request_id,
+                   "advance #%d approved: %d cents"
+                   % (request_id, int(row["amount_cents"])))
+    else:
+        reason = (data.get("reason") or "").strip()
+        if not reason or len(reason) > 500:
+            conn.close()
+            return jsonify(error="a denial reason is required "
+                                 "(500 characters or fewer)"), 400
+        conn.execute(
+            "UPDATE erp_ewa_requests SET status = 'denied',"
+            " decided_by = ?, decided_at = ?, denial_reason = ?,"
+            " updated_by = ?, updated_at = ? WHERE id = ?",
+            (actor or "", now, reason, actor or "", now,
+             request_id))
+        _ewa_audit(conn, actor, "ewa.request.deny", request_id,
+                   "advance #%d denied: %s" % (request_id, reason))
+    conn.commit()
+    out = _ewa_request_payload(conn, _ewa_get_request(conn,
+                                                      request_id))
+    conn.close()
+    return jsonify(request=out)
+
+
+@app.post("/api/erp/accounting/payroll/ewa/requests/"
+          "<int:request_id>/approve")
+def erp_ewa_approve(request_id):
+    return _ewa_decide(request_id, True)
+
+
+@app.post("/api/erp/accounting/payroll/ewa/requests/"
+          "<int:request_id>/deny")
+def erp_ewa_deny(request_id):
+    return _ewa_decide(request_id, False)
+
+
+@app.post("/api/erp/accounting/payroll/ewa/requests/"
+          "<int:request_id>/cancel")
+def erp_ewa_admin_cancel(request_id):
+    """Admin-cancel a requested/approved (unpaid) advance."""
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    conn = db()
+    row = _ewa_get_request(conn, request_id)
+    if not row:
+        conn.close()
+        return jsonify(error="advance request not found"), 404
+    if row["status"] not in ("requested", "approved"):
+        conn.close()
+        return jsonify(error="only a requested or approved "
+                             "advance can be cancelled (this one"
+                             " is %s)" % row["status"]), 409
+    now = datetime.now(timezone.utc).isoformat()
+    conn.execute(
+        "UPDATE erp_ewa_requests SET status = 'cancelled',"
+        " updated_by = ?, updated_at = ? WHERE id = ?",
+        (actor or "", now, request_id))
+    _ewa_audit(conn, actor, "ewa.request.cancel", request_id,
+               "advance #%d cancelled by admin" % request_id)
+    conn.commit()
+    out = _ewa_request_payload(conn, _ewa_get_request(conn,
+                                                      request_id))
+    conn.close()
+    return jsonify(request=out)
+
+
+@app.post("/api/erp/accounting/payroll/ewa/requests/"
+          "<int:request_id>/mark-paid")
+def erp_ewa_mark_paid(request_id):
+    """Record that the company paid an approved advance through
+    its normal manual payment route. Posts the receivable
+    journal; moves no money itself."""
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    ref = (data.get("payment_ref") or "").strip()
+    if not ref or len(ref) > 100:
+        return jsonify(error="payment_ref is required (the bank/"
+                             "check reference of the manual "
+                             "payment, 100 characters or fewer)"), 400
+    paid_date = (data.get("paid_date") or "").strip() \
+        or datetime.now(timezone.utc).date().isoformat()
+    if not _acct_valid_date(paid_date):
+        return jsonify(error="paid_date must be YYYY-MM-DD"), 400
+    if paid_date > datetime.now(timezone.utc).date().isoformat():
+        return jsonify(error="paid_date cannot be in the future"), 400
+    conn = db()
+    row = _ewa_get_request(conn, request_id)
+    if not row:
+        conn.close()
+        return jsonify(error="advance request not found"), 404
+    if row["status"] != "approved":
+        conn.close()
+        return jsonify(error="only an approved advance can be "
+                             "marked paid (this one is %s)"
+                             % row["status"]), 409
+    recv_id = _acct_account_id_by_code(conn, ERP_EWA_RECEIVABLE_CODE)
+    cash_id = _acct_account_id_by_code(conn, ERP_ACCT_CASH_CODE)
+    fee_id = _acct_account_id_by_code(conn, ERP_EWA_FEE_INCOME_CODE)
+    if not recv_id or not cash_id or (int(row["fee_cents"] or 0)
+                                      and not fee_id):
+        conn.close()
+        return jsonify(error="chart of accounts is missing a "
+                             "required account (1150 Employee Wage"
+                             " Advances / default cash / 4300 "
+                             "Other Income)"), 500
+    emp = _hr_get_employee(conn, row["employee_id"])
+    name = emp["name"] if emp else "employee #%d" % row["employee_id"]
+    memo = "Earned wage advance #%d — %s" % (request_id, name)
+    lines = [{"account_id": recv_id,
+              "debit_cents": int(row["total_owed_cents"]),
+              "credit_cents": 0, "memo": memo},
+             {"account_id": cash_id, "debit_cents": 0,
+              "credit_cents": int(row["amount_cents"]),
+              "memo": memo}]
+    if int(row["fee_cents"] or 0):
+        lines.append({"account_id": fee_id, "debit_cents": 0,
+                      "credit_cents": int(row["fee_cents"]),
+                      "memo": memo + " (fee)"})
+    entry_id, error = _acct_post_entry(conn, actor, paid_date,
+                                       memo, "payroll",
+                                       request_id, lines)
+    if error:
+        conn.close()
+        return jsonify(error=error), 400
+    now = datetime.now(timezone.utc).isoformat()
+    conn.execute(
+        "UPDATE erp_ewa_requests SET status = 'paid',"
+        " paid_at = ?, paid_date = ?, payment_ref = ?,"
+        " journal_entry_id = ?, updated_by = ?, updated_at = ?"
+        " WHERE id = ?",
+        (now, paid_date, ref, entry_id, actor or "", now,
+         request_id))
+    _ewa_audit(conn, actor, "ewa.request.mark_paid", request_id,
+               "advance #%d paid %d cents on %s ref %s entry #%d"
+               % (request_id, int(row["amount_cents"]), paid_date,
+                  ref, entry_id))
+    conn.commit()
+    out = _ewa_request_payload(conn, _ewa_get_request(conn,
+                                                      request_id))
+    conn.close()
+    return jsonify(request=out, journal_entry_id=entry_id)
+
+
+@app.post("/api/erp/accounting/payroll/ewa/requests/"
+          "<int:request_id>/record-repayment")
+def erp_ewa_record_repayment(request_id):
+    """Record a manual repayment outside a pay run (partial
+    allowed; balance carries). Posts debit cash / credit 1150.
+    Refuses more than the outstanding balance, and refuses to
+    double-count money already scheduled as a pay-run
+    deduction."""
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    amount = _acct_int_cents(data.get("amount_cents"))
+    if amount is None or amount <= 0:
+        return jsonify(error="amount_cents must be whole cents "
+                             "greater than zero"), 400
+    ref = (data.get("payment_ref") or "").strip()
+    if not ref or len(ref) > 100:
+        return jsonify(error="payment_ref is required (100 "
+                             "characters or fewer)"), 400
+    date = (data.get("date") or "").strip() \
+        or datetime.now(timezone.utc).date().isoformat()
+    if not _acct_valid_date(date):
+        return jsonify(error="date must be YYYY-MM-DD"), 400
+    if date > datetime.now(timezone.utc).date().isoformat():
+        return jsonify(error="date cannot be in the future"), 400
+    conn = db()
+    row = _ewa_get_request(conn, request_id)
+    if not row:
+        conn.close()
+        return jsonify(error="advance request not found"), 404
+    if row["status"] != "paid":
+        conn.close()
+        return jsonify(error="only a paid advance can be repaid"
+                             " (this one is %s)" % row["status"]), 409
+    scheduled = int(conn.execute(
+        "SELECT COALESCE(SUM(amount_cents), 0) AS s"
+        " FROM erp_ewa_repayments WHERE request_id = ?"
+        " AND status = 'scheduled'", (request_id,)).fetchone()["s"]
+        or 0)
+    balance = (int(row["total_owed_cents"] or 0)
+               - int(row["repaid_cents"] or 0) - scheduled)
+    if amount > balance:
+        conn.close()
+        return jsonify(error="amount exceeds the repayable "
+                             "balance (%d cents; %d already "
+                             "scheduled as a pay-run deduction)"
+                             % (max(0, balance), scheduled)), 400
+    recv_id = _acct_account_id_by_code(conn, ERP_EWA_RECEIVABLE_CODE)
+    cash_id = _acct_account_id_by_code(conn, ERP_ACCT_CASH_CODE)
+    if not recv_id or not cash_id:
+        conn.close()
+        return jsonify(error="chart of accounts is missing a "
+                             "required account (1150 / default "
+                             "cash)"), 500
+    emp = _hr_get_employee(conn, row["employee_id"])
+    name = emp["name"] if emp else "employee #%d" % row["employee_id"]
+    memo = "Earned wage advance #%d repayment — %s" % (request_id,
+                                                       name)
+    entry_id, error = _acct_post_entry(
+        conn, actor, date, memo, "payroll", request_id,
+        [{"account_id": cash_id, "debit_cents": amount,
+          "credit_cents": 0, "memo": memo},
+         {"account_id": recv_id, "debit_cents": 0,
+          "credit_cents": amount, "memo": memo}])
+    if error:
+        conn.close()
+        return jsonify(error=error), 400
+    now = datetime.now(timezone.utc).isoformat()
+    conn.execute(
+        "INSERT INTO erp_ewa_repayments (request_id, employee_id,"
+        " payroll_employee_id, amount_cents, kind, status,"
+        " applied_at, payment_ref, journal_entry_id,"
+        " created_by, created_at, updated_by, updated_at)"
+        " VALUES (?, ?, ?, ?, 'manual', 'applied', ?, ?, ?, ?,"
+        " ?, ?, ?)",
+        (request_id, row["employee_id"],
+         row["payroll_employee_id"], amount, now, ref, entry_id,
+         actor or "", now, actor or "", now))
+    repaid = int(row["repaid_cents"] or 0) + amount
+    status = ("repaid" if repaid
+              >= int(row["total_owed_cents"] or 0) else "paid")
+    conn.execute(
+        "UPDATE erp_ewa_requests SET repaid_cents = ?,"
+        " status = ?, updated_by = ?, updated_at = ? WHERE id = ?",
+        (repaid, status, actor or "", now, request_id))
+    _ewa_audit(conn, actor, "ewa.repayment.manual", request_id,
+               "advance #%d manual repayment %d cents ref %s "
+               "entry #%d (balance %d)"
+               % (request_id, amount, ref, entry_id,
+                  max(0, int(row["total_owed_cents"] or 0)
+                      - repaid)))
+    conn.commit()
+    out = _ewa_request_payload(conn, _ewa_get_request(conn,
+                                                      request_id))
+    conn.close()
+    return jsonify(request=out, journal_entry_id=entry_id)
+
+
+@app.post("/api/erp/accounting/payroll/ewa/payrun-lines/"
+          "<int:line_id>/release-deduction")
+def erp_ewa_release_deduction(line_id):
+    """Admin: release a scheduled EWA deduction from a DRAFT
+    pay-run line (nets restored; the balance stays outstanding
+    for a later run or manual repayment)."""
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    conn = db()
+    line = conn.execute(
+        "SELECT l.*, r.status AS run_status"
+        " FROM erp_acct_payrun_lines l"
+        " JOIN erp_acct_payruns r ON r.id = l.payrun_id"
+        " WHERE l.id = ?", (line_id,)).fetchone()
+    if not line:
+        conn.close()
+        return jsonify(error="pay run line not found"), 404
+    if line["run_status"] != "draft":
+        conn.close()
+        return jsonify(error="only a draft pay run's deduction "
+                             "can be released (this run is %s)"
+                             % line["run_status"]), 409
+    amount = _ewa_release_line_deduction(
+        conn, actor, line_id, "released by admin")
+    if not amount:
+        conn.close()
+        return jsonify(error="this line has no scheduled EWA "
+                             "deduction"), 409
+    conn.commit()
+    run = conn.execute("SELECT * FROM erp_acct_payruns WHERE id = ?",
+                       (line["payrun_id"],)).fetchone()
+    out = _acct_payrun_dict(conn, run)
+    conn.close()
+    return jsonify(run=out, released_cents=amount)
+
+
+
+# ---- Phase 2 module 10: employee listening / pulse surveys ----
+# (SOPs 12.69-12.70). Distinct from the Dept 8 customer surveys
+# (erp_mkt_surveys, public link + NPS): these are internal, answered
+# from My HR by a resolved employee, and anonymous by default.
+#
+# Anonymity mechanism, precisely:
+# * An anonymous response row carries NO employee id
+#   (respondent_employee_id stays NULL), no timestamp finer than
+#   the calendar date, and only a department/site snapshot used
+#   for breakdowns that are suppressed below min_group_size.
+# * One-response-per-employee uses erp_survey_participation:
+#   (survey_id, token_hash, submitted_date) in a WITHOUT ROWID
+#   table -- no response foreign key, no employee id, no rowid or
+#   insertion order that could be lined up against response ids.
+#   token_hash = HMAC-SHA256(key, "survey:<id>:employee:<id>")
+#   where key is the server AUTH_SECRET (env only, never in the
+#   DB); if AUTH_SECRET is unset the per-survey random token_salt
+#   is the key instead. Limits, honestly: whoever holds BOTH the
+#   DB and AUTH_SECRET (or the salt, in the fallback) could test
+#   candidate employee ids and learn WHO participated -- but still
+#   cannot link a token to a response row, because nothing joins
+#   them. Rotating AUTH_SECRET mid-survey breaks the double-
+#   response check for earlier respondents. Free-text answers can
+#   self-identify by content; the UI warns respondents, and free
+#   text is returned as a shuffled list with no metadata.
+# * Submissions are never audit-logged (actor+time would be a
+#   link). Only admin lifecycle actions (create/update/open/close)
+#   go to the staff audit log.
+# * Results suppression: per-question aggregates and free text are
+#   withheld while total responses < min_group_size (default 5,
+#   admin-configurable per survey, labelled in the UI); department
+#   and site breakdown groups below the threshold are shown only
+#   as "suppressed: fewer than N responses". A non-anonymous
+#   survey is the explicit exception: attribution is stored and
+#   shown, and respondents are told before answering.
+
+_EMP_SURVEY_QUESTION_TYPES = ("scale_1_5", "yes_no", "single_choice",
+                          "multi_choice", "free_text")
+_SURVEY_AUDIENCE_TYPES = ("all", "department", "site")
+_SURVEY_SITES = ("store", "corporate", "warehouse")
+_SURVEY_ANONYMITY_NOTICE = (
+    "This survey is anonymous. Your answers are stored without "
+    "your name or employee record, with only the date (not the "
+    "time) and your department/site for group breakdowns. A "
+    "separate one-way token records that you responded so nobody "
+    "can answer twice; it cannot be linked to your answers. "
+    "Results for any group with fewer responses than the survey's "
+    "minimum group size are suppressed. Please do not put your "
+    "name or identifying details in free-text answers.")
+_SURVEY_IDENTIFIED_NOTICE = (
+    "This survey is NOT anonymous. Your name will be stored with "
+    "your answers and shown to admins with the results.")
+# Starter question sets an admin can copy into a draft and edit.
+# Labelled templates only -- not validated instruments, and no
+# score from them is a benchmark.
+_SURVEY_TEMPLATES = [
+    {"key": "engagement_pulse", "label": "Engagement pulse (starter template)",
+     "title": "Engagement pulse",
+     "description": "A short recurring check on how work feels. "
+                    "Starter template -- edit freely; not a "
+                    "validated instrument.",
+     "questions": [
+         {"question_type": "scale_1_5", "required": True,
+          "prompt": "I feel valued for the work I do."},
+         {"question_type": "scale_1_5", "required": True,
+          "prompt": "I have what I need to do my job well."},
+         {"question_type": "scale_1_5", "required": True,
+          "prompt": "I would recommend Pop-A-Licious as a place to work."},
+         {"question_type": "scale_1_5", "required": False,
+          "prompt": "My workload this period felt manageable."},
+         {"question_type": "free_text", "required": False,
+          "prompt": "What is one thing that would make work better?"}]},
+    {"key": "manager_checkin", "label": "Manager check-in (starter template)",
+     "title": "Manager check-in",
+     "description": "How support from your manager is landing. "
+                    "Starter template -- edit freely; not a "
+                    "validated instrument.",
+     "questions": [
+         {"question_type": "scale_1_5", "required": True,
+          "prompt": "My manager gives me useful feedback."},
+         {"question_type": "scale_1_5", "required": True,
+          "prompt": "I can raise a problem with my manager safely."},
+         {"question_type": "yes_no", "required": False,
+          "prompt": "Did you have a one-on-one with your manager "
+                    "in the last month?"},
+         {"question_type": "free_text", "required": False,
+          "prompt": "What should your manager keep doing, and what "
+                    "should change?"}]},
+    {"key": "onboarding_30", "label": "Onboarding 30-day (starter template)",
+     "title": "Onboarding check-in",
+     "description": "For people in their first weeks. Starter "
+                    "template -- edit freely; not a validated "
+                    "instrument.",
+     "questions": [
+         {"question_type": "scale_1_5", "required": True,
+          "prompt": "I understood what was expected of me in my "
+                    "first weeks."},
+         {"question_type": "scale_1_5", "required": True,
+          "prompt": "My training prepared me for the job."},
+         {"question_type": "single_choice", "required": False,
+          "prompt": "What was hardest to learn?",
+          "options": ["Recipes / production", "Register / POS",
+                      "Food safety rules", "Schedules / timekeeping",
+                      "Something else"]},
+         {"question_type": "free_text", "required": False,
+          "prompt": "What do you wish someone had told you on day one?"}]},
+    {"key": "safety_climate", "label": "Safety climate (starter template)",
+     "title": "Safety climate pulse",
+     "description": "Whether safety feels real on the floor. "
+                    "Starter template -- edit freely; not a "
+                    "validated instrument.",
+     "questions": [
+         {"question_type": "scale_1_5", "required": True,
+          "prompt": "I can stop and raise a safety concern without "
+                    "fear of getting in trouble."},
+         {"question_type": "scale_1_5", "required": True,
+          "prompt": "Equipment I use is maintained and safe."},
+         {"question_type": "yes_no", "required": False,
+          "prompt": "Have you seen a hazard go unreported in the "
+                    "last month?"},
+         {"question_type": "free_text", "required": False,
+          "prompt": "Any hazard or near-miss we should know about? "
+                    "(For anything urgent, tell a manager or use "
+                    "Ask HR -- do not wait for survey results.)"}]},
+]
+
+
+def _survey_today():
+    return datetime.now(timezone.utc).date().isoformat()
+
+
+def _survey_token(survey, employee_id):
+    key = (AUTH_SECRET or survey["token_salt"] or "").encode()
+    msg = ("survey:%d:employee:%d"
+           % (survey["id"], int(employee_id))).encode()
+    return hmac.new(key, msg, hashlib.sha256).hexdigest()
+
+
+def _survey_questions(conn, survey_id):
+    out = []
+    for r in conn.execute(
+            "SELECT * FROM erp_survey_questions WHERE survey_id = ?"
+            " ORDER BY position, id", (survey_id,)).fetchall():
+        try:
+            options = json.loads(r["options_json"] or "[]")
+        except (TypeError, ValueError):
+            options = []
+        out.append({"id": r["id"], "survey_id": r["survey_id"],
+                    "position": r["position"],
+                    "question_type": r["question_type"],
+                    "prompt": r["prompt"], "options": options,
+                    "required": bool(r["required"])})
+    return out
+
+
+def _survey_dict(conn, row, with_questions=False):
+    responses = conn.execute(
+        "SELECT COUNT(*) FROM erp_survey_responses WHERE survey_id = ?",
+        (row["id"],)).fetchone()[0]
+    out = {"id": row["id"], "title": row["title"],
+           "description": row["description"], "status": row["status"],
+           "opens_on": row["opens_on"], "closes_on": row["closes_on"],
+           "anonymous": bool(row["anonymous"]),
+           "min_group_size": row["min_group_size"],
+           "audience_type": row["audience_type"],
+           "audience_value": row["audience_value"],
+           "response_count": responses,
+           "created_by": row["created_by"],
+           "created_at": row["created_at"],
+           "updated_by": row["updated_by"],
+           "updated_at": row["updated_at"]}
+    if with_questions:
+        out["questions"] = _survey_questions(conn, row["id"])
+    return out
+
+
+def _survey_row(conn, survey_id):
+    try:
+        survey_id = int(survey_id)
+    except (TypeError, ValueError):
+        return None
+    return conn.execute("SELECT * FROM erp_surveys WHERE id = ?",
+                        (survey_id,)).fetchone()
+
+
+def _survey_validate_fields(data, base=None):
+    """Validate survey fields; base (existing row dict) supplies
+    defaults for partial updates. Returns (fields, error)."""
+    def pick(key, default):
+        if key in data and data.get(key) is not None:
+            return data.get(key)
+        if base is not None:
+            return base.get(key, default)
+        return default
+    title = str(pick("title", "") or "").strip()
+    if not title:
+        return None, "title is required"
+    if len(title) > 200:
+        return None, "title must be 200 characters or fewer"
+    description = str(pick("description", "") or "").strip()
+    if len(description) > 2000:
+        return None, "description must be 2000 characters or fewer"
+    anonymous = pick("anonymous", True)
+    if not isinstance(anonymous, bool):
+        return None, "anonymous must be true or false"
+    min_group = pick("min_group_size", 5)
+    if isinstance(min_group, bool) or not isinstance(min_group, int) \
+            or min_group < 1 or min_group > 1000:
+        return None, ("min_group_size must be a whole number "
+                      "between 1 and 1000 (default 5)")
+    audience_type = str(pick("audience_type", "all") or "all").strip()
+    if audience_type not in _SURVEY_AUDIENCE_TYPES:
+        return None, ("audience_type must be one of: "
+                      + ", ".join(_SURVEY_AUDIENCE_TYPES))
+    audience_value = str(pick("audience_value", "") or "").strip()
+    if audience_type == "all":
+        audience_value = ""
+    elif not audience_value:
+        return None, ("audience_value is required when the audience "
+                      "is a department or site")
+    elif len(audience_value) > 100:
+        return None, "audience_value must be 100 characters or fewer"
+    elif audience_type == "site" \
+            and audience_value.lower() not in _SURVEY_SITES:
+        return None, ("site audience_value must be one of: "
+                      + ", ".join(_SURVEY_SITES))
+    dates = {}
+    for key in ("opens_on", "closes_on"):
+        val = str(pick(key, "") or "").strip()
+        if val:
+            try:
+                datetime.strptime(val, "%Y-%m-%d")
+            except ValueError:
+                return None, key + " must be a YYYY-MM-DD date or blank"
+        dates[key] = val
+    if dates["opens_on"] and dates["closes_on"] \
+            and dates["closes_on"] < dates["opens_on"]:
+        return None, "closes_on cannot be before opens_on"
+    return {"title": title, "description": description,
+            "anonymous": 1 if anonymous else 0,
+            "min_group_size": min_group,
+            "audience_type": audience_type,
+            "audience_value": audience_value,
+            "opens_on": dates["opens_on"],
+            "closes_on": dates["closes_on"]}, None
+
+
+def _survey_validate_questions(raw):
+    """Returns (clean list, error)."""
+    if raw is None:
+        return [], None
+    if not isinstance(raw, list) or len(raw) > 50:
+        return None, "questions must be a list of at most 50"
+    clean = []
+    for i, q in enumerate(raw):
+        if not isinstance(q, dict):
+            return None, "question %d must be an object" % (i + 1)
+        qtype = str(q.get("question_type") or "").strip()
+        if qtype not in _EMP_SURVEY_QUESTION_TYPES:
+            return None, ("question %d type must be one of: %s"
+                          % (i + 1, ", ".join(_EMP_SURVEY_QUESTION_TYPES)))
+        prompt = str(q.get("prompt") or "").strip()
+        if not prompt or len(prompt) > 500:
+            return None, ("question %d prompt is required (500 "
+                          "characters or fewer)" % (i + 1))
+        options = q.get("options") or []
+        if qtype in ("single_choice", "multi_choice"):
+            if not isinstance(options, list) or not (2 <= len(options) <= 20):
+                return None, ("question %d needs 2-20 options" % (i + 1))
+            options = [str(o).strip() for o in options]
+            if any(not o or len(o) > 200 for o in options) \
+                    or len(set(options)) != len(options):
+                return None, ("question %d options must be unique, "
+                              "non-blank, 200 characters or fewer"
+                              % (i + 1))
+        else:
+            options = []
+        clean.append({"position": i, "question_type": qtype,
+                      "prompt": prompt, "options": options,
+                      "required": 1 if q.get("required") else 0})
+    return clean, None
+
+
+def _survey_write_questions(conn, survey_id, questions):
+    conn.execute("DELETE FROM erp_survey_questions WHERE survey_id = ?",
+                 (survey_id,))
+    for q in questions:
+        conn.execute(
+            "INSERT INTO erp_survey_questions (survey_id, position,"
+            " question_type, prompt, options_json, required)"
+            " VALUES (?, ?, ?, ?, ?, ?)",
+            (survey_id, q["position"], q["question_type"], q["prompt"],
+             json.dumps(q["options"]), q["required"]))
+
+
+def _survey_audience_match(survey, emp):
+    atype = survey["audience_type"]
+    if atype == "all":
+        return True
+    want = (survey["audience_value"] or "").strip().lower()
+    if atype == "department":
+        return (emp["department"] or "").strip().lower() == want
+    site = emp["work_site"] if "work_site" in emp.keys() else None
+    return (site or "").strip().lower() == want
+
+
+def _survey_eligible_count(conn, survey):
+    n = 0
+    for emp in conn.execute(
+            "SELECT * FROM erp_hr_employees WHERE active = 1").fetchall():
+        if _survey_audience_match(survey, emp):
+            n += 1
+    return n
+
+
+def _survey_is_answerable(survey, today=None):
+    today = today or _survey_today()
+    if survey["status"] != "open":
+        return False
+    if survey["opens_on"] and today < survey["opens_on"]:
+        return False
+    if survey["closes_on"] and today > survey["closes_on"]:
+        return False
+    return True
+
+
+@app.get("/api/erp/hr/surveys")
+def hr_surveys_list():
+    """Admin: all employee surveys + starter templates."""
+    _, err = _require_erp_admin()
+    if err:
+        return err
+    conn = db()
+    surveys = [_survey_dict(conn, r) for r in conn.execute(
+        "SELECT * FROM erp_surveys ORDER BY id DESC").fetchall()]
+    conn.close()
+    return jsonify(surveys=surveys, templates=_SURVEY_TEMPLATES,
+                   anonymity_notice=_SURVEY_ANONYMITY_NOTICE,
+                   identified_notice=_SURVEY_IDENTIFIED_NOTICE)
+
+
+@app.post("/api/erp/hr/surveys")
+def hr_surveys_create():
+    """Admin: create a draft survey, optionally from a starter
+    template (template_key) and/or with inline questions."""
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    template = None
+    if data.get("template_key"):
+        template = next((t for t in _SURVEY_TEMPLATES
+                         if t["key"] == data["template_key"]), None)
+        if not template:
+            return jsonify(error="unknown template_key"), 400
+        merged = {"title": template["title"],
+                  "description": template["description"]}
+        merged.update({k: v for k, v in data.items()
+                       if k != "template_key"})
+        data = merged
+    fields, ferr = _survey_validate_fields(data)
+    if ferr:
+        return jsonify(error=ferr), 400
+    raw_q = data.get("questions")
+    if raw_q is None and template:
+        raw_q = template["questions"]
+    questions, qerr = _survey_validate_questions(raw_q)
+    if qerr:
+        return jsonify(error=qerr), 400
+    now = datetime.now(timezone.utc).isoformat()
+    conn = db()
+    cur = conn.execute(
+        "INSERT INTO erp_surveys (title, description, status,"
+        " opens_on, closes_on, anonymous, min_group_size,"
+        " audience_type, audience_value, token_salt, created_by,"
+        " created_at, updated_by, updated_at)"
+        " VALUES (?, ?, 'draft', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (fields["title"], fields["description"], fields["opens_on"],
+         fields["closes_on"], fields["anonymous"],
+         fields["min_group_size"], fields["audience_type"],
+         fields["audience_value"], secrets.token_hex(32),
+         actor or "", now, actor or "", now))
+    survey_id = cur.lastrowid
+    _survey_write_questions(conn, survey_id, questions)
+    _erp_staff_audit(conn, actor, "hr.survey_created", "survey",
+                     survey_id,
+                     "created %s survey '%s' (draft, %d questions)"
+                     % ("anonymous" if fields["anonymous"]
+                        else "NOT anonymous", fields["title"],
+                        len(questions)))
+    conn.commit()
+    out = _survey_dict(conn, _survey_row(conn, survey_id), True)
+    conn.close()
+    return jsonify(survey=out), 201
+
+
+@app.get("/api/erp/hr/surveys/<int:survey_id>")
+def hr_surveys_detail(survey_id):
+    _, err = _require_erp_admin()
+    if err:
+        return err
+    conn = db()
+    row = _survey_row(conn, survey_id)
+    if not row:
+        conn.close()
+        return jsonify(error="survey not found"), 404
+    out = _survey_dict(conn, row, True)
+    out["eligible_count"] = _survey_eligible_count(conn, row)
+    conn.close()
+    return jsonify(survey=out)
+
+
+@app.post("/api/erp/hr/surveys/<int:survey_id>/update")
+def hr_surveys_update(survey_id):
+    """Admin: edit a DRAFT survey (fields and/or questions).
+    Once open, questions and anonymity are locked -- changing them
+    mid-flight would break the promise respondents answered under.
+    min_group_size may still be raised/lowered while open/closed
+    (it only widens/narrows suppression on read)."""
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    conn = db()
+    row = _survey_row(conn, survey_id)
+    if not row:
+        conn.close()
+        return jsonify(error="survey not found"), 404
+    if row["status"] != "draft":
+        if set(data) - {"min_group_size"}:
+            conn.close()
+            return jsonify(error="only a draft survey can be edited; "
+                                 "an open/closed survey allows only "
+                                 "min_group_size changes"), 409
+        fields, ferr = _survey_validate_fields(
+            data, base=dict(_survey_dict(conn, row)))
+        if ferr:
+            conn.close()
+            return jsonify(error=ferr), 400
+        now = datetime.now(timezone.utc).isoformat()
+        conn.execute(
+            "UPDATE erp_surveys SET min_group_size = ?,"
+            " updated_by = ?, updated_at = ? WHERE id = ?",
+            (fields["min_group_size"], actor or "", now, survey_id))
+        _erp_staff_audit(conn, actor, "hr.survey_updated", "survey",
+                         survey_id,
+                         "min_group_size set to %d"
+                         % fields["min_group_size"])
+        conn.commit()
+        out = _survey_dict(conn, _survey_row(conn, survey_id), True)
+        conn.close()
+        return jsonify(survey=out)
+    fields, ferr = _survey_validate_fields(
+        data, base=dict(_survey_dict(conn, row)))
+    if ferr:
+        conn.close()
+        return jsonify(error=ferr), 400
+    questions = None
+    if "questions" in data:
+        questions, qerr = _survey_validate_questions(data.get("questions"))
+        if qerr:
+            conn.close()
+            return jsonify(error=qerr), 400
+    now = datetime.now(timezone.utc).isoformat()
+    conn.execute(
+        "UPDATE erp_surveys SET title = ?, description = ?,"
+        " opens_on = ?, closes_on = ?, anonymous = ?,"
+        " min_group_size = ?, audience_type = ?, audience_value = ?,"
+        " updated_by = ?, updated_at = ? WHERE id = ?",
+        (fields["title"], fields["description"], fields["opens_on"],
+         fields["closes_on"], fields["anonymous"],
+         fields["min_group_size"], fields["audience_type"],
+         fields["audience_value"], actor or "", now, survey_id))
+    if questions is not None:
+        _survey_write_questions(conn, survey_id, questions)
+    _erp_staff_audit(conn, actor, "hr.survey_updated", "survey",
+                     survey_id, "edited draft survey '%s'"
+                     % fields["title"])
+    conn.commit()
+    out = _survey_dict(conn, _survey_row(conn, survey_id), True)
+    conn.close()
+    return jsonify(survey=out)
+
+
+@app.post("/api/erp/hr/surveys/<int:survey_id>/open")
+def hr_surveys_open(survey_id):
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    conn = db()
+    row = _survey_row(conn, survey_id)
+    if not row:
+        conn.close()
+        return jsonify(error="survey not found"), 404
+    if row["status"] == "open":
+        conn.close()
+        return jsonify(error="survey is already open"), 409
+    if row["status"] == "closed":
+        conn.close()
+        return jsonify(error="a closed survey cannot be reopened; "
+                             "copy it into a new survey instead"), 409
+    if not _survey_questions(conn, survey_id):
+        conn.close()
+        return jsonify(error="add at least one question before "
+                             "opening"), 400
+    now = datetime.now(timezone.utc).isoformat()
+    conn.execute(
+        "UPDATE erp_surveys SET status = 'open', updated_by = ?,"
+        " updated_at = ? WHERE id = ?", (actor or "", now, survey_id))
+    _erp_staff_audit(conn, actor, "hr.survey_opened", "survey",
+                     survey_id, "opened survey '%s'" % row["title"])
+    conn.commit()
+    out = _survey_dict(conn, _survey_row(conn, survey_id), True)
+    conn.close()
+    return jsonify(survey=out)
+
+
+@app.post("/api/erp/hr/surveys/<int:survey_id>/close")
+def hr_surveys_close(survey_id):
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    conn = db()
+    row = _survey_row(conn, survey_id)
+    if not row:
+        conn.close()
+        return jsonify(error="survey not found"), 404
+    if row["status"] != "open":
+        conn.close()
+        return jsonify(error="only an open survey can be closed "
+                             "(this one is %s)" % row["status"]), 409
+    now = datetime.now(timezone.utc).isoformat()
+    conn.execute(
+        "UPDATE erp_surveys SET status = 'closed', updated_by = ?,"
+        " updated_at = ? WHERE id = ?", (actor or "", now, survey_id))
+    _erp_staff_audit(conn, actor, "hr.survey_closed", "survey",
+                     survey_id, "closed survey '%s'" % row["title"])
+    conn.commit()
+    out = _survey_dict(conn, _survey_row(conn, survey_id), True)
+    conn.close()
+    return jsonify(survey=out)
+
+
+def _survey_answer_values(conn, survey_id):
+    """{question_id: [values]} across all responses, plus the
+    response rows. Values are decoded JSON."""
+    responses = conn.execute(
+        "SELECT * FROM erp_survey_responses WHERE survey_id = ?"
+        " ORDER BY id", (survey_id,)).fetchall()
+    by_question = {}
+    by_response = {}
+    if responses:
+        ids = [r["id"] for r in responses]
+        marks = ",".join("?" * len(ids))
+        for a in conn.execute(
+                "SELECT * FROM erp_survey_answers"
+                " WHERE response_id IN (%s)" % marks, ids).fetchall():
+            try:
+                value = json.loads(a["value_json"])
+            except (TypeError, ValueError):
+                value = None
+            by_question.setdefault(a["question_id"], []).append(value)
+            by_response.setdefault(a["response_id"], {})[
+                a["question_id"]] = value
+    return responses, by_question, by_response
+
+
+def _survey_question_aggregate(question, values):
+    """Aggregate for one question. No identity, no metadata."""
+    qtype = question["question_type"]
+    answered = [v for v in values if v is not None and v != ""
+                and v != []]
+    out = {"question_id": question["id"], "prompt": question["prompt"],
+           "question_type": qtype, "required": question["required"],
+           "answered_count": len(answered)}
+    if qtype == "scale_1_5":
+        nums = [v for v in answered if isinstance(v, (int, float))
+                and not isinstance(v, bool)]
+        out["mean"] = round(sum(nums) / len(nums), 2) if nums else None
+        out["distribution"] = {str(n): nums.count(n)
+                               for n in range(1, 6)}
+    elif qtype == "yes_no":
+        out["counts"] = {"yes": answered.count("yes"),
+                         "no": answered.count("no")}
+        out["yes_pct"] = (round(100.0 * answered.count("yes")
+                                / len(answered), 1)
+                          if answered else None)
+    elif qtype == "single_choice":
+        out["counts"] = {opt: answered.count(opt)
+                         for opt in question["options"]}
+    elif qtype == "multi_choice":
+        out["counts"] = {
+            opt: sum(1 for v in answered
+                     if isinstance(v, list) and opt in v)
+            for opt in question["options"]}
+    elif qtype == "free_text":
+        texts = [str(v) for v in answered]
+        # Shuffled on every read: order must not echo submission
+        # order. No dates, departments, or ids ride along.
+        secrets.SystemRandom().shuffle(texts)
+        out["free_text"] = texts
+    return out
+
+
+@app.get("/api/erp/hr/surveys/<int:survey_id>/results")
+def hr_surveys_results(survey_id):
+    """Admin results: counts + participation rate, per-question
+    aggregates, department/site breakdowns with small-group
+    suppression, and an approximate trend across same-title
+    survey instances. Anonymous surveys never return who
+    responded or any per-person row."""
+    _, err = _require_erp_admin()
+    if err:
+        return err
+    conn = db()
+    row = _survey_row(conn, survey_id)
+    if not row:
+        conn.close()
+        return jsonify(error="survey not found"), 404
+    questions = _survey_questions(conn, survey_id)
+    responses, by_question, by_response = _survey_answer_values(
+        conn, survey_id)
+    total = len(responses)
+    eligible = _survey_eligible_count(conn, row)
+    min_group = row["min_group_size"]
+    suppressed = total < min_group
+    out = {"survey": _survey_dict(conn, row),
+           "response_count": total,
+           "eligible_count": eligible,
+           "participation_rate": (round(total / eligible, 4)
+                                  if eligible else None),
+           "min_group_size": min_group,
+           "suppressed": suppressed,
+           "suppression_note": (
+               "suppressed: fewer than %d responses" % min_group
+               if suppressed else ""),
+           "questions": [], "breakdowns": {}, "trend": []}
+    if not suppressed:
+        out["questions"] = [
+            _survey_question_aggregate(q, by_question.get(q["id"], []))
+            for q in questions]
+    else:
+        out["questions"] = [
+            {"question_id": q["id"], "prompt": q["prompt"],
+             "question_type": q["question_type"],
+             "required": q["required"], "answered_count": None,
+             "suppressed": True} for q in questions]
+    # Breakdowns: group scale means only, and only at/above the
+    # threshold; smaller groups are named with the suppression
+    # label and no numbers.
+    scale_qs = [q for q in questions
+                if q["question_type"] == "scale_1_5"]
+    for dim, col in (("department", "department_snapshot"),
+                     ("site", "site_snapshot")):
+        groups = {}
+        for r in responses:
+            key = (r[col] or "").strip() or "(not recorded)"
+            groups.setdefault(key, []).append(r)
+        entries = []
+        for name in sorted(groups):
+            members = groups[name]
+            if len(members) < min_group:
+                entries.append({
+                    "group": name, "suppressed": True,
+                    "note": "suppressed: fewer than %d responses"
+                            % min_group})
+                continue
+            means = {}
+            for q in scale_qs:
+                vals = [by_response.get(r["id"], {}).get(q["id"])
+                        for r in members]
+                nums = [v for v in vals
+                        if isinstance(v, (int, float))
+                        and not isinstance(v, bool)]
+                means[q["prompt"]] = (round(sum(nums) / len(nums), 2)
+                                      if nums else None)
+            entries.append({"group": name, "suppressed": False,
+                            "response_count": len(members),
+                            "scale_means": means})
+        out["breakdowns"][dim] = entries
+    # Trend: other instances with the same title (case-insensitive)
+    # and a question with the same prompt+type. Approximate by
+    # construction -- wording/audience may have drifted -- and
+    # each instance obeys its own suppression threshold.
+    trend = []
+    for other in conn.execute(
+            "SELECT * FROM erp_surveys WHERE lower(trim(title)) = ?"
+            " ORDER BY id", (row["title"].strip().lower(),)).fetchall():
+        o_questions = _survey_questions(conn, other["id"])
+        o_responses, o_by_q, _ = _survey_answer_values(conn, other["id"])
+        entry = {"survey_id": other["id"], "title": other["title"],
+                 "status": other["status"],
+                 "opens_on": other["opens_on"],
+                 "closes_on": other["closes_on"],
+                 "created_at": (other["created_at"] or "")[:10],
+                 "response_count": len(o_responses),
+                 "suppressed": len(o_responses)
+                 < other["min_group_size"],
+                 "questions": []}
+        if not entry["suppressed"]:
+            for q in questions:
+                match = next((oq for oq in o_questions
+                              if oq["prompt"] == q["prompt"]
+                              and oq["question_type"]
+                              == q["question_type"]), None)
+                if not match:
+                    continue
+                agg = _survey_question_aggregate(
+                    match, o_by_q.get(match["id"], []))
+                entry["questions"].append({
+                    "prompt": q["prompt"],
+                    "question_type": q["question_type"],
+                    "answered_count": agg["answered_count"],
+                    "mean": agg.get("mean"),
+                    "yes_pct": agg.get("yes_pct")})
+        trend.append(entry)
+    out["trend"] = trend
+    out["trend_note"] = ("Approximate: instances matched by exact "
+                         "title and question prompt; audience or "
+                         "wording may have changed between runs.")
+    if not row["anonymous"]:
+        # Explicitly identified survey: attribution was promised
+        # to respondents up front, so it is shown here.
+        identified = []
+        names = {e["id"]: e["name"] for e in conn.execute(
+            "SELECT id, name FROM erp_hr_employees").fetchall()}
+        qmap = {q["id"]: q["prompt"] for q in questions}
+        for r in responses:
+            identified.append({
+                "employee_id": r["respondent_employee_id"],
+                "employee_name": names.get(
+                    r["respondent_employee_id"], "—"),
+                "submitted_date": r["submitted_date"],
+                "answers": {qmap.get(qid, str(qid)): val
+                            for qid, val in
+                            by_response.get(r["id"], {}).items()}})
+        out["identified_responses"] = identified
+    conn.close()
+    return jsonify(results=out)
+
+
+@app.get("/api/erp/hr/me/surveys")
+def hr_me_surveys():
+    """My HR: open surveys for the caller's audience, with their
+    own already-responded state. Never returns anyone's answers,
+    including the caller's own past answers."""
+    _, err = _require_erp()
+    if err:
+        return err
+    conn = db()
+    emp, err_resp = _hr_me_resolve(conn)
+    if err_resp:
+        conn.close()
+        return err_resp
+    today = _survey_today()
+    out = []
+    for row in conn.execute(
+            "SELECT * FROM erp_surveys WHERE status = 'open'"
+            " ORDER BY id DESC").fetchall():
+        if not _survey_is_answerable(row, today):
+            continue
+        if not _survey_audience_match(row, emp):
+            continue
+        token = _survey_token(row, emp["id"])
+        done = conn.execute(
+            "SELECT 1 FROM erp_survey_participation"
+            " WHERE survey_id = ? AND token_hash = ?",
+            (row["id"], token)).fetchone() is not None
+        entry = _survey_dict(conn, row, True)
+        entry.pop("response_count", None)
+        entry["already_responded"] = done
+        entry["notice"] = (_SURVEY_ANONYMITY_NOTICE if row["anonymous"]
+                           else _SURVEY_IDENTIFIED_NOTICE)
+        out.append(entry)
+    conn.close()
+    return jsonify(surveys=out)
+
+
+@app.post("/api/erp/hr/me/surveys/<int:survey_id>/respond")
+def hr_me_survey_respond(survey_id):
+    """Submit the caller's one response. The participation token
+    and the response are written in one transaction but share no
+    key; a second submission is refused 409. No audit row."""
+    _, err = _require_erp()
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    conn = db()
+    emp, err_resp = _hr_me_resolve(conn)
+    if err_resp:
+        conn.close()
+        return err_resp
+    if not emp["active"]:
+        conn.close()
+        return jsonify(error="your employee record is inactive; "
+                             "ask an admin"), 400
+    row = _survey_row(conn, survey_id)
+    if not row:
+        conn.close()
+        return jsonify(error="survey not found"), 404
+    if not _survey_is_answerable(row):
+        conn.close()
+        return jsonify(error="this survey is not open for "
+                             "responses (status: %s)" % row["status"]), 409
+    if not _survey_audience_match(row, emp):
+        conn.close()
+        return jsonify(error="this survey is not for your "
+                             "department/site"), 403
+    token = _survey_token(row, emp["id"])
+    if conn.execute(
+            "SELECT 1 FROM erp_survey_participation"
+            " WHERE survey_id = ? AND token_hash = ?",
+            (survey_id, token)).fetchone():
+        conn.close()
+        return jsonify(error="you have already responded to this "
+                             "survey"), 409
+    questions = _survey_questions(conn, survey_id)
+    qmap = {q["id"]: q for q in questions}
+    raw = data.get("answers")
+    if not isinstance(raw, list):
+        conn.close()
+        return jsonify(error="answers must be a list"), 400
+    clean = {}
+    for item in raw:
+        if not isinstance(item, dict):
+            conn.close()
+            return jsonify(error="each answer must be an object"), 400
+        qid = item.get("question_id")
+        if qid not in qmap:
+            conn.close()
+            return jsonify(error="unknown question_id: %r" % (qid,)), 400
+        if qid in clean:
+            conn.close()
+            return jsonify(error="duplicate answer for question %d"
+                                 % qid), 400
+        q = qmap[qid]
+        value = item.get("value")
+        qtype = q["question_type"]
+        if value is None or value == "" or value == []:
+            if q["required"]:
+                conn.close()
+                return jsonify(error="an answer is required for: "
+                                     + q["prompt"]), 400
+            continue
+        if qtype == "scale_1_5":
+            if isinstance(value, bool) or not isinstance(value, int) \
+                    or not (1 <= value <= 5):
+                conn.close()
+                return jsonify(error="scale answers must be a whole "
+                                     "number 1-5: " + q["prompt"]), 400
+        elif qtype == "yes_no":
+            if isinstance(value, bool):
+                value = "yes" if value else "no"
+            elif isinstance(value, str) \
+                    and value.strip().lower() in ("yes", "no"):
+                value = value.strip().lower()
+            else:
+                conn.close()
+                return jsonify(error="yes/no answers must be yes or "
+                                     "no: " + q["prompt"]), 400
+        elif qtype == "single_choice":
+            if value not in q["options"]:
+                conn.close()
+                return jsonify(error="answer is not one of the "
+                                     "options: " + q["prompt"]), 400
+        elif qtype == "multi_choice":
+            if not isinstance(value, list) \
+                    or any(v not in q["options"] for v in value) \
+                    or len(set(value)) != len(value):
+                conn.close()
+                return jsonify(error="multi-choice answers must be "
+                                     "distinct options: "
+                                     + q["prompt"]), 400
+        elif qtype == "free_text":
+            if not isinstance(value, str) or len(value) > 2000:
+                conn.close()
+                return jsonify(error="free-text answers must be "
+                                     "2000 characters or fewer: "
+                                     + q["prompt"]), 400
+            value = value.strip()
+            if not value:
+                if q["required"]:
+                    conn.close()
+                    return jsonify(error="an answer is required "
+                                         "for: " + q["prompt"]), 400
+                continue
+        clean[qid] = value
+    for q in questions:
+        if q["required"] and q["id"] not in clean:
+            conn.close()
+            return jsonify(error="an answer is required for: "
+                                 + q["prompt"]), 400
+    today = _survey_today()
+    site = emp["work_site"] if "work_site" in emp.keys() else None
+    try:
+        conn.execute(
+            "INSERT INTO erp_survey_participation (survey_id,"
+            " token_hash, submitted_date) VALUES (?, ?, ?)",
+            (survey_id, token, today))
+    except sqlite3.IntegrityError:
+        conn.rollback()
+        conn.close()
+        return jsonify(error="you have already responded to this "
+                             "survey"), 409
+    cur = conn.execute(
+        "INSERT INTO erp_survey_responses (survey_id,"
+        " submitted_date, department_snapshot, site_snapshot,"
+        " respondent_employee_id) VALUES (?, ?, ?, ?, ?)",
+        (survey_id, today, (emp["department"] or "").strip(),
+         (site or "").strip(),
+         None if row["anonymous"] else emp["id"]))
+    response_id = cur.lastrowid
+    for qid, value in clean.items():
+        conn.execute(
+            "INSERT INTO erp_survey_answers (response_id,"
+            " question_id, value_json) VALUES (?, ?, ?)",
+            (response_id, qid, json.dumps(value)))
+    conn.commit()
+    conn.close()
+    return jsonify(ok=True, anonymous=bool(row["anonymous"]),
+                   message="Thanks -- your response was recorded."
+                   + (" It is not linked to your name."
+                      if row["anonymous"] else "")), 201
+
+
+
+# ---------------- 360 feedback + performance calibration
+# (Phase 2 module 11, SOPs 12.71-12.72) ----------------
+# Extends the existing performance reviews (erp_hr_review_cycles /
+# erp_hr_reviews, fixed 1-5 rating labels): 360 adds multi-rater
+# feedback around a subject; calibration adds a session that may
+# adjust review ratings while preserving the original.
+#
+# Confidentiality rules, precisely:
+# * The subject NEVER sees rater identity, request ids, or any
+#   per-rater row -- only relationship-group aggregates, and only
+#   after an admin releases the (closed) cycle.
+# * Peer and direct-report groups with fewer submitted responses
+#   than the cycle min_group_size (default 3, admin-configured,
+#   labelled) are suppressed for EVERY viewer, admin included:
+#   an aggregate of 1-2 people is effectively their individual
+#   feedback. Manager and self groups are role-identified by
+#   design (a subject knows who their manager is) and are shown
+#   as role aggregates; raters are told this before answering.
+# * The overall (others) aggregate is withheld while any non-empty
+#   peer/direct-report group is suppressed, so it cannot be
+#   recovered by subtraction.
+# * Comments travel only with a visible group, unattributed.
+#   Admins see completion status per rater (who has/hasn't
+#   responded), and attributed comments ONLY when the cycle's
+#   admin_attributed_comments setting (default OFF) was turned on
+#   while the cycle was still a draft -- the promise raters
+#   answer under cannot change after opening. The setting is
+#   stated in the rater notice either way.
+# * Employee raters answer in My HR. External raters get NO public
+#   link or token: an admin records their response (audited as
+#   admin-recorded). No email/invite is sent by this module.
+# * Submissions by employee raters are not audit-logged with
+#   content; only a status change happens on their own request
+#   row (the admin completion list is the intended visibility).
+#
+# Calibration rules, precisely:
+# * original_rating is a snapshot of the linked review's rating
+#   when the entry is created (NULL when there is no review or the
+#   review has no rating yet). It never changes afterwards.
+# * Finalizing a session locks it and writes NOTHING back.
+#   Writing a calibrated rating into the review is a separate
+#   explicit admin action, per entry or as a bulk confirm, and is
+#   refused for acknowledged reviews (final) or when the review
+#   rating changed since the snapshot (stale). The original stays
+#   on the calibration entry and in the audit summary.
+# * Distribution targets are optional and admin-entered only;
+#   there is no default forced distribution and nothing enforces
+#   a target.
+
+_F360_RELATIONSHIPS = ("manager", "peer", "direct_report", "self")
+_F360_DEFAULT_COMPETENCIES = [
+    "Communication", "Teamwork", "Quality of work", "Reliability",
+    "Initiative", "Leadership",
+]
+_F360_NOTICE = (
+    "Your individual answers are never shown to the person you are "
+    "rating. They see only averages grouped by relationship "
+    "(manager / peers / direct reports / self), and a peer or "
+    "direct-report group is hidden entirely until at least the "
+    "cycle's minimum group size (default 3) people in that group "
+    "have responded. Manager and self feedback is shown as a "
+    "role group, so the subject will know it came from their "
+    "manager / themselves. Comments are shown without your name, "
+    "with their group. Admins can see whether you have responded. "
+    "{attributed} Please do not put identifying details in "
+    "comments.")
+_F360_ATTRIBUTED_OFF = (
+    "Admins do NOT see your comments with your name attached "
+    "in this cycle.")
+_F360_ATTRIBUTED_ON = (
+    "In this cycle admins CAN see comments with the rater's "
+    "name attached (this was set before the cycle opened); "
+    "the subject still cannot.")
+
+
+def _f360_now():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _f360_competencies(row):
+    try:
+        vals = json.loads(row["competencies_json"] or "[]")
+    except (TypeError, ValueError):
+        vals = []
+    return [str(v) for v in vals if str(v).strip()]
+
+
+def _f360_validate_competencies(raw):
+    """Returns (clean list, error). None raw -> labelled default
+    template list."""
+    if raw is None:
+        return list(_F360_DEFAULT_COMPETENCIES), None
+    if not isinstance(raw, list) or not (1 <= len(raw) <= 20):
+        return None, "competencies must be a list of 1-20 names"
+    clean = []
+    for item in raw:
+        name = str(item or "").strip()
+        if not name or len(name) > 100:
+            return None, ("each competency must be 1-100 characters")
+        if name.lower() in [c.lower() for c in clean]:
+            return None, "competencies must be distinct: %s" % name
+        clean.append(name)
+    return clean, None
+
+
+def _f360_cycle_row(conn, cycle_id):
+    try:
+        cycle_id = int(cycle_id)
+    except (TypeError, ValueError):
+        return None
+    return conn.execute("SELECT * FROM erp_360_cycles WHERE id = ?",
+                        (cycle_id,)).fetchone()
+
+
+def _f360_counts(conn, cycle_id):
+    rows = conn.execute(
+        "SELECT status, COUNT(*) AS n FROM erp_360_requests"
+        " WHERE cycle_id = ? GROUP BY status", (cycle_id,)).fetchall()
+    counts = {"invited": 0, "submitted": 0, "declined": 0}
+    for r in rows:
+        if r["status"] in counts:
+            counts[r["status"]] = r["n"]
+    total = sum(counts.values())
+    counts["total"] = total
+    counts["completion_rate"] = (round(counts["submitted"] / total, 4)
+                                 if total else None)
+    return counts
+
+
+def _f360_cycle_dict(conn, row):
+    return {
+        "id": row["id"], "name": row["name"],
+        "period": row["period"] or "", "status": row["status"],
+        "competencies": _f360_competencies(row),
+        "min_group_size": row["min_group_size"],
+        "admin_attributed_comments":
+            bool(row["admin_attributed_comments"]),
+        "results_released": bool(row["results_released"]),
+        "released_by": row["released_by"] or "",
+        "released_at": row["released_at"] or "",
+        "counts": _f360_counts(conn, row["id"]),
+        "created_by": row["created_by"] or "",
+        "created_at": row["created_at"],
+        "updated_by": row["updated_by"] or "",
+        "updated_at": row["updated_at"] or "",
+    }
+
+
+def _f360_request_dict(conn, row):
+    subject = _hr_get_employee(conn, row["subject_employee_id"])
+    rater = (_hr_get_employee(conn, row["rater_employee_id"])
+             if row["rater_employee_id"] else None)
+    return {
+        "id": row["id"], "cycle_id": row["cycle_id"],
+        "subject_employee_id": row["subject_employee_id"],
+        "subject_name": subject["name"] if subject else "",
+        "rater_employee_id": row["rater_employee_id"],
+        "rater_name": (rater["name"] if rater
+                       else (row["rater_name"] or "")),
+        "external": row["rater_employee_id"] is None,
+        "relationship": row["relationship"],
+        "status": row["status"], "notes": row["notes"] or "",
+        "created_by": row["created_by"] or "",
+        "created_at": row["created_at"],
+        "updated_by": row["updated_by"] or "",
+        "updated_at": row["updated_at"] or "",
+    }
+
+
+def _f360_validate_ratings(cycle, data):
+    """Returns (clean ratings list, overall_comment, error). Each
+    competency may carry a 1-5 score or null (not rated) plus an
+    optional comment; at least one score is required to submit."""
+    competencies = _f360_competencies(cycle)
+    raw = data.get("ratings")
+    if not isinstance(raw, list):
+        return None, None, "ratings must be a list"
+    clean = []
+    seen = set()
+    scored = 0
+    for item in raw:
+        if not isinstance(item, dict):
+            return None, None, "each rating must be an object"
+        comp = str(item.get("competency") or "").strip()
+        if comp not in competencies:
+            return None, None, "unknown competency: %s" % comp
+        if comp in seen:
+            return None, None, "duplicate competency: %s" % comp
+        seen.add(comp)
+        score = item.get("score")
+        if score is None or score == "":
+            score = None
+        elif isinstance(score, bool) or not isinstance(score, int) \
+                or not (1 <= score <= 5):
+            return None, None, ("scores must be a whole number 1-5 "
+                                "or blank: %s" % comp)
+        else:
+            scored += 1
+        comment = str(item.get("comment") or "").strip()
+        if len(comment) > 2000:
+            return None, None, ("comments must be 2000 characters "
+                                "or fewer: %s" % comp)
+        clean.append({"competency": comp, "score": score,
+                      "comment": comment})
+    overall = str(data.get("overall_comment") or "").strip()
+    if len(overall) > 5000:
+        return None, None, "overall_comment must be 5000 characters or fewer"
+    if not scored:
+        return None, None, ("rate at least one competency (1-5) "
+                            "before submitting")
+    return clean, overall, None
+
+
+def _f360_submit_response(conn, actor, cycle, req, data, recorded):
+    """Shared submit path (employee rater in My HR, or admin
+    recording an external rater). Returns (payload, status)."""
+    if cycle["status"] != "open":
+        return (jsonify(error="this 360 cycle is not open for "
+                              "responses (status: %s)"
+                              % cycle["status"]), 409)
+    if req["status"] != "invited":
+        return (jsonify(error="this feedback request is already %s"
+                              % req["status"]), 409)
+    clean, overall, error = _f360_validate_ratings(cycle, data)
+    if error:
+        return jsonify(error=error), 400
+    now = _f360_now()
+    conn.execute(
+        "INSERT INTO erp_360_responses (request_id, ratings_json,"
+        " overall_comment, submitted_at, created_by, created_at,"
+        " updated_by, updated_at) VALUES (?, ?, ?, ?, ?, ?, '', '')",
+        (req["id"], json.dumps(clean), overall, now,
+         actor if recorded else "", now))
+    conn.execute(
+        "UPDATE erp_360_requests SET status = 'submitted',"
+        " updated_by = ?, updated_at = ? WHERE id = ?",
+        (actor if recorded else "", now, req["id"]))
+    if recorded:
+        _erp_staff_audit(
+            conn, actor, "hr.360_external_response_recorded",
+            "hr_360_request", req["id"],
+            "recorded external 360 response for request #%d "
+            "(cycle #%d)" % (req["id"], cycle["id"]))
+    conn.commit()
+    return jsonify(ok=True, status="submitted"), 201
+
+
+def _f360_group_aggregate(cycle, relationship, responses):
+    """Aggregate one relationship group's submitted responses.
+    responses: list of (ratings list, overall_comment). Suppression
+    for peer/direct_report below min_group_size; manager/self are
+    role groups shown regardless (documented to raters)."""
+    min_group = cycle["min_group_size"]
+    n = len(responses)
+    if relationship in ("peer", "direct_report") and 0 < n < min_group:
+        return {"relationship": relationship, "suppressed": True,
+                "response_count": None,
+                "note": ("suppressed: fewer than %d responses in "
+                         "this group" % min_group),
+                "competencies": [], "comments": []}
+    if n == 0:
+        return {"relationship": relationship, "suppressed": False,
+                "response_count": 0, "note": "no responses yet",
+                "competencies": [], "comments": []}
+    comp_out = []
+    for comp in _f360_competencies(cycle):
+        scores = []
+        comments = []
+        for ratings, _overall in responses:
+            for item in ratings:
+                if item.get("competency") != comp:
+                    continue
+                if item.get("score") is not None:
+                    scores.append(item["score"])
+                if (item.get("comment") or "").strip():
+                    comments.append(item["comment"].strip())
+        comp_out.append({
+            "competency": comp,
+            "rated_count": len(scores),
+            "mean": (round(sum(scores) / len(scores), 2)
+                     if scores else None),
+            "distribution": {str(k): scores.count(k)
+                             for k in range(1, 6)},
+            "comments": comments,
+        })
+    overall_comments = [o.strip() for _r, o in responses if o.strip()]
+    all_scores = [item["score"] for ratings, _o in responses
+                  for item in ratings if item.get("score") is not None]
+    return {"relationship": relationship, "suppressed": False,
+            "response_count": n, "note": "",
+            "overall_mean": (round(sum(all_scores) / len(all_scores), 2)
+                             if all_scores else None),
+            "competencies": comp_out, "comments": overall_comments}
+
+
+def _f360_subject_results(conn, cycle, subject_id, viewer):
+    """Group aggregates for one subject. viewer is 'admin',
+    'manager', or 'subject'. No rater identity or request id ever
+    leaves this function except admin attributed comments when
+    the cycle setting (default OFF) allows them."""
+    subject = _hr_get_employee(conn, subject_id)
+    rows = conn.execute(
+        "SELECT q.relationship, q.rater_employee_id, q.rater_name,"
+        " r.ratings_json, r.overall_comment"
+        " FROM erp_360_requests q"
+        " JOIN erp_360_responses r ON r.request_id = q.id"
+        " WHERE q.cycle_id = ? AND q.subject_employee_id = ?"
+        " AND q.status = 'submitted' ORDER BY q.id",
+        (cycle["id"], subject_id)).fetchall()
+    by_group = {rel: [] for rel in _F360_RELATIONSHIPS}
+    attributed = []
+    for row in rows:
+        try:
+            ratings = json.loads(row["ratings_json"] or "[]")
+        except (TypeError, ValueError):
+            ratings = []
+        by_group[row["relationship"]].append(
+            (ratings, row["overall_comment"] or ""))
+        if viewer == "admin" and cycle["admin_attributed_comments"]:
+            rater = (_hr_get_employee(conn, row["rater_employee_id"])
+                     if row["rater_employee_id"] else None)
+            attributed.append({
+                "rater_name": (rater["name"] if rater
+                               else (row["rater_name"] or "")),
+                "relationship": row["relationship"],
+                "ratings": ratings,
+                "overall_comment": row["overall_comment"] or "",
+            })
+    groups = [_f360_group_aggregate(cycle, rel, by_group[rel])
+              for rel in _F360_RELATIONSHIPS]
+    # Overall (others, self excluded) withheld while any non-empty
+    # peer/direct-report group is suppressed: subtraction guard.
+    suppressed_nonempty = any(
+        g["suppressed"] for g in groups
+        if g["relationship"] in ("peer", "direct_report"))
+    others = [resp for rel in ("manager", "peer", "direct_report")
+              for resp in by_group[rel]]
+    if suppressed_nonempty:
+        overall = {"suppressed": True, "response_count": None,
+                   "note": ("overall withheld while a group is "
+                            "suppressed, so it cannot be worked "
+                            "out by subtraction"),
+                   "competencies": [], "comments": []}
+    elif not others:
+        overall = {"suppressed": False, "response_count": 0,
+                   "note": "no responses yet", "competencies": [],
+                   "comments": []}
+    else:
+        overall = _f360_group_aggregate(cycle, "overall_others",
+                                        others)
+        overall["relationship"] = "overall_others"
+    out = {
+        "cycle": {"id": cycle["id"], "name": cycle["name"],
+                  "period": cycle["period"] or "",
+                  "status": cycle["status"],
+                  "min_group_size": cycle["min_group_size"],
+                  "results_released":
+                      bool(cycle["results_released"]),
+                  "competencies": _f360_competencies(cycle)},
+        "subject_employee_id": subject_id,
+        "subject_name": subject["name"] if subject else "",
+        "viewer": viewer,
+        "groups": groups,
+        "overall_others": overall,
+        "confidentiality_note": (
+            "Averages by relationship group only. Peer and "
+            "direct-report groups below the minimum group size "
+            "(%d) are suppressed for everyone. Manager and self "
+            "are role groups. Individual raters are never named "
+            "here." % cycle["min_group_size"]),
+    }
+    if viewer == "admin":
+        out["admin_attributed_comments"] = bool(
+            cycle["admin_attributed_comments"])
+        if cycle["admin_attributed_comments"]:
+            out["attributed_comments"] = attributed
+    return out
+
+
+def _f360_is_subject_manager(conn, subject_id, employee_id):
+    """True when employee_id holds the manager seat above the
+    subject's position (org chart). No position / vacant seat /
+    no holder -> False; admins still see results."""
+    subject = _hr_get_employee(conn, subject_id)
+    if not subject:
+        return False
+    position_id = (subject["position_id"]
+                   if "position_id" in subject.keys() else None)
+    if not position_id:
+        return False
+    pos = _hr_position_row(conn, position_id)
+    if not pos or not pos["manager_position_id"]:
+        return False
+    holder = _hr_position_holder(conn, pos["manager_position_id"])
+    return bool(holder and holder["id"] == employee_id)
+
+
+@app.get("/api/erp/hr/360/cycles")
+def hr_360_list_cycles():
+    """Admin: 360 cycles with completion counts, plus the labelled
+    default competency template."""
+    _, err = _require_erp_admin()
+    if err:
+        return err
+    conn = db()
+    rows = conn.execute(
+        "SELECT * FROM erp_360_cycles ORDER BY id DESC").fetchall()
+    out = [_f360_cycle_dict(conn, r) for r in rows]
+    conn.close()
+    return jsonify(cycles=out,
+                   default_competencies=list(
+                       _F360_DEFAULT_COMPETENCIES),
+                   default_competencies_note=(
+                       "Default template list -- edit it per cycle; "
+                       "it is a starting point, not a validated "
+                       "competency model."),
+                   default_min_group_size=3)
+
+
+@app.post("/api/erp/hr/360/cycles")
+def hr_360_create_cycle():
+    """Admin: create a draft 360 cycle (201). Competencies default
+    to the labelled template list; min_group_size defaults to 3;
+    admin attributed comments default OFF."""
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    name = str(data.get("name") or "").strip()
+    period = str(data.get("period") or "").strip()
+    if not name or len(name) > 200 or len(period) > 100:
+        return jsonify(error="name is required (200 characters or "
+                             "fewer); period 100 or fewer"), 400
+    competencies, error = _f360_validate_competencies(
+        data.get("competencies"))
+    if error:
+        return jsonify(error=error), 400
+    min_group = data.get("min_group_size", 3)
+    if isinstance(min_group, bool) or not isinstance(min_group, int) \
+            or not (1 <= min_group <= 100):
+        return jsonify(error="min_group_size must be a whole number "
+                             "between 1 and 100 (default 3)"), 400
+    attributed = data.get("admin_attributed_comments", False)
+    if not isinstance(attributed, bool):
+        return jsonify(error="admin_attributed_comments must be "
+                             "true or false (default false)"), 400
+    now = _f360_now()
+    conn = db()
+    cur = conn.execute(
+        "INSERT INTO erp_360_cycles (name, period, status,"
+        " competencies_json, min_group_size,"
+        " admin_attributed_comments, results_released, created_by,"
+        " created_at, updated_by, updated_at)"
+        " VALUES (?, ?, 'draft', ?, ?, ?, 0, ?, ?, '', '')",
+        (name, period, json.dumps(competencies), min_group,
+         1 if attributed else 0, actor, now))
+    cycle_id = cur.lastrowid
+    _erp_staff_audit(conn, actor, "hr.360_cycle_created",
+                     "hr_360_cycle", cycle_id,
+                     "created 360 cycle %r (min group %d, admin "
+                     "attributed comments %s)"
+                     % (name, min_group,
+                        "ON" if attributed else "off"))
+    conn.commit()
+    payload = _f360_cycle_dict(conn, _f360_cycle_row(conn, cycle_id))
+    conn.close()
+    return jsonify(cycle=payload), 201
+
+
+@app.get("/api/erp/hr/360/cycles/<int:cycle_id>")
+def hr_360_get_cycle(cycle_id):
+    """Admin: one cycle, its completion tracking (rater, subject,
+    relationship, status -- never response content here), and a
+    per-subject completion summary."""
+    _, err = _require_erp_admin()
+    if err:
+        return err
+    conn = db()
+    cycle = _f360_cycle_row(conn, cycle_id)
+    if not cycle:
+        conn.close()
+        return jsonify(error="360 cycle not found"), 404
+    requests_ = [_f360_request_dict(conn, r) for r in conn.execute(
+        "SELECT * FROM erp_360_requests WHERE cycle_id = ?"
+        " ORDER BY subject_employee_id, id", (cycle_id,)).fetchall()]
+    subjects = {}
+    for req in requests_:
+        entry = subjects.setdefault(req["subject_employee_id"], {
+            "subject_employee_id": req["subject_employee_id"],
+            "subject_name": req["subject_name"], "invited": 0,
+            "submitted": 0, "declined": 0, "total": 0})
+        entry[req["status"]] += 1
+        entry["total"] += 1
+    for entry in subjects.values():
+        entry["completion_rate"] = (
+            round(entry["submitted"] / entry["total"], 4)
+            if entry["total"] else None)
+    payload = _f360_cycle_dict(conn, cycle)
+    conn.close()
+    return jsonify(cycle=payload, requests=requests_,
+                   subjects=sorted(subjects.values(),
+                                   key=lambda e: e["subject_name"]))
+
+
+@app.post("/api/erp/hr/360/cycles/<int:cycle_id>/update")
+def hr_360_update_cycle(cycle_id):
+    """Admin: edit a cycle. Competencies and the attributed-
+    comments setting lock once the cycle opens (the promise raters
+    answer under); min_group_size may only be raised after draft,
+    never lowered. Name/period edit any time before close."""
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    conn = db()
+    cycle = _f360_cycle_row(conn, cycle_id)
+    if not cycle:
+        conn.close()
+        return jsonify(error="360 cycle not found"), 404
+    name = cycle["name"]
+    period = cycle["period"] or ""
+    competencies = _f360_competencies(cycle)
+    min_group = cycle["min_group_size"]
+    attributed = bool(cycle["admin_attributed_comments"])
+    if "name" in data:
+        name = str(data.get("name") or "").strip()
+        if not name or len(name) > 200:
+            conn.close()
+            return jsonify(error="name must be 1-200 characters"), 400
+    if "period" in data:
+        period = str(data.get("period") or "").strip()
+        if len(period) > 100:
+            conn.close()
+            return jsonify(error="period must be 100 characters "
+                                 "or fewer"), 400
+    if "competencies" in data:
+        if cycle["status"] != "draft":
+            conn.close()
+            return jsonify(error="competencies lock once the cycle "
+                                 "opens"), 409
+        competencies, error = _f360_validate_competencies(
+            data.get("competencies"))
+        if error:
+            conn.close()
+            return jsonify(error=error), 400
+    if "admin_attributed_comments" in data:
+        if not isinstance(data["admin_attributed_comments"], bool):
+            conn.close()
+            return jsonify(error="admin_attributed_comments must "
+                                 "be true or false"), 400
+        if cycle["status"] != "draft" and \
+                data["admin_attributed_comments"] != attributed:
+            conn.close()
+            return jsonify(error="the attributed-comments setting "
+                                 "locks once the cycle opens"), 409
+        attributed = data["admin_attributed_comments"]
+    if "min_group_size" in data:
+        mg = data["min_group_size"]
+        if isinstance(mg, bool) or not isinstance(mg, int) \
+                or not (1 <= mg <= 100):
+            conn.close()
+            return jsonify(error="min_group_size must be a whole "
+                                 "number between 1 and 100"), 400
+        if cycle["status"] != "draft" and mg < min_group:
+            conn.close()
+            return jsonify(error="min_group_size can only be "
+                                 "raised after the cycle opens; "
+                                 "lowering it would weaken the "
+                                 "confidentiality raters were "
+                                 "promised"), 409
+        min_group = mg
+    now = _f360_now()
+    conn.execute(
+        "UPDATE erp_360_cycles SET name = ?, period = ?,"
+        " competencies_json = ?, min_group_size = ?,"
+        " admin_attributed_comments = ?, updated_by = ?,"
+        " updated_at = ? WHERE id = ?",
+        (name, period, json.dumps(competencies), min_group,
+         1 if attributed else 0, actor, now, cycle_id))
+    _erp_staff_audit(conn, actor, "hr.360_cycle_updated",
+                     "hr_360_cycle", cycle_id,
+                     "updated 360 cycle %r (status %s, min group "
+                     "%d, attributed %s)"
+                     % (name, cycle["status"], min_group,
+                        "ON" if attributed else "off"))
+    conn.commit()
+    payload = _f360_cycle_dict(conn, _f360_cycle_row(conn, cycle_id))
+    conn.close()
+    return jsonify(cycle=payload)
+
+
+def _f360_transition(cycle_id, from_status, to_status, action):
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    conn = db()
+    cycle = _f360_cycle_row(conn, cycle_id)
+    if not cycle:
+        conn.close()
+        return jsonify(error="360 cycle not found"), 404
+    if cycle["status"] != from_status:
+        conn.close()
+        return jsonify(error="only a %s cycle can move to %s "
+                             "(this one is %s)"
+                             % (from_status, to_status,
+                                cycle["status"])), 409
+    if to_status == "open":
+        n = conn.execute(
+            "SELECT COUNT(*) FROM erp_360_requests"
+            " WHERE cycle_id = ?", (cycle_id,)).fetchone()[0]
+        if not n:
+            conn.close()
+            return jsonify(error="add at least one feedback "
+                                 "request before opening"), 400
+    now = _f360_now()
+    conn.execute(
+        "UPDATE erp_360_cycles SET status = ?, updated_by = ?,"
+        " updated_at = ? WHERE id = ?",
+        (to_status, actor, now, cycle_id))
+    _erp_staff_audit(conn, actor, action, "hr_360_cycle", cycle_id,
+                     "360 cycle %r %s -> %s"
+                     % (cycle["name"], from_status, to_status))
+    conn.commit()
+    payload = _f360_cycle_dict(conn, _f360_cycle_row(conn, cycle_id))
+    conn.close()
+    return jsonify(cycle=payload)
+
+
+@app.post("/api/erp/hr/360/cycles/<int:cycle_id>/open")
+def hr_360_open_cycle(cycle_id):
+    """Admin: draft -> open. Competencies and the confidentiality
+    settings lock at this point."""
+    return _f360_transition(cycle_id, "draft", "open",
+                            "hr.360_cycle_opened")
+
+
+@app.post("/api/erp/hr/360/cycles/<int:cycle_id>/close")
+def hr_360_close_cycle(cycle_id):
+    """Admin: open -> closed. A closed cycle cannot reopen; no
+    further responses are accepted."""
+    return _f360_transition(cycle_id, "open", "closed",
+                            "hr.360_cycle_closed")
+
+
+@app.post("/api/erp/hr/360/cycles/<int:cycle_id>/release")
+def hr_360_release_cycle(cycle_id):
+    """Admin: release (or un-release) results to subjects. Only a
+    closed cycle can be released. Un-releasing hides the summary
+    again but cannot un-show what a subject already saw."""
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    released = data.get("released", True)
+    if not isinstance(released, bool):
+        return jsonify(error="released must be true or false"), 400
+    conn = db()
+    cycle = _f360_cycle_row(conn, cycle_id)
+    if not cycle:
+        conn.close()
+        return jsonify(error="360 cycle not found"), 404
+    if released and cycle["status"] != "closed":
+        conn.close()
+        return jsonify(error="close the cycle before releasing "
+                             "results to subjects"), 409
+    now = _f360_now()
+    conn.execute(
+        "UPDATE erp_360_cycles SET results_released = ?,"
+        " released_by = ?, released_at = ?, updated_by = ?,"
+        " updated_at = ? WHERE id = ?",
+        (1 if released else 0, actor if released else "",
+         now if released else "", actor, now, cycle_id))
+    _erp_staff_audit(conn, actor,
+                     "hr.360_cycle_released" if released
+                     else "hr.360_cycle_unreleased",
+                     "hr_360_cycle", cycle_id,
+                     "%s 360 results for cycle %r"
+                     % ("released" if released else "un-released",
+                        cycle["name"]))
+    conn.commit()
+    payload = _f360_cycle_dict(conn, _f360_cycle_row(conn, cycle_id))
+    conn.close()
+    return jsonify(cycle=payload)
+
+
+@app.post("/api/erp/hr/360/cycles/<int:cycle_id>/requests")
+def hr_360_add_request(cycle_id):
+    """Admin: assign a rater to a subject (201). The rater is an
+    employee (answers in My HR) or an external name (no public
+    link; an admin records their response). One request per
+    employee rater per subject per cycle."""
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    relationship = str(data.get("relationship") or "").strip()
+    if relationship not in _F360_RELATIONSHIPS:
+        return jsonify(error="relationship must be one of: "
+                             + ", ".join(_F360_RELATIONSHIPS)), 400
+    notes = str(data.get("notes") or "").strip()
+    if len(notes) > 2000:
+        return jsonify(error="notes must be 2000 characters "
+                             "or fewer"), 400
+    conn = db()
+    cycle = _f360_cycle_row(conn, cycle_id)
+    if not cycle:
+        conn.close()
+        return jsonify(error="360 cycle not found"), 404
+    if cycle["status"] == "closed":
+        conn.close()
+        return jsonify(error="this cycle is closed; no new "
+                             "feedback requests"), 409
+    subject = _hr_get_employee(conn, data.get("subject_employee_id"))
+    if not subject:
+        conn.close()
+        return jsonify(error="subject employee not found"), 404
+    rater_id = data.get("rater_employee_id")
+    rater_name = str(data.get("rater_name") or "").strip()
+    if rater_id not in (None, ""):
+        rater = _hr_get_employee(conn, rater_id)
+        if not rater:
+            conn.close()
+            return jsonify(error="rater employee not found"), 404
+        rater_id = rater["id"]
+        rater_name = ""
+    else:
+        rater_id = None
+        if not rater_name or len(rater_name) > 200:
+            conn.close()
+            return jsonify(error="pick a rater employee, or give "
+                                 "an external rater_name (1-200 "
+                                 "characters)"), 400
+        if relationship == "self":
+            conn.close()
+            return jsonify(error="a self request must name the "
+                                 "subject as the rater employee"), 400
+    if relationship == "self" and rater_id != subject["id"]:
+        conn.close()
+        return jsonify(error="a self request's rater must be the "
+                             "subject themself"), 400
+    if relationship != "self" and rater_id == subject["id"]:
+        conn.close()
+        return jsonify(error="the subject cannot rate themself "
+                             "as %s; use relationship self"
+                             % relationship), 400
+    if rater_id is not None:
+        dup = conn.execute(
+            "SELECT id FROM erp_360_requests WHERE cycle_id = ?"
+            " AND subject_employee_id = ?"
+            " AND rater_employee_id = ?",
+            (cycle_id, subject["id"], rater_id)).fetchone()
+    else:
+        dup = conn.execute(
+            "SELECT id FROM erp_360_requests WHERE cycle_id = ?"
+            " AND subject_employee_id = ?"
+            " AND rater_employee_id IS NULL"
+            " AND lower(trim(rater_name)) = lower(?)",
+            (cycle_id, subject["id"], rater_name)).fetchone()
+    if dup:
+        conn.close()
+        return jsonify(error="this rater already has a feedback "
+                             "request for this subject in this "
+                             "cycle"), 409
+    now = _f360_now()
+    cur = conn.execute(
+        "INSERT INTO erp_360_requests (cycle_id,"
+        " subject_employee_id, rater_employee_id, rater_name,"
+        " relationship, status, notes, created_by, created_at,"
+        " updated_by, updated_at)"
+        " VALUES (?, ?, ?, ?, ?, 'invited', ?, ?, ?, '', '')",
+        (cycle_id, subject["id"], rater_id, rater_name,
+         relationship, notes, actor, now))
+    request_id = cur.lastrowid
+    _erp_staff_audit(conn, actor, "hr.360_request_created",
+                     "hr_360_request", request_id,
+                     "360 %s feedback requested for %s in cycle %r"
+                     % (relationship, subject["name"],
+                        cycle["name"]))
+    conn.commit()
+    row = conn.execute("SELECT * FROM erp_360_requests WHERE id = ?",
+                       (request_id,)).fetchone()
+    payload = _f360_request_dict(conn, row)
+    conn.close()
+    return jsonify(request=payload), 201
+
+
+@app.delete("/api/erp/hr/360/requests/<int:request_id>")
+def hr_360_delete_request(request_id):
+    """Admin: remove an invited/declined request. A submitted
+    request is a record and cannot be deleted."""
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    conn = db()
+    row = conn.execute("SELECT * FROM erp_360_requests WHERE id = ?",
+                       (request_id,)).fetchone()
+    if not row:
+        conn.close()
+        return jsonify(error="feedback request not found"), 404
+    if row["status"] == "submitted":
+        conn.close()
+        return jsonify(error="a submitted feedback request "
+                             "cannot be deleted"), 409
+    conn.execute("DELETE FROM erp_360_requests WHERE id = ?",
+                 (request_id,))
+    _erp_staff_audit(conn, actor, "hr.360_request_deleted",
+                     "hr_360_request", request_id,
+                     "removed %s 360 request #%d (cycle #%d)"
+                     % (row["status"], request_id, row["cycle_id"]))
+    conn.commit()
+    conn.close()
+    return jsonify(ok=True)
+
+
+@app.post("/api/erp/hr/360/requests/<int:request_id>/record-response")
+def hr_360_record_external(request_id):
+    """Admin: record an EXTERNAL rater's response (they have no
+    login and no public link). Employee raters must answer
+    themselves in My HR -- recording for them is refused."""
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    conn = db()
+    req = conn.execute("SELECT * FROM erp_360_requests WHERE id = ?",
+                       (request_id,)).fetchone()
+    if not req:
+        conn.close()
+        return jsonify(error="feedback request not found"), 404
+    if req["rater_employee_id"] is not None:
+        conn.close()
+        return jsonify(error="employee raters answer themselves "
+                             "in My HR; only external responses "
+                             "are recorded by an admin"), 400
+    cycle = _f360_cycle_row(conn, req["cycle_id"])
+    payload, status = _f360_submit_response(conn, actor, cycle, req,
+                                            data, recorded=True)
+    conn.close()
+    return payload, status
+
+
+@app.post("/api/erp/hr/360/requests/<int:request_id>/decline")
+def hr_360_admin_decline(request_id):
+    """Admin: mark an external request declined. Employee raters
+    decline themselves in My HR."""
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    conn = db()
+    req = conn.execute("SELECT * FROM erp_360_requests WHERE id = ?",
+                       (request_id,)).fetchone()
+    if not req:
+        conn.close()
+        return jsonify(error="feedback request not found"), 404
+    if req["rater_employee_id"] is not None:
+        conn.close()
+        return jsonify(error="employee raters decline themselves "
+                             "in My HR"), 400
+    if req["status"] != "invited":
+        conn.close()
+        return jsonify(error="this request is already %s"
+                             % req["status"]), 409
+    now = _f360_now()
+    conn.execute(
+        "UPDATE erp_360_requests SET status = 'declined',"
+        " updated_by = ?, updated_at = ? WHERE id = ?",
+        (actor, now, request_id))
+    _erp_staff_audit(conn, actor, "hr.360_request_declined",
+                     "hr_360_request", request_id,
+                     "external 360 request #%d marked declined"
+                     % request_id)
+    conn.commit()
+    row = conn.execute("SELECT * FROM erp_360_requests WHERE id = ?",
+                       (request_id,)).fetchone()
+    payload = _f360_request_dict(conn, row)
+    conn.close()
+    return jsonify(request=payload)
+
+
+@app.get("/api/erp/hr/360/cycles/<int:cycle_id>/subjects/"
+         "<int:subject_id>/results")
+def hr_360_subject_results(cycle_id, subject_id):
+    """Group aggregates for one subject. Admins any time; the
+    subject's manager (org chart) once the cycle is closed or
+    released; the subject only after release. Everyone else 403.
+    Suppression applies to all viewers (see module header)."""
+    _, err = _require_erp()
+    if err:
+        return err
+    conn = db()
+    cycle = _f360_cycle_row(conn, cycle_id)
+    if not cycle:
+        conn.close()
+        return jsonify(error="360 cycle not found"), 404
+    subject = _hr_get_employee(conn, subject_id)
+    if not subject:
+        conn.close()
+        return jsonify(error="subject employee not found"), 404
+    if _erp_role() == "admin":
+        viewer = "admin"
+    else:
+        emp, err_resp = _hr_me_resolve(conn)
+        if err_resp:
+            conn.close()
+            return err_resp
+        if emp["id"] == subject_id:
+            if not cycle["results_released"]:
+                conn.close()
+                return jsonify(error="your 360 summary has not "
+                                     "been released yet"), 403
+            viewer = "subject"
+        elif _f360_is_subject_manager(conn, subject_id, emp["id"]):
+            if cycle["status"] != "closed" \
+                    and not cycle["results_released"]:
+                conn.close()
+                return jsonify(error="360 results are available "
+                                     "to the manager once the "
+                                     "cycle closes"), 403
+            viewer = "manager"
+        else:
+            conn.close()
+            return jsonify(error="only an admin, the subject's "
+                                 "manager, or the subject (after "
+                                 "release) can view 360 results"), 403
+    payload = _f360_subject_results(conn, cycle, subject_id, viewer)
+    conn.close()
+    return jsonify(results=payload)
+
+
+@app.get("/api/erp/hr/me/360")
+def hr_me_360():
+    """My HR: feedback requests asking ME to rate others (open
+    cycles first), plus my own released 360 summaries. Never
+    returns anyone else's results or who rated me."""
+    _, err = _require_erp()
+    if err:
+        return err
+    conn = db()
+    emp, err_resp = _hr_me_resolve(conn)
+    if err_resp:
+        conn.close()
+        return err_resp
+    requests_out = []
+    for row in conn.execute(
+            "SELECT q.*, c.name AS cycle_name, c.period AS"
+            " cycle_period, c.status AS cycle_status,"
+            " c.competencies_json, c.min_group_size,"
+            " c.admin_attributed_comments"
+            " FROM erp_360_requests q"
+            " JOIN erp_360_cycles c ON c.id = q.cycle_id"
+            " WHERE q.rater_employee_id = ?"
+            " ORDER BY CASE c.status WHEN 'open' THEN 0"
+            " WHEN 'draft' THEN 1 ELSE 2 END, q.id DESC",
+            (emp["id"],)).fetchall():
+        subject = _hr_get_employee(conn, row["subject_employee_id"])
+        try:
+            competencies = json.loads(row["competencies_json"]
+                                      or "[]")
+        except (TypeError, ValueError):
+            competencies = []
+        requests_out.append({
+            "id": row["id"], "cycle_id": row["cycle_id"],
+            "cycle_name": row["cycle_name"],
+            "cycle_period": row["cycle_period"] or "",
+            "cycle_status": row["cycle_status"],
+            "subject_employee_id": row["subject_employee_id"],
+            "subject_name": subject["name"] if subject else "",
+            "relationship": row["relationship"],
+            "status": row["status"],
+            "competencies": competencies,
+            "min_group_size": row["min_group_size"],
+            "notice": _F360_NOTICE.format(
+                attributed=(_F360_ATTRIBUTED_ON
+                            if row["admin_attributed_comments"]
+                            else _F360_ATTRIBUTED_OFF)),
+        })
+    summaries = []
+    for cycle in conn.execute(
+            "SELECT * FROM erp_360_cycles"
+            " WHERE results_released = 1 ORDER BY id DESC").fetchall():
+        has = conn.execute(
+            "SELECT 1 FROM erp_360_requests WHERE cycle_id = ?"
+            " AND subject_employee_id = ? LIMIT 1",
+            (cycle["id"], emp["id"])).fetchone()
+        if has:
+            summaries.append(_f360_subject_results(
+                conn, cycle, emp["id"], "subject"))
+    conn.close()
+    return jsonify(requests=requests_out, my_summaries=summaries)
+
+
+def _f360_my_request(conn, request_id, emp):
+    req = conn.execute("SELECT * FROM erp_360_requests WHERE id = ?",
+                       (request_id,)).fetchone()
+    if not req or req["rater_employee_id"] != emp["id"]:
+        return None
+    return req
+
+
+@app.post("/api/erp/hr/me/360/requests/<int:request_id>/submit")
+def hr_me_360_submit(request_id):
+    """My HR: submit my feedback for one request. Only my own
+    invited request in an open cycle; answers cannot be changed
+    after submitting."""
+    _, err = _require_erp()
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    conn = db()
+    emp, err_resp = _hr_me_resolve(conn)
+    if err_resp:
+        conn.close()
+        return err_resp
+    if not emp["active"]:
+        conn.close()
+        return jsonify(error="your employee record is inactive; "
+                             "ask an admin"), 400
+    req = _f360_my_request(conn, request_id, emp)
+    if not req:
+        conn.close()
+        return jsonify(error="feedback request not found"), 404
+    cycle = _f360_cycle_row(conn, req["cycle_id"])
+    payload, status = _f360_submit_response(conn, "", cycle, req,
+                                            data, recorded=False)
+    conn.close()
+    return payload, status
+
+
+@app.post("/api/erp/hr/me/360/requests/<int:request_id>/decline")
+def hr_me_360_decline(request_id):
+    """My HR: decline one of my own invited feedback requests."""
+    _, err = _require_erp()
+    if err:
+        return err
+    conn = db()
+    emp, err_resp = _hr_me_resolve(conn)
+    if err_resp:
+        conn.close()
+        return err_resp
+    req = _f360_my_request(conn, request_id, emp)
+    if not req:
+        conn.close()
+        return jsonify(error="feedback request not found"), 404
+    cycle = _f360_cycle_row(conn, req["cycle_id"])
+    if cycle["status"] == "closed":
+        conn.close()
+        return jsonify(error="this 360 cycle is closed"), 409
+    if req["status"] != "invited":
+        conn.close()
+        return jsonify(error="this request is already %s"
+                             % req["status"]), 409
+    conn.execute(
+        "UPDATE erp_360_requests SET status = 'declined',"
+        " updated_at = ? WHERE id = ?",
+        (_f360_now(), request_id))
+    conn.commit()
+    conn.close()
+    return jsonify(ok=True, status="declined")
+
+
+# ---- Calibration (admin-only) ----
+
+_CALIB_SITES = ("store", "corporate", "warehouse")
+
+
+def _calib_session_row(conn, session_id):
+    try:
+        session_id = int(session_id)
+    except (TypeError, ValueError):
+        return None
+    return conn.execute(
+        "SELECT * FROM erp_calibration_sessions WHERE id = ?",
+        (session_id,)).fetchone()
+
+
+def _calib_targets(row):
+    if not (row["targets_json"] or "").strip():
+        return None
+    try:
+        vals = json.loads(row["targets_json"])
+    except (TypeError, ValueError):
+        return None
+    return vals if isinstance(vals, dict) and vals else None
+
+
+def _calib_validate_targets(raw):
+    """Optional admin-entered distribution targets: {rating: pct}.
+    Returns (clean dict or None, error). No default exists."""
+    if raw is None or raw == "" or raw == {}:
+        return None, None
+    if not isinstance(raw, dict):
+        return None, ("targets must be an object like "
+                      "{\"3\": 50, \"4\": 30} (percent per rating) "
+                      "or blank for no targets")
+    clean = {}
+    total = 0
+    for key, val in raw.items():
+        if str(key) not in ("1", "2", "3", "4", "5"):
+            return None, "target ratings must be 1-5"
+        if isinstance(val, bool) \
+                or not isinstance(val, (int, float)) \
+                or not (0 <= val <= 100):
+            return None, ("target percents must be numbers "
+                          "between 0 and 100")
+        clean[str(key)] = val
+        total += val
+    if total > 100:
+        return None, "target percents cannot add up to more than 100"
+    return clean, None
+
+
+def _calib_entry_dict(conn, row):
+    emp = _hr_get_employee(conn, row["employee_id"])
+    review = (_hr_get_review(conn, row["review_id"])
+              if row["review_id"] else None)
+    return {
+        "id": row["id"], "session_id": row["session_id"],
+        "employee_id": row["employee_id"],
+        "employee_name": emp["name"] if emp else "",
+        "department": row["department_snapshot"] or "",
+        "review_id": row["review_id"],
+        "review_status": review["status"] if review else None,
+        "review_current_rating": (review["rating"]
+                                  if review else None),
+        "original_rating": row["original_rating"],
+        "original_label": _hr_review_rating_label(
+            row["original_rating"]),
+        "calibrated_rating": row["calibrated_rating"],
+        "calibrated_label": _hr_review_rating_label(
+            row["calibrated_rating"]),
+        "effective_rating": (row["calibrated_rating"]
+                             if row["calibrated_rating"] is not None
+                             else row["original_rating"]),
+        "changed": (row["calibrated_rating"] is not None
+                    and row["calibrated_rating"]
+                    != row["original_rating"]),
+        "rationale": row["rationale"] or "",
+        "changed_by": row["changed_by"] or "",
+        "changed_at": row["changed_at"] or "",
+        "written_back": bool(row["written_back_at"]),
+        "written_back_by": row["written_back_by"] or "",
+        "written_back_at": row["written_back_at"] or "",
+        "created_by": row["created_by"] or "",
+        "created_at": row["created_at"],
+    }
+
+
+def _calib_distribution(entries, targets=None):
+    """Before/after rating counts. Before = original snapshot;
+    after = calibrated where set, else the original (unchanged).
+    Unrated (no original and no calibrated) is counted separately,
+    never as a rating."""
+    def counts(key_fn):
+        out = {str(k): 0 for k in range(1, 6)}
+        unrated = 0
+        for e in entries:
+            val = key_fn(e)
+            if val is None:
+                unrated += 1
+            else:
+                out[str(val)] += 1
+        return out, unrated
+    before, before_unrated = counts(lambda e: e["original_rating"])
+    after, after_unrated = counts(lambda e: e["effective_rating"])
+    rated_after = sum(after.values())
+    shift = {str(k): after[str(k)] - before[str(k)]
+             for k in range(1, 6)}
+    out = {
+        "entry_count": len(entries),
+        "before": before, "before_unrated": before_unrated,
+        "after": after, "after_unrated": after_unrated,
+        "shift": shift,
+        "changed_count": sum(1 for e in entries if e["changed"]),
+        "calibrated_set_count": sum(
+            1 for e in entries
+            if e["calibrated_rating"] is not None),
+        "written_back_count": sum(1 for e in entries
+                                  if e["written_back"]),
+        "labels": {str(k): HR_REVIEW_RATINGS[k]
+                   for k in range(1, 6)},
+    }
+    if targets:
+        out["targets"] = {
+            "note": ("Admin-entered targets for this session "
+                     "only -- not company policy, and nothing "
+                     "enforces them."),
+            "target_pct": targets,
+            "after_pct": {
+                str(k): (round(after[str(k)] * 100.0 / rated_after, 1)
+                         if rated_after else None)
+                for k in range(1, 6)},
+        }
+    else:
+        out["targets"] = None
+    return out
+
+
+def _calib_session_dict(conn, row, with_entries=False):
+    facilitator = (_hr_get_employee(conn, row["facilitator_employee_id"])
+                   if row["facilitator_employee_id"] else None)
+    cycle = (_hr_get_review_cycle(conn, row["review_cycle_id"])
+             if row["review_cycle_id"] else None)
+    out = {
+        "id": row["id"], "name": row["name"],
+        "review_cycle_id": row["review_cycle_id"],
+        "review_cycle_name": cycle["name"] if cycle else "",
+        "period": row["period"] or "",
+        "department": row["department"] or "",
+        "work_site": row["work_site"] or "",
+        "status": row["status"],
+        "facilitator_employee_id": row["facilitator_employee_id"],
+        "facilitator_name": (facilitator["name"] if facilitator
+                             else (row["facilitator_name"] or "")),
+        "targets": _calib_targets(row),
+        "notes": row["notes"] or "",
+        "finalized_by": row["finalized_by"] or "",
+        "finalized_at": row["finalized_at"] or "",
+        "created_by": row["created_by"] or "",
+        "created_at": row["created_at"],
+        "updated_by": row["updated_by"] or "",
+        "updated_at": row["updated_at"] or "",
+    }
+    entries = [_calib_entry_dict(conn, r) for r in conn.execute(
+        "SELECT * FROM erp_calibration_entries WHERE session_id = ?"
+        " ORDER BY id", (row["id"],)).fetchall()]
+    out["distribution"] = _calib_distribution(
+        entries, _calib_targets(row))
+    by_dept = {}
+    for e in entries:
+        by_dept.setdefault(e["department"] or "(not recorded)",
+                           []).append(e)
+    out["distribution_by_department"] = {
+        dept: _calib_distribution(items)
+        for dept, items in sorted(by_dept.items())}
+    if with_entries:
+        out["entries"] = entries
+    return out
+
+
+def _calib_validate_session_fields(conn, data, base=None):
+    """Returns (fields, error). base supplies current values for
+    partial updates."""
+    def pick(key, default):
+        if key in data:
+            return data.get(key)
+        if base is not None:
+            return base[key]
+        return default
+    name = str(pick("name", "") or "").strip()
+    if not name or len(name) > 200:
+        return None, "session name is required (200 characters or fewer)"
+    period = str(pick("period", "") or "").strip()
+    department = str(pick("department", "") or "").strip()
+    if len(period) > 100 or len(department) > 100:
+        return None, "period and department must be 100 characters or fewer"
+    work_site = str(pick("work_site", "") or "").strip().lower()
+    if work_site and work_site not in _CALIB_SITES:
+        return None, ("work_site must be blank or one of: "
+                      + ", ".join(_CALIB_SITES))
+    notes = str(pick("notes", "") or "").strip()
+    if len(notes) > 5000:
+        return None, "notes must be 5000 characters or fewer"
+    review_cycle_id = pick("review_cycle_id", None)
+    if review_cycle_id in ("", None):
+        review_cycle_id = None
+    else:
+        cycle = _hr_get_review_cycle(conn, review_cycle_id)
+        if not cycle:
+            return None, "review cycle not found"
+        review_cycle_id = cycle["id"]
+    facilitator_id = pick("facilitator_employee_id", None)
+    facilitator_name = str(pick("facilitator_name", "") or "").strip()
+    if facilitator_id not in ("", None):
+        fac = _hr_get_employee(conn, facilitator_id)
+        if not fac:
+            return None, "facilitator employee not found"
+        facilitator_id = fac["id"]
+        facilitator_name = ""
+    else:
+        facilitator_id = None
+        if len(facilitator_name) > 200:
+            return None, ("facilitator_name must be 200 characters "
+                          "or fewer")
+    if "targets" in data:
+        targets, error = _calib_validate_targets(data.get("targets"))
+        if error:
+            return None, error
+    elif base is not None:
+        targets = _calib_targets(base)
+    else:
+        targets = None
+    return {"name": name, "period": period,
+            "department": department, "work_site": work_site,
+            "notes": notes, "review_cycle_id": review_cycle_id,
+            "facilitator_employee_id": facilitator_id,
+            "facilitator_name": facilitator_name,
+            "targets": targets}, None
+
+
+@app.get("/api/erp/hr/calibration/sessions")
+def hr_calibration_list_sessions():
+    """Admin: calibration sessions with before/after distribution
+    summaries."""
+    _, err = _require_erp_admin()
+    if err:
+        return err
+    conn = db()
+    rows = conn.execute(
+        "SELECT * FROM erp_calibration_sessions ORDER BY id DESC"
+    ).fetchall()
+    out = [_calib_session_dict(conn, r) for r in rows]
+    conn.close()
+    return jsonify(sessions=out)
+
+
+@app.post("/api/erp/hr/calibration/sessions")
+def hr_calibration_create_session():
+    """Admin: create a draft calibration session (201), optionally
+    linked to an existing review cycle and scoped by department /
+    work site. Targets are optional and admin-entered only."""
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    conn = db()
+    fields, error = _calib_validate_session_fields(conn, data)
+    if error:
+        conn.close()
+        return jsonify(error=error), 400
+    now = _f360_now()
+    cur = conn.execute(
+        "INSERT INTO erp_calibration_sessions (name,"
+        " review_cycle_id, period, department, work_site, status,"
+        " facilitator_employee_id, facilitator_name, targets_json,"
+        " notes, created_by, created_at, updated_by, updated_at)"
+        " VALUES (?, ?, ?, ?, ?, 'draft', ?, ?, ?, ?, ?, ?, '', '')",
+        (fields["name"], fields["review_cycle_id"],
+         fields["period"], fields["department"], fields["work_site"],
+         fields["facilitator_employee_id"],
+         fields["facilitator_name"],
+         json.dumps(fields["targets"]) if fields["targets"] else "",
+         fields["notes"], actor, now))
+    session_id = cur.lastrowid
+    _erp_staff_audit(conn, actor, "hr.calibration_session_created",
+                     "hr_calibration_session", session_id,
+                     "created calibration session %r"
+                     % fields["name"])
+    conn.commit()
+    payload = _calib_session_dict(
+        conn, _calib_session_row(conn, session_id), with_entries=True)
+    conn.close()
+    return jsonify(session=payload), 201
+
+
+@app.get("/api/erp/hr/calibration/sessions/<int:session_id>")
+def hr_calibration_get_session(session_id):
+    """Admin: one session with entries and distribution (overall
+    and by department)."""
+    _, err = _require_erp_admin()
+    if err:
+        return err
+    conn = db()
+    row = _calib_session_row(conn, session_id)
+    if not row:
+        conn.close()
+        return jsonify(error="calibration session not found"), 404
+    payload = _calib_session_dict(conn, row, with_entries=True)
+    conn.close()
+    return jsonify(session=payload)
+
+
+@app.post("/api/erp/hr/calibration/sessions/<int:session_id>/update")
+def hr_calibration_update_session(session_id):
+    """Admin: edit session fields/targets. A finalized session is
+    locked."""
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    conn = db()
+    row = _calib_session_row(conn, session_id)
+    if not row:
+        conn.close()
+        return jsonify(error="calibration session not found"), 404
+    if row["status"] == "finalized":
+        conn.close()
+        return jsonify(error="a finalized calibration session "
+                             "is locked"), 409
+    fields, error = _calib_validate_session_fields(conn, data,
+                                                   base=row)
+    if error:
+        conn.close()
+        return jsonify(error=error), 400
+    now = _f360_now()
+    conn.execute(
+        "UPDATE erp_calibration_sessions SET name = ?,"
+        " review_cycle_id = ?, period = ?, department = ?,"
+        " work_site = ?, facilitator_employee_id = ?,"
+        " facilitator_name = ?, targets_json = ?, notes = ?,"
+        " updated_by = ?, updated_at = ? WHERE id = ?",
+        (fields["name"], fields["review_cycle_id"],
+         fields["period"], fields["department"], fields["work_site"],
+         fields["facilitator_employee_id"],
+         fields["facilitator_name"],
+         json.dumps(fields["targets"]) if fields["targets"] else "",
+         fields["notes"], actor, now, session_id))
+    _erp_staff_audit(conn, actor, "hr.calibration_session_updated",
+                     "hr_calibration_session", session_id,
+                     "updated calibration session %r"
+                     % fields["name"])
+    conn.commit()
+    payload = _calib_session_dict(
+        conn, _calib_session_row(conn, session_id), with_entries=True)
+    conn.close()
+    return jsonify(session=payload)
+
+
+@app.post("/api/erp/hr/calibration/sessions/<int:session_id>/start")
+def hr_calibration_start_session(session_id):
+    """Admin: draft -> in_session."""
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    conn = db()
+    row = _calib_session_row(conn, session_id)
+    if not row:
+        conn.close()
+        return jsonify(error="calibration session not found"), 404
+    if row["status"] != "draft":
+        conn.close()
+        return jsonify(error="only a draft session can start "
+                             "(this one is %s)" % row["status"]), 409
+    now = _f360_now()
+    conn.execute(
+        "UPDATE erp_calibration_sessions SET status = 'in_session',"
+        " updated_by = ?, updated_at = ? WHERE id = ?",
+        (actor, now, session_id))
+    _erp_staff_audit(conn, actor, "hr.calibration_session_started",
+                     "hr_calibration_session", session_id,
+                     "calibration session %r started" % row["name"])
+    conn.commit()
+    payload = _calib_session_dict(
+        conn, _calib_session_row(conn, session_id), with_entries=True)
+    conn.close()
+    return jsonify(session=payload)
+
+
+def _calib_add_entry(conn, actor, session, employee, review):
+    """Insert one entry, snapshotting the review rating as the
+    original. Returns entry id, or None when already present."""
+    existing = conn.execute(
+        "SELECT id FROM erp_calibration_entries"
+        " WHERE session_id = ? AND employee_id = ?",
+        (session["id"], employee["id"])).fetchone()
+    if existing:
+        return None
+    now = _f360_now()
+    cur = conn.execute(
+        "INSERT INTO erp_calibration_entries (session_id,"
+        " employee_id, review_id, department_snapshot,"
+        " original_rating, calibrated_rating, rationale,"
+        " created_by, created_at, updated_by, updated_at)"
+        " VALUES (?, ?, ?, ?, ?, NULL, '', ?, ?, '', '')",
+        (session["id"], employee["id"],
+         review["id"] if review else None,
+         (employee["department"] or "").strip(),
+         review["rating"] if review else None, actor, now))
+    return cur.lastrowid
+
+
+@app.post("/api/erp/hr/calibration/sessions/<int:session_id>/entries")
+def hr_calibration_add_entries(session_id):
+    """Admin: add employee(s) to a session. Body: employee_id (one)
+    or employee_ids (list), optional review_id for the single
+    form. Without a review_id, the employee's review in the
+    session's linked review cycle is linked when one exists; the
+    original rating snapshots from that review (else null).
+    Already-present employees are skipped and reported."""
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    conn = db()
+    session = _calib_session_row(conn, session_id)
+    if not session:
+        conn.close()
+        return jsonify(error="calibration session not found"), 404
+    if session["status"] == "finalized":
+        conn.close()
+        return jsonify(error="a finalized calibration session "
+                             "is locked"), 409
+    ids = data.get("employee_ids")
+    if ids is None and data.get("employee_id") is not None:
+        ids = [data.get("employee_id")]
+    if not isinstance(ids, list) or not ids or len(ids) > 500:
+        conn.close()
+        return jsonify(error="employee_id or employee_ids "
+                             "(1-500) is required"), 400
+    review = None
+    if data.get("review_id") not in (None, ""):
+        if len(ids) != 1:
+            conn.close()
+            return jsonify(error="review_id only applies when "
+                                 "adding one employee"), 400
+        review = _hr_get_review(conn, data.get("review_id"))
+        if not review:
+            conn.close()
+            return jsonify(error="review not found"), 404
+    added, skipped = [], []
+    for eid in ids:
+        emp = _hr_get_employee(conn, eid)
+        if not emp:
+            conn.close()
+            return jsonify(error="employee not found: %r"
+                                 % (eid,)), 404
+        entry_review = review
+        if entry_review is not None \
+                and entry_review["employee_id"] != emp["id"]:
+            conn.close()
+            return jsonify(error="that review does not belong "
+                                 "to this employee"), 400
+        if entry_review is None and session["review_cycle_id"]:
+            entry_review = conn.execute(
+                "SELECT * FROM erp_hr_reviews WHERE cycle_id = ?"
+                " AND employee_id = ?",
+                (session["review_cycle_id"], emp["id"])).fetchone()
+        entry_id = _calib_add_entry(conn, actor, session, emp,
+                                    entry_review)
+        if entry_id is None:
+            skipped.append(emp["id"])
+        else:
+            added.append(entry_id)
+    _erp_staff_audit(conn, actor, "hr.calibration_entries_added",
+                     "hr_calibration_session", session_id,
+                     "added %d calibration entr%s to session %r"
+                     " (%d already present)"
+                     % (len(added), "y" if len(added) == 1 else "ies",
+                        session["name"], len(skipped)))
+    conn.commit()
+    payload = _calib_session_dict(
+        conn, _calib_session_row(conn, session_id), with_entries=True)
+    conn.close()
+    return jsonify(session=payload, added_entry_ids=added,
+                   skipped_employee_ids=skipped), 201
+
+
+@app.post("/api/erp/hr/calibration/sessions/<int:session_id>/populate")
+def hr_calibration_populate(session_id):
+    """Admin: add every review from a review cycle (the session's
+    linked cycle, or review_cycle_id in the body), honouring the
+    session's department / work-site scope. Employees already in
+    the session are skipped."""
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    conn = db()
+    session = _calib_session_row(conn, session_id)
+    if not session:
+        conn.close()
+        return jsonify(error="calibration session not found"), 404
+    if session["status"] == "finalized":
+        conn.close()
+        return jsonify(error="a finalized calibration session "
+                             "is locked"), 409
+    cycle_id = data.get("review_cycle_id") \
+        or session["review_cycle_id"]
+    cycle = _hr_get_review_cycle(conn, cycle_id) if cycle_id else None
+    if not cycle:
+        conn.close()
+        return jsonify(error="link the session to a review cycle "
+                             "(or pass review_cycle_id) before "
+                             "populating from it"), 400
+    added, skipped = 0, 0
+    for review in conn.execute(
+            "SELECT * FROM erp_hr_reviews WHERE cycle_id = ?"
+            " ORDER BY id", (cycle["id"],)).fetchall():
+        emp = _hr_get_employee(conn, review["employee_id"])
+        if not emp:
+            skipped += 1
+            continue
+        if session["department"] and (emp["department"] or "") \
+                .strip().lower() != session["department"].lower():
+            skipped += 1
+            continue
+        site = (emp["work_site"] if "work_site" in emp.keys()
+                else None) or ""
+        if session["work_site"] and site != session["work_site"]:
+            skipped += 1
+            continue
+        if _calib_add_entry(conn, actor, session, emp,
+                            review) is None:
+            skipped += 1
+        else:
+            added += 1
+    _erp_staff_audit(conn, actor, "hr.calibration_populated",
+                     "hr_calibration_session", session_id,
+                     "populated calibration session %r from review"
+                     " cycle %r: %d added, %d skipped"
+                     % (session["name"], cycle["name"], added,
+                        skipped))
+    conn.commit()
+    payload = _calib_session_dict(
+        conn, _calib_session_row(conn, session_id), with_entries=True)
+    conn.close()
+    return jsonify(session=payload, added=added, skipped=skipped)
+
+
+@app.post("/api/erp/hr/calibration/sessions/<int:session_id>/"
+          "entries/<int:entry_id>/update")
+def hr_calibration_update_entry(session_id, entry_id):
+    """Admin: set/clear an entry's calibrated rating + rationale.
+    A rating that differs from the original requires a rationale.
+    The original snapshot never changes here."""
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    conn = db()
+    session = _calib_session_row(conn, session_id)
+    if not session:
+        conn.close()
+        return jsonify(error="calibration session not found"), 404
+    if session["status"] == "finalized":
+        conn.close()
+        return jsonify(error="a finalized calibration session "
+                             "is locked"), 409
+    entry = conn.execute(
+        "SELECT * FROM erp_calibration_entries"
+        " WHERE id = ? AND session_id = ?",
+        (entry_id, session_id)).fetchone()
+    if not entry:
+        conn.close()
+        return jsonify(error="calibration entry not found"), 404
+    if entry["written_back_at"]:
+        conn.close()
+        return jsonify(error="this entry was already written "
+                             "back to the review and cannot be "
+                             "changed"), 409
+    calibrated = entry["calibrated_rating"]
+    if "calibrated_rating" in data:
+        calibrated = _hr_parse_rating(data.get("calibrated_rating"))
+        if calibrated is False:
+            conn.close()
+            return jsonify(error="calibrated_rating must be 1-5 "
+                                 "or blank"), 400
+    rationale = entry["rationale"] or ""
+    if "rationale" in data:
+        rationale = str(data.get("rationale") or "").strip()
+        if len(rationale) > 5000:
+            conn.close()
+            return jsonify(error="rationale must be 5000 "
+                                 "characters or fewer"), 400
+    if calibrated is not None \
+            and calibrated != entry["original_rating"] \
+            and not rationale:
+        conn.close()
+        return jsonify(error="a rationale is required when the "
+                             "calibrated rating differs from the "
+                             "original"), 400
+    now = _f360_now()
+    conn.execute(
+        "UPDATE erp_calibration_entries SET calibrated_rating = ?,"
+        " rationale = ?, changed_by = ?, changed_at = ?,"
+        " updated_by = ?, updated_at = ? WHERE id = ?",
+        (calibrated, rationale, actor, now, actor, now, entry_id))
+    _erp_staff_audit(conn, actor, "hr.calibration_entry_updated",
+                     "hr_calibration_entry", entry_id,
+                     "calibration entry #%d (employee #%d): "
+                     "original %s -> calibrated %s"
+                     % (entry_id, entry["employee_id"],
+                        entry["original_rating"], calibrated))
+    conn.commit()
+    row = conn.execute(
+        "SELECT * FROM erp_calibration_entries WHERE id = ?",
+        (entry_id,)).fetchone()
+    payload = _calib_entry_dict(conn, row)
+    conn.close()
+    return jsonify(entry=payload)
+
+
+@app.delete("/api/erp/hr/calibration/sessions/<int:session_id>/"
+            "entries/<int:entry_id>")
+def hr_calibration_delete_entry(session_id, entry_id):
+    """Admin: remove an entry before finalizing. Written-back
+    entries are records and stay."""
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    conn = db()
+    session = _calib_session_row(conn, session_id)
+    if not session:
+        conn.close()
+        return jsonify(error="calibration session not found"), 404
+    if session["status"] == "finalized":
+        conn.close()
+        return jsonify(error="a finalized calibration session "
+                             "is locked"), 409
+    entry = conn.execute(
+        "SELECT * FROM erp_calibration_entries"
+        " WHERE id = ? AND session_id = ?",
+        (entry_id, session_id)).fetchone()
+    if not entry:
+        conn.close()
+        return jsonify(error="calibration entry not found"), 404
+    if entry["written_back_at"]:
+        conn.close()
+        return jsonify(error="a written-back entry cannot be "
+                             "deleted"), 409
+    conn.execute("DELETE FROM erp_calibration_entries WHERE id = ?",
+                 (entry_id,))
+    _erp_staff_audit(conn, actor, "hr.calibration_entry_deleted",
+                     "hr_calibration_entry", entry_id,
+                     "removed calibration entry #%d from session "
+                     "#%d" % (entry_id, session_id))
+    conn.commit()
+    conn.close()
+    return jsonify(ok=True)
+
+
+def _calib_write_back_one(conn, actor, session, entry):
+    """Write one entry's calibrated rating into its review.
+    Returns (ok, reason). The original stays on the entry and in
+    the audit summary; acknowledged reviews and stale snapshots
+    are refused."""
+    if entry["written_back_at"]:
+        return True, "already written back"
+    if entry["calibrated_rating"] is None:
+        return False, "no calibrated rating set"
+    if not entry["review_id"]:
+        return False, ("no linked review to write back to (the "
+                       "calibrated rating stays on the session "
+                       "record)")
+    review = _hr_get_review(conn, entry["review_id"])
+    if not review:
+        return False, "linked review no longer exists"
+    if review["status"] == "acknowledged":
+        return False, ("the review is acknowledged (final) and "
+                       "cannot be changed")
+    if review["rating"] != entry["original_rating"] \
+            and review["rating"] != entry["calibrated_rating"]:
+        return False, ("the review rating changed since this "
+                       "session snapshotted it (%s then, %s now); "
+                       "re-check before writing back"
+                       % (entry["original_rating"], review["rating"]))
+    now = _f360_now()
+    conn.execute(
+        "UPDATE erp_hr_reviews SET rating = ?, updated_by = ?,"
+        " updated_at = ? WHERE id = ?",
+        (entry["calibrated_rating"], actor, now, review["id"]))
+    conn.execute(
+        "UPDATE erp_calibration_entries SET written_back_by = ?,"
+        " written_back_at = ?, updated_by = ?, updated_at = ?"
+        " WHERE id = ?",
+        (actor, now, actor, now, entry["id"]))
+    _erp_staff_audit(
+        conn, actor, "hr.calibration_written_back",
+        "hr_calibration_entry", entry["id"],
+        "calibration write-back: employee #%d review #%d rating "
+        "%s -> %s (original preserved on calibration entry #%d, "
+        "session %r)"
+        % (entry["employee_id"], review["id"],
+           entry["original_rating"], entry["calibrated_rating"],
+           entry["id"], session["name"]))
+    return True, "written back"
+
+
+@app.post("/api/erp/hr/calibration/sessions/<int:session_id>/"
+          "entries/<int:entry_id>/write-back")
+def hr_calibration_write_back_entry(session_id, entry_id):
+    """Admin: explicitly write ONE entry's calibrated rating back
+    to its review. Finalizing alone never does this."""
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    conn = db()
+    session = _calib_session_row(conn, session_id)
+    if not session:
+        conn.close()
+        return jsonify(error="calibration session not found"), 404
+    if session["status"] == "draft":
+        conn.close()
+        return jsonify(error="start the session before writing "
+                             "ratings back"), 409
+    entry = conn.execute(
+        "SELECT * FROM erp_calibration_entries"
+        " WHERE id = ? AND session_id = ?",
+        (entry_id, session_id)).fetchone()
+    if not entry:
+        conn.close()
+        return jsonify(error="calibration entry not found"), 404
+    ok, reason = _calib_write_back_one(conn, actor, session, entry)
+    if not ok:
+        conn.rollback()
+        conn.close()
+        return jsonify(error=reason), 409
+    conn.commit()
+    row = conn.execute(
+        "SELECT * FROM erp_calibration_entries WHERE id = ?",
+        (entry_id,)).fetchone()
+    payload = _calib_entry_dict(conn, row)
+    conn.close()
+    return jsonify(entry=payload, note=reason)
+
+
+@app.post("/api/erp/hr/calibration/sessions/<int:session_id>/"
+          "write-back")
+def hr_calibration_write_back_bulk(session_id):
+    """Admin: bulk-confirm write-back for the listed entry_ids, or
+    every entry with a calibrated rating when all=true. Entries
+    that cannot write back are reported with reasons, not
+    silently skipped; the rest still write."""
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    conn = db()
+    session = _calib_session_row(conn, session_id)
+    if not session:
+        conn.close()
+        return jsonify(error="calibration session not found"), 404
+    if session["status"] == "draft":
+        conn.close()
+        return jsonify(error="start the session before writing "
+                             "ratings back"), 409
+    if data.get("all") is True:
+        entries = conn.execute(
+            "SELECT * FROM erp_calibration_entries"
+            " WHERE session_id = ?"
+            " AND calibrated_rating IS NOT NULL ORDER BY id",
+            (session_id,)).fetchall()
+    else:
+        ids = data.get("entry_ids")
+        if not isinstance(ids, list) or not ids:
+            conn.close()
+            return jsonify(error="pass entry_ids, or all=true "
+                                 "to write back every calibrated "
+                                 "entry"), 400
+        entries = []
+        for eid in ids:
+            entry = conn.execute(
+                "SELECT * FROM erp_calibration_entries"
+                " WHERE id = ? AND session_id = ?",
+                (eid, session_id)).fetchone()
+            if not entry:
+                conn.close()
+                return jsonify(error="calibration entry not "
+                                     "found: %r" % (eid,)), 404
+            entries.append(entry)
+    written, refused = [], []
+    for entry in entries:
+        ok, reason = _calib_write_back_one(conn, actor, session,
+                                           entry)
+        (written if ok else refused).append(
+            {"entry_id": entry["id"],
+             "employee_id": entry["employee_id"], "note": reason})
+    _erp_staff_audit(conn, actor, "hr.calibration_write_back_bulk",
+                     "hr_calibration_session", session_id,
+                     "bulk calibration write-back in session %r: "
+                     "%d written, %d refused"
+                     % (session["name"], len(written),
+                        len(refused)))
+    conn.commit()
+    payload = _calib_session_dict(
+        conn, _calib_session_row(conn, session_id), with_entries=True)
+    conn.close()
+    return jsonify(session=payload, written=written,
+                   refused=refused)
+
+
+@app.post("/api/erp/hr/calibration/sessions/<int:session_id>/finalize")
+def hr_calibration_finalize_session(session_id):
+    """Admin: in_session -> finalized. Locks the session and
+    writes NOTHING back to reviews; write-back stays a separate
+    explicit per-entry or bulk-confirm action (allowed after
+    finalizing)."""
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    conn = db()
+    session = _calib_session_row(conn, session_id)
+    if not session:
+        conn.close()
+        return jsonify(error="calibration session not found"), 404
+    if session["status"] != "in_session":
+        conn.close()
+        return jsonify(error="only an in-session calibration can "
+                             "be finalized (this one is %s)"
+                             % session["status"]), 409
+    now = _f360_now()
+    conn.execute(
+        "UPDATE erp_calibration_sessions SET status = 'finalized',"
+        " finalized_by = ?, finalized_at = ?, updated_by = ?,"
+        " updated_at = ? WHERE id = ?",
+        (actor, now, actor, now, session_id))
+    dist = _calib_session_dict(conn, _calib_session_row(
+        conn, session_id))["distribution"]
+    _erp_staff_audit(conn, actor, "hr.calibration_session_finalized",
+                     "hr_calibration_session", session_id,
+                     "finalized calibration session %r: %d entries, "
+                     "%d changed, %d already written back ("
+                     "finalizing writes nothing back)"
+                     % (session["name"], dist["entry_count"],
+                        dist["changed_count"],
+                        dist["written_back_count"]))
+    conn.commit()
+    payload = _calib_session_dict(
+        conn, _calib_session_row(conn, session_id), with_entries=True)
+    conn.close()
+    return jsonify(session=payload)
+
+
+@app.get("/api/erp/hr/performance-summary")
+def hr_performance_summary():
+    """Admin: 360 completion per cycle + calibration rating
+    distribution shifts per session."""
+    _, err = _require_erp_admin()
+    if err:
+        return err
+    conn = db()
+    cycles = [_f360_cycle_dict(conn, r) for r in conn.execute(
+        "SELECT * FROM erp_360_cycles ORDER BY id DESC").fetchall()]
+    sessions = []
+    for row in conn.execute(
+            "SELECT * FROM erp_calibration_sessions"
+            " ORDER BY id DESC").fetchall():
+        payload = _calib_session_dict(conn, row)
+        sessions.append({
+            "id": payload["id"], "name": payload["name"],
+            "status": payload["status"],
+            "period": payload["period"],
+            "department": payload["department"],
+            "work_site": payload["work_site"],
+            "distribution": payload["distribution"],
+            "distribution_by_department":
+                payload["distribution_by_department"],
+        })
+    conn.close()
+    return jsonify(cycles_360=cycles,
+                   calibration_sessions=sessions)
+
+
+# ---- Phase 2 module 14 (SOPs 12.75-12.76): learning library ----
+# External/vendor content catalog + assignment/completion tracking.
+# STANDING DECISION: the ERP does NOT host video/course content --
+# a catalog row is a link out to the provider (in_person rows may
+# have no link; they happen offline). Completion is recorded two
+# ways only: self_attested (the employee attests in My HR) or
+# admin_verified (an admin checked evidence -- a certificate, a
+# provider score -- outside the ERP). The ERP never claims it
+# verified learning, and opening the provider link never marks
+# anyone complete. This is BESIDE training records / learning
+# paths / e-learning lessons (SOPs 12.21/12.28/12.33): those stay
+# the internal course register, and nothing here writes to them.
+# Bulk assignment is an explicit admin action: preview lists who
+# matches (department / work site / defined role, active employees
+# only), then the admin confirms; there are no auto-assign rules.
+# People who already hold an OPEN assignment for the same catalog
+# item are skipped (named in the result), never duplicated; a
+# completed/waived history does not block re-assignment (refresher).
+# Catalog cost is the admin-entered list cost in cents -- recorded
+# for reference, never charged or posted anywhere. Admin-only,
+# except My HR (/my...) which resolves the caller to their own
+# employee row and only ever touches their own assignments.
+_LEARN_FORMATS = ("video", "course", "article", "in_person", "other")
+_LEARN_STATUSES = ("assigned", "in_progress", "completed", "waived")
+_LEARN_OPEN = ("assigned", "in_progress")
+_LEARN_SITES = ("store", "corporate", "warehouse")
+
+
+def _learn_today():
+    return datetime.now(timezone.utc).date()
+
+
+def _learn_now():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _learn_int(value):
+    """Strict int (bool refused; int-like strings accepted) or None."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    if isinstance(value, str) and value.strip().lstrip("-").isdigit():
+        return int(value.strip())
+    return None
+
+
+def _learn_catalog_row(conn, catalog_id):
+    cid = _learn_int(catalog_id)
+    if cid is None:
+        return None
+    return conn.execute(
+        "SELECT * FROM erp_learning_catalog WHERE id = ?",
+        (cid,)).fetchone()
+
+
+def _learn_catalog_dict(conn, row):
+    counts = {r["status"]: int(r["n"]) for r in conn.execute(
+        "SELECT status, COUNT(*) AS n FROM erp_learning_assignments"
+        " WHERE catalog_id = ? GROUP BY status",
+        (row["id"],)).fetchall()}
+    return {
+        "id": row["id"], "title": row["title"] or "",
+        "provider": row["provider"] or "", "url": row["url"] or "",
+        "format": row["format"] or "other",
+        "duration_minutes": row["duration_minutes"],
+        "category": row["category"] or "",
+        "cost_cents": row["cost_cents"],
+        "description": row["description"] or "",
+        "active": bool(row["active"]),
+        "added_by": row["added_by"] or "",
+        "assignment_count": sum(counts.values()),
+        "open_count": counts.get("assigned", 0)
+        + counts.get("in_progress", 0),
+        "completed_count": counts.get("completed", 0),
+        "created_by": row["created_by"] or "",
+        "created_at": row["created_at"],
+        "updated_by": row["updated_by"] or "",
+        "updated_at": row["updated_at"] or "",
+    }
+
+
+def _learn_validate_catalog(data, current=None):
+    """Clean catalog fields. `current` is the existing row for
+    updates (omitted fields keep their value). Returns the cleaned
+    dict, or (error_response, status)."""
+    def text(key, limit, required=False):
+        if current is not None and key not in data:
+            return current[key] or ""
+        value = data.get(key)
+        if value is None:
+            value = ""
+        if not isinstance(value, str):
+            return (jsonify(error="%s must be text" % key), 400)
+        value = value.strip()
+        if required and not value:
+            return (jsonify(error="%s is required" % key), 400)
+        if len(value) > limit:
+            return (jsonify(
+                error="%s must be %d characters or fewer"
+                % (key, limit)), 400)
+        return value
+
+    out = {}
+    for key, limit, required in (
+            ("title", 200, True), ("provider", 200, True),
+            ("category", 80, False), ("description", 5000, False)):
+        value = text(key, limit, required)
+        if isinstance(value, tuple):
+            return value
+        out[key] = value
+    # Format.
+    if current is not None and "format" not in data:
+        out["format"] = current["format"] or "other"
+    else:
+        fmt = (data.get("format") or "").strip().lower()
+        if fmt not in _LEARN_FORMATS:
+            return jsonify(
+                error="format must be one of: "
+                + ", ".join(_LEARN_FORMATS)), 400
+        out["format"] = fmt
+    # URL: a link out to the provider. Required for everything
+    # except in_person (which happens offline and may have no
+    # link); when present it must be http(s) with a host.
+    url = text("url", 2000)
+    if isinstance(url, tuple):
+        return url
+    if not url and out["format"] != "in_person":
+        return jsonify(
+            error="url is required (the link to the provider's"
+            " content; only in-person items may have no link)"), 400
+    if url:
+        from urllib.parse import urlparse
+        parsed = urlparse(url)
+        if (parsed.scheme not in ("http", "https")
+                or not parsed.netloc
+                or any(ch.isspace() for ch in url)):
+            return jsonify(
+                error="url must be an http:// or https:// link"), 400
+    out["url"] = url
+    # Duration / cost: nullable, never invented -- blank stays null
+    # and displays as a dash, not 0.
+    for key, lo, hi, label in (
+            ("duration_minutes", 1, 10080,
+             "duration_minutes must be a whole number of minutes"
+             " between 1 and 10080, or blank"),
+            ("cost_cents", 0, 100000000,
+             "cost_cents must be a whole number of cents, 0 or"
+             " more, or blank")):
+        if current is not None and key not in data:
+            out[key] = current[key]
+            continue
+        raw = data.get(key)
+        if raw in (None, ""):
+            out[key] = None
+            continue
+        value = _learn_int(raw)
+        if value is None or value < lo or value > hi:
+            return jsonify(error=label), 400
+        out[key] = value
+    if current is not None and "active" not in data:
+        out["active"] = 1 if current["active"] else 0
+    elif "active" in data:
+        out["active"] = 1 if data.get("active") else 0
+    else:
+        out["active"] = 1
+    return out
+
+
+def _learn_assignment_dict(conn, row, today=None, own=False):
+    """One assignment with its catalog + employee labels. `own`
+    (My HR) omits the catalog cost and who assigned it -- the
+    employee sees their assignment, not the admin's paperwork.
+    The certificate document is metadata only, never the blob."""
+    today = today or _learn_today()
+    cat = _learn_catalog_row(conn, row["catalog_id"])
+    emp = conn.execute(
+        "SELECT id, name, department, work_site, role_id"
+        " FROM erp_hr_employees WHERE id = ?",
+        (row["employee_id"],)).fetchone()
+    role_title = ""
+    if emp is not None and emp["role_id"]:
+        role = conn.execute(
+            "SELECT title FROM erp_hr_roles WHERE id = ?",
+            (emp["role_id"],)).fetchone()
+        role_title = role["title"] if role else ""
+    due = row["due_on"] or None
+    overdue = bool(due and row["status"] in _LEARN_OPEN
+                   and due < today.isoformat())
+    cert = None
+    if row["certificate_document_id"]:
+        doc = conn.execute(
+            "SELECT id, doc_type, filename, expiry_date"
+            " FROM erp_hr_documents WHERE id = ?",
+            (row["certificate_document_id"],)).fetchone()
+        if doc is not None:
+            cert = {"id": doc["id"],
+                    "doc_type": doc["doc_type"] or "",
+                    "filename": doc["filename"] or "",
+                    "expires_on": doc["expiry_date"] or None}
+    out = {
+        "id": row["id"], "catalog_id": row["catalog_id"],
+        "employee_id": row["employee_id"],
+        "employee_name": emp["name"] if emp else "",
+        "department": (emp["department"] or "") if emp else "",
+        "work_site": (emp["work_site"] or None) if emp else None,
+        "role_title": role_title,
+        "title": cat["title"] if cat else "",
+        "provider": (cat["provider"] or "") if cat else "",
+        "url": (cat["url"] or "") if cat else "",
+        "format": (cat["format"] or "other") if cat else "other",
+        "category": (cat["category"] or "") if cat else "",
+        "duration_minutes": cat["duration_minutes"] if cat else None,
+        "catalog_active": bool(cat["active"]) if cat else False,
+        "assigned_at": row["assigned_at"],
+        "due_on": due, "status": row["status"],
+        "overdue": overdue,
+        "days_overdue": (today - datetime.strptime(
+            due, "%Y-%m-%d").date()).days if overdue else 0,
+        "completed_at": row["completed_at"] or None,
+        "completion_source": row["completion_source"] or "",
+        "score": row["score"],
+        "certificate_document_id": row["certificate_document_id"],
+        "certificate": cert,
+        "notes": row["notes"] or "",
+        "created_at": row["created_at"],
+        "updated_by": row["updated_by"] or "",
+        "updated_at": row["updated_at"] or "",
+    }
+    if not own:
+        out["cost_cents"] = cat["cost_cents"] if cat else None
+        out["assigned_by"] = row["assigned_by"] or ""
+    return out
+
+
+def _learn_assignment_row(conn, assignment_id):
+    aid = _learn_int(assignment_id)
+    if aid is None:
+        return None
+    return conn.execute(
+        "SELECT * FROM erp_learning_assignments WHERE id = ?",
+        (aid,)).fetchone()
+
+
+def _learn_validate_due(data, current=None):
+    """(due_on-or-None, error-tuple-or-None). Blank clears it."""
+    if current is not None and "due_on" not in data:
+        return current["due_on"] or None, None
+    raw = data.get("due_on")
+    if raw in (None, ""):
+        return None, None
+    if not isinstance(raw, str) or not _legal_valid_date(raw.strip()):
+        return None, (jsonify(error="due_on must be YYYY-MM-DD"), 400)
+    return raw.strip(), None
+
+
+def _learn_validate_score(data):
+    """(score-or-None, error). Score is a percent 0-100 as
+    reported by the provider / the employee; blank stays null."""
+    raw = data.get("score")
+    if raw in (None, ""):
+        return None, None
+    if isinstance(raw, bool):
+        return None, (jsonify(error="score must be a percent"
+                              " between 0 and 100, or blank"), 400)
+    try:
+        score = float(raw)
+    except (TypeError, ValueError):
+        return None, (jsonify(error="score must be a percent"
+                              " between 0 and 100, or blank"), 400)
+    if score < 0 or score > 100:
+        return None, (jsonify(error="score must be a percent"
+                              " between 0 and 100, or blank"), 400)
+    return score, None
+
+
+def _learn_validate_cert(conn, data, employee_id):
+    """(document_id-or-None, error). The certificate must be a
+    personnel-file document OF THIS EMPLOYEE (SOP 12.67) -- never
+    someone else's file, never a blob uploaded here."""
+    raw = data.get("certificate_document_id")
+    if raw in (None, ""):
+        return None, None
+    doc_id = _learn_int(raw)
+    if doc_id is None:
+        return None, (jsonify(
+            error="certificate_document_id must be a document id"),
+            400)
+    doc = conn.execute(
+        "SELECT id, employee_id FROM erp_hr_documents WHERE id = ?",
+        (doc_id,)).fetchone()
+    if doc is None:
+        return None, (jsonify(
+            error="certificate document not found"), 400)
+    if int(doc["employee_id"]) != int(employee_id):
+        return None, (jsonify(
+            error="certificate document does not belong to this"
+            " employee"), 400)
+    return doc_id, None
+
+
+def _learn_open_duplicate(conn, catalog_id, employee_id):
+    return conn.execute(
+        "SELECT id FROM erp_learning_assignments WHERE catalog_id = ?"
+        " AND employee_id = ? AND status IN ('assigned',"
+        " 'in_progress') ORDER BY id LIMIT 1",
+        (catalog_id, employee_id)).fetchone()
+
+
+def _learn_insert_assignment(conn, catalog_id, employee_id, actor,
+                             due_on, notes):
+    now = _learn_now()
+    cur = conn.execute(
+        "INSERT INTO erp_learning_assignments (catalog_id,"
+        " employee_id, assigned_by, assigned_at, due_on, status,"
+        " notes, created_by, created_at, updated_by, updated_at)"
+        " VALUES (?, ?, ?, ?, ?, 'assigned', ?, ?, ?, ?, ?)",
+        (catalog_id, employee_id, actor, now, due_on, notes,
+         actor, now, actor, now))
+    return cur.lastrowid
+
+
+@app.get("/api/erp/hr/learning/catalog")
+def hr_learning_catalog_list():
+    """The external-content catalog. Starts empty -- nothing is
+    seeded; an admin adds each provider item by hand."""
+    _, err = _require_erp_admin()
+    if err:
+        return err
+    conn = db()
+    rows = conn.execute(
+        "SELECT * FROM erp_learning_catalog ORDER BY active DESC,"
+        " lower(category), lower(title), id").fetchall()
+    out = [_learn_catalog_dict(conn, r) for r in rows]
+    conn.close()
+    return jsonify(catalog=out, formats=list(_LEARN_FORMATS))
+
+
+@app.post("/api/erp/hr/learning/catalog")
+def hr_learning_catalog_create():
+    """Add one external catalog item (201). Title and provider are
+    required; the URL must be http(s) (in-person items may have
+    none). Duration and cost are optional and stay null when
+    blank -- never guessed."""
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    fields = _learn_validate_catalog(data)
+    if isinstance(fields, tuple):
+        return fields
+    conn = db()
+    now = _learn_now()
+    cur = conn.execute(
+        "INSERT INTO erp_learning_catalog (title, provider, url,"
+        " format, duration_minutes, category, cost_cents,"
+        " description, active, added_by, created_by, created_at,"
+        " updated_by, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?,"
+        " ?, ?, ?, ?, ?, ?)",
+        (fields["title"], fields["provider"], fields["url"],
+         fields["format"], fields["duration_minutes"],
+         fields["category"], fields["cost_cents"],
+         fields["description"], fields["active"], actor, actor, now,
+         actor, now))
+    row = _learn_catalog_row(conn, cur.lastrowid)
+    out = _learn_catalog_dict(conn, row)
+    _erp_staff_audit(conn, actor, "hr.learning_catalog_created",
+                     "learning_catalog", row["id"],
+                     "added external learning item %r (%s)"
+                     % (fields["title"], fields["provider"]))
+    conn.commit()
+    conn.close()
+    return jsonify(item=out), 201
+
+
+@app.post("/api/erp/hr/learning/catalog/<int:catalog_id>/update")
+def hr_learning_catalog_update(catalog_id):
+    """Edit a catalog item. Deactivating blocks NEW assignments;
+    existing assignments keep their link and can still be
+    completed or waived."""
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    conn = db()
+    row = _learn_catalog_row(conn, catalog_id)
+    if not row:
+        conn.close()
+        return jsonify(error="catalog item not found"), 404
+    fields = _learn_validate_catalog(data, current=row)
+    if isinstance(fields, tuple):
+        conn.close()
+        return fields
+    now = _learn_now()
+    conn.execute(
+        "UPDATE erp_learning_catalog SET title = ?, provider = ?,"
+        " url = ?, format = ?, duration_minutes = ?, category = ?,"
+        " cost_cents = ?, description = ?, active = ?,"
+        " updated_by = ?, updated_at = ? WHERE id = ?",
+        (fields["title"], fields["provider"], fields["url"],
+         fields["format"], fields["duration_minutes"],
+         fields["category"], fields["cost_cents"],
+         fields["description"], fields["active"], actor, now,
+         catalog_id))
+    out = _learn_catalog_dict(
+        conn, _learn_catalog_row(conn, catalog_id))
+    _erp_staff_audit(conn, actor, "hr.learning_catalog_updated",
+                     "learning_catalog", catalog_id,
+                     "updated external learning item %r"
+                     " (active=%s)" % (fields["title"],
+                                       bool(fields["active"])))
+    conn.commit()
+    conn.close()
+    return jsonify(item=out)
+
+
+@app.delete("/api/erp/hr/learning/catalog/<int:catalog_id>")
+def hr_learning_catalog_delete(catalog_id):
+    """Delete a catalog item. Refused (409) while any assignment
+    references it -- assignment history is never silently
+    dropped; deactivate instead."""
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    conn = db()
+    row = _learn_catalog_row(conn, catalog_id)
+    if not row:
+        conn.close()
+        return jsonify(error="catalog item not found"), 404
+    count = conn.execute(
+        "SELECT COUNT(*) FROM erp_learning_assignments"
+        " WHERE catalog_id = ?", (catalog_id,)).fetchone()[0]
+    if count:
+        conn.close()
+        return jsonify(
+            error="cannot delete a catalog item with %d"
+            " assignment(s) -- deactivate it instead" % count), 409
+    conn.execute("DELETE FROM erp_learning_catalog WHERE id = ?",
+                 (catalog_id,))
+    _erp_staff_audit(conn, actor, "hr.learning_catalog_deleted",
+                     "learning_catalog", catalog_id,
+                     "deleted external learning item %r"
+                     % (row["title"] or ""))
+    conn.commit()
+    conn.close()
+    return jsonify(ok=True)
+
+
+@app.get("/api/erp/hr/learning/assignments")
+def hr_learning_assignments_list():
+    """All assignments, newest first. ?status=, ?catalog_id= and
+    ?employee_id= filter. Overdue is computed on read."""
+    _, err = _require_erp_admin()
+    if err:
+        return err
+    status = (request.args.get("status") or "").strip()
+    if status and status not in _LEARN_STATUSES:
+        return jsonify(error="status must be one of: "
+                       + ", ".join(_LEARN_STATUSES)), 400
+    conds, args = [], []
+    if status:
+        conds.append("status = ?")
+        args.append(status)
+    for key in ("catalog_id", "employee_id"):
+        raw = request.args.get(key)
+        if raw not in (None, ""):
+            value = _learn_int(raw)
+            if value is None:
+                return jsonify(error="%s must be an id" % key), 400
+            conds.append("%s = ?" % key)
+            args.append(value)
+    conn = db()
+    q = "SELECT * FROM erp_learning_assignments"
+    if conds:
+        q += " WHERE " + " AND ".join(conds)
+    q += " ORDER BY id DESC"
+    rows = conn.execute(q, args).fetchall()
+    today = _learn_today()
+    out = [_learn_assignment_dict(conn, r, today) for r in rows]
+    conn.close()
+    return jsonify(assignments=out)
+
+
+def _learn_assignable_catalog(conn, data):
+    """Catalog + due/notes validation shared by single and bulk
+    assignment. Returns (catalog_row, due_on, notes) or an error
+    tuple."""
+    catalog = _learn_catalog_row(conn, data.get("catalog_id"))
+    if not catalog:
+        return jsonify(error="catalog item not found"), 400
+    if not catalog["active"]:
+        return jsonify(error="catalog item is inactive --"
+                       " reactivate it before assigning"), 400
+    due_on, err = _learn_validate_due(data)
+    if err:
+        return err
+    notes = data.get("notes") or ""
+    if not isinstance(notes, str) or len(notes.strip()) > 5000:
+        return jsonify(
+            error="notes must be 5000 characters or fewer"), 400
+    return catalog, due_on, notes.strip()
+
+
+@app.post("/api/erp/hr/learning/assignments")
+def hr_learning_assignment_create():
+    """Assign one catalog item to one employee (201). An existing
+    OPEN assignment for the same item + person is a 409, never a
+    silent duplicate; completed/waived history does not block a
+    refresher assignment."""
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    conn = db()
+    checked = _learn_assignable_catalog(conn, data)
+    if isinstance(checked, tuple) and len(checked) == 2:
+        conn.close()
+        return checked
+    catalog, due_on, notes = checked
+    employee_id = _learn_int(data.get("employee_id"))
+    if employee_id is None:
+        conn.close()
+        return jsonify(
+            error="employee_id must be an employee id"), 400
+    emp = conn.execute(
+        "SELECT * FROM erp_hr_employees WHERE id = ?",
+        (employee_id,)).fetchone()
+    if not emp:
+        conn.close()
+        return jsonify(error="employee not found"), 400
+    if not emp["active"]:
+        conn.close()
+        return jsonify(error="employee record is inactive"), 400
+    if _learn_open_duplicate(conn, catalog["id"], emp["id"]):
+        conn.close()
+        return jsonify(
+            error="%s already has an open assignment for %r"
+            % (emp["name"], catalog["title"])), 409
+    aid = _learn_insert_assignment(
+        conn, catalog["id"], emp["id"], actor, due_on, notes)
+    out = _learn_assignment_dict(
+        conn, _learn_assignment_row(conn, aid))
+    _erp_staff_audit(conn, actor, "hr.learning_assigned",
+                     "learning_assignment", aid,
+                     "assigned %r to %s%s"
+                     % (catalog["title"], emp["name"],
+                        (" due " + due_on) if due_on else ""))
+    conn.commit()
+    conn.close()
+    return jsonify(assignment=out), 201
+
+
+def _learn_bulk_scope(conn, data):
+    """Resolve a bulk scope to (label, [employee rows]) or an
+    error tuple. Active employees only. Department matches the
+    free-text department exactly (case-insensitive); site matches
+    work_site; role matches the DEFINED role link (role_id) --
+    free-text role titles are never guessed at."""
+    scope_type = (data.get("scope_type") or "").strip().lower()
+    if scope_type == "department":
+        value = (data.get("scope_value") or "").strip()
+        if not value:
+            return jsonify(error="scope_value (department) is"
+                           " required"), 400
+        rows = conn.execute(
+            "SELECT * FROM erp_hr_employees WHERE active = 1"
+            " AND lower(trim(department)) = lower(?)"
+            " ORDER BY lower(name), id", (value,)).fetchall()
+        return "department %r" % value, rows
+    if scope_type == "site":
+        value = (data.get("scope_value") or "").strip().lower()
+        if value not in _LEARN_SITES:
+            return jsonify(error="scope_value (site) must be one"
+                           " of: " + ", ".join(_LEARN_SITES)), 400
+        rows = conn.execute(
+            "SELECT * FROM erp_hr_employees WHERE active = 1"
+            " AND work_site = ? ORDER BY lower(name), id",
+            (value,)).fetchall()
+        return "work site %s" % value, rows
+    if scope_type == "role":
+        role_id = _learn_int(data.get("role_id",
+                                      data.get("scope_value")))
+        if role_id is None:
+            return jsonify(error="role_id must be a job role id"), 400
+        role = conn.execute(
+            "SELECT id, title FROM erp_hr_roles WHERE id = ?",
+            (role_id,)).fetchone()
+        if not role:
+            return jsonify(error="job role not found"), 400
+        rows = conn.execute(
+            "SELECT * FROM erp_hr_employees WHERE active = 1"
+            " AND role_id = ? ORDER BY lower(name), id",
+            (role_id,)).fetchall()
+        return "role %r" % (role["title"] or ""), rows
+    return jsonify(error="scope_type must be department, site,"
+                   " or role"), 400
+
+
+def _learn_bulk_people(conn, catalog_id, rows):
+    """Split matched employees into eligible vs already holding an
+    open assignment for this item, with display labels."""
+    eligible, skipped = [], []
+    for emp in rows:
+        role_title = ""
+        if emp["role_id"]:
+            role = conn.execute(
+                "SELECT title FROM erp_hr_roles WHERE id = ?",
+                (emp["role_id"],)).fetchone()
+            role_title = role["title"] if role else ""
+        person = {"employee_id": emp["id"], "name": emp["name"],
+                  "department": emp["department"] or "",
+                  "work_site": emp["work_site"] or None,
+                  "role_title": role_title}
+        if _learn_open_duplicate(conn, catalog_id, emp["id"]):
+            skipped.append(person)
+        else:
+            eligible.append(person)
+    return eligible, skipped
+
+
+@app.post("/api/erp/hr/learning/assignments/bulk/preview")
+def hr_learning_bulk_preview():
+    """Preview a bulk assignment: who matches the scope, who is
+    eligible, who already holds an open assignment. Read-only --
+    nothing is assigned until the admin confirms the bulk run."""
+    _, err = _require_erp_admin()
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    conn = db()
+    catalog = _learn_catalog_row(conn, data.get("catalog_id"))
+    if not catalog:
+        conn.close()
+        return jsonify(error="catalog item not found"), 400
+    scope = _learn_bulk_scope(conn, data)
+    if isinstance(scope, tuple) and len(scope) == 2 \
+            and not isinstance(scope[1], list):
+        conn.close()
+        return scope
+    label, rows = scope
+    eligible, skipped = _learn_bulk_people(conn, catalog["id"], rows)
+    conn.close()
+    return jsonify(
+        catalog_id=catalog["id"], catalog_title=catalog["title"],
+        scope_label=label, matched_count=len(rows),
+        eligible=eligible, eligible_count=len(eligible),
+        already_assigned=skipped,
+        already_assigned_count=len(skipped))
+
+
+@app.post("/api/erp/hr/learning/assignments/bulk")
+def hr_learning_bulk_assign():
+    """Run a bulk assignment the admin previewed and confirmed
+    (confirm must be true). The scope is re-resolved at run time;
+    people who already hold an open assignment are skipped and
+    named. No scope matches anyone -> 400, nothing assigned."""
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    if data.get("confirm") is not True:
+        return jsonify(
+            error="preview the bulk assignment and confirm it"
+            " (confirm: true) -- bulk assignment never runs"
+            " silently"), 400
+    conn = db()
+    checked = _learn_assignable_catalog(conn, data)
+    if isinstance(checked, tuple) and len(checked) == 2:
+        conn.close()
+        return checked
+    catalog, due_on, notes = checked
+    scope = _learn_bulk_scope(conn, data)
+    if isinstance(scope, tuple) and len(scope) == 2 \
+            and not isinstance(scope[1], list):
+        conn.close()
+        return scope
+    label, rows = scope
+    if not rows:
+        conn.close()
+        return jsonify(
+            error="no active employees match %s -- nothing"
+            " assigned" % label), 400
+    eligible, skipped = _learn_bulk_people(conn, catalog["id"], rows)
+    created = []
+    for person in eligible:
+        aid = _learn_insert_assignment(
+            conn, catalog["id"], person["employee_id"], actor,
+            due_on, notes)
+        created.append(dict(person, assignment_id=aid))
+    _erp_staff_audit(
+        conn, actor, "hr.learning_bulk_assigned",
+        "learning_catalog", catalog["id"],
+        "bulk-assigned %r to %d employee(s) (%s)%s; %d skipped"
+        " (already had an open assignment)"
+        % (catalog["title"], len(created), label,
+           (" due " + due_on) if due_on else "", len(skipped)))
+    conn.commit()
+    conn.close()
+    return jsonify(
+        catalog_id=catalog["id"], catalog_title=catalog["title"],
+        scope_label=label, created=created,
+        created_count=len(created), already_assigned=skipped,
+        already_assigned_count=len(skipped)), 201
+
+
+@app.post("/api/erp/hr/learning/assignments/<int:assignment_id>/update")
+def hr_learning_assignment_update(assignment_id):
+    """Admin edit: due date, notes, score, certificate link, and
+    status moves between assigned / in_progress / waived.
+    Completing goes through the complete endpoint so the source
+    is always recorded; reopening a completed/waived assignment
+    (status assigned) clears its completion fields."""
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    conn = db()
+    row = _learn_assignment_row(conn, assignment_id)
+    if not row:
+        conn.close()
+        return jsonify(error="assignment not found"), 404
+    sets, args, changes = [], [], []
+    due_on, due_err = _learn_validate_due(data, current=row)
+    if due_err:
+        conn.close()
+        return due_err
+    if "due_on" in data and due_on != (row["due_on"] or None):
+        sets.append("due_on = ?")
+        args.append(due_on)
+        changes.append("due date updated")
+    if "notes" in data:
+        notes = data.get("notes") or ""
+        if not isinstance(notes, str) or len(notes.strip()) > 5000:
+            conn.close()
+            return jsonify(
+                error="notes must be 5000 characters or fewer"), 400
+        if notes.strip() != (row["notes"] or ""):
+            sets.append("notes = ?")
+            args.append(notes.strip())
+            changes.append("notes updated")
+    if "score" in data:
+        score, score_err = _learn_validate_score(data)
+        if score_err:
+            conn.close()
+            return score_err
+        if score != row["score"]:
+            sets.append("score = ?")
+            args.append(score)
+            changes.append("score updated")
+    if "certificate_document_id" in data:
+        cert_id, cert_err = _learn_validate_cert(
+            conn, data, row["employee_id"])
+        if cert_err:
+            conn.close()
+            return cert_err
+        if cert_id != row["certificate_document_id"]:
+            sets.append("certificate_document_id = ?")
+            args.append(cert_id)
+            changes.append("certificate link updated")
+    if "status" in data:
+        status = (data.get("status") or "").strip().lower()
+        if status == "completed":
+            conn.close()
+            return jsonify(
+                error="use the complete action to record a"
+                " completion, so its source is recorded"), 400
+        if status not in ("assigned", "in_progress", "waived"):
+            conn.close()
+            return jsonify(
+                error="status must be assigned, in_progress, or"
+                " waived"), 400
+        if status != row["status"]:
+            if status == "in_progress" \
+                    and row["status"] not in _LEARN_OPEN:
+                conn.close()
+                return jsonify(
+                    error="only an open assignment can move to"
+                    " in progress (this one is %s) -- reopen it"
+                    " first" % row["status"]), 409
+            sets.append("status = ?")
+            args.append(status)
+            changes.append("status %s -> %s"
+                           % (row["status"], status))
+            if status == "assigned" \
+                    and row["status"] in ("completed", "waived"):
+                # Reopen: the old completion no longer stands.
+                sets.append("completed_at = NULL")
+                sets.append("completion_source = ''")
+                sets.append("score = NULL")
+                sets.append("certificate_document_id = NULL")
+                changes.append("completion cleared (reopened)")
+    if sets:
+        now = _learn_now()
+        sets.append("updated_by = ?")
+        args.append(actor)
+        sets.append("updated_at = ?")
+        args.append(now)
+        args.append(assignment_id)
+        conn.execute(
+            "UPDATE erp_learning_assignments SET %s WHERE id = ?"
+            % ", ".join(sets), args)
+        _erp_staff_audit(conn, actor, "hr.learning_assignment_updated",
+                         "learning_assignment", assignment_id,
+                         "; ".join(changes))
+        conn.commit()
+    out = _learn_assignment_dict(
+        conn, _learn_assignment_row(conn, assignment_id))
+    conn.close()
+    return jsonify(assignment=out)
+
+
+@app.post("/api/erp/hr/learning/assignments/<int:assignment_id>/complete")
+def hr_learning_assignment_complete(assignment_id):
+    """Admin records a completion as admin_verified: the admin
+    checked evidence (certificate / provider score) outside the
+    ERP. Optional score, certificate document link, notes, and
+    completed_on date (default today, never future)."""
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    if data.get("completion_source") not in (None, "",
+                                             "admin_verified"):
+        return jsonify(
+            error="an admin completion is always admin_verified;"
+            " self-attested completions are recorded by the"
+            " employee in My HR"), 400
+    conn = db()
+    row = _learn_assignment_row(conn, assignment_id)
+    if not row:
+        conn.close()
+        return jsonify(error="assignment not found"), 404
+    if row["status"] not in _LEARN_OPEN:
+        conn.close()
+        return jsonify(
+            error="only an open assignment can be completed"
+            " (this one is %s)" % row["status"]), 409
+    score, score_err = _learn_validate_score(data)
+    if score_err:
+        conn.close()
+        return score_err
+    cert_id, cert_err = _learn_validate_cert(
+        conn, data, row["employee_id"])
+    if cert_err:
+        conn.close()
+        return cert_err
+    completed_on = (data.get("completed_on") or "").strip()
+    if completed_on:
+        if not _legal_valid_date(completed_on):
+            conn.close()
+            return jsonify(
+                error="completed_on must be YYYY-MM-DD"), 400
+        if completed_on > _learn_today().isoformat():
+            conn.close()
+            return jsonify(
+                error="completed_on cannot be in the future"), 400
+        completed_at = completed_on + "T00:00:00+00:00"
+    else:
+        completed_at = _learn_now()
+    notes = row["notes"] or ""
+    if "notes" in data:
+        raw_notes = data.get("notes") or ""
+        if not isinstance(raw_notes, str) \
+                or len(raw_notes.strip()) > 5000:
+            conn.close()
+            return jsonify(
+                error="notes must be 5000 characters or fewer"), 400
+        notes = raw_notes.strip()
+    now = _learn_now()
+    conn.execute(
+        "UPDATE erp_learning_assignments SET status = 'completed',"
+        " completed_at = ?, completion_source = 'admin_verified',"
+        " score = ?, certificate_document_id = ?, notes = ?,"
+        " updated_by = ?, updated_at = ? WHERE id = ?",
+        (completed_at, score, cert_id, notes, actor, now,
+         assignment_id))
+    out = _learn_assignment_dict(
+        conn, _learn_assignment_row(conn, assignment_id))
+    _erp_staff_audit(
+        conn, actor, "hr.learning_completed_admin_verified",
+        "learning_assignment", assignment_id,
+        "admin-verified completion of %r for %s"
+        % (out["title"], out["employee_name"]))
+    conn.commit()
+    conn.close()
+    return jsonify(assignment=out)
+
+
+@app.delete("/api/erp/hr/learning/assignments/<int:assignment_id>")
+def hr_learning_assignment_delete(assignment_id):
+    """Delete one assignment (a mistaken assignment). Waiving is
+    the honest record when the learning is genuinely not
+    required; deletion is audited either way."""
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    conn = db()
+    row = _learn_assignment_row(conn, assignment_id)
+    if not row:
+        conn.close()
+        return jsonify(error="assignment not found"), 404
+    out = _learn_assignment_dict(conn, row)
+    conn.execute("DELETE FROM erp_learning_assignments WHERE id = ?",
+                 (assignment_id,))
+    _erp_staff_audit(conn, actor, "hr.learning_assignment_deleted",
+                     "learning_assignment", assignment_id,
+                     "deleted assignment of %r for %s (was %s)"
+                     % (out["title"], out["employee_name"],
+                        out["status"]))
+    conn.commit()
+    conn.close()
+    return jsonify(ok=True)
+
+
+def _learn_group_stats(items):
+    """Completion math for one group of assignment dicts. The
+    denominator excludes waived (not required); with nothing
+    required the percent is null -- never a fake 0 or 100."""
+    total = len(items)
+    completed = sum(1 for a in items if a["status"] == "completed")
+    waived = sum(1 for a in items if a["status"] == "waived")
+    open_n = sum(1 for a in items if a["status"] in _LEARN_OPEN)
+    overdue = sum(1 for a in items if a["overdue"])
+    required = total - waived
+    return {
+        "total": total, "completed": completed, "waived": waived,
+        "open": open_n, "overdue": overdue, "required": required,
+        "completion_pct": round(100.0 * completed / required, 2)
+        if required else None,
+    }
+
+
+@app.get("/api/erp/hr/learning/compliance")
+def hr_learning_compliance():
+    """Compliance view: completion % by department / work site /
+    category, the overdue list, and linked certificates expiring
+    within ?expiring_days= (default 30; already-expired included
+    and labelled). All computed on read from stored rows."""
+    _, err = _require_erp_admin()
+    if err:
+        return err
+    raw_days = request.args.get("expiring_days")
+    if raw_days in (None, ""):
+        expiring_days = 30
+    else:
+        expiring_days = _learn_int(raw_days)
+        if expiring_days is None or expiring_days < 1 \
+                or expiring_days > 365:
+            return jsonify(
+                error="expiring_days must be between 1 and 365"), 400
+    conn = db()
+    today = _learn_today()
+    rows = conn.execute(
+        "SELECT * FROM erp_learning_assignments ORDER BY id"
+    ).fetchall()
+    items = [_learn_assignment_dict(conn, r, today) for r in rows]
+
+    def grouped(key_fn):
+        groups = {}
+        for a in items:
+            groups.setdefault(key_fn(a), []).append(a)
+        return [dict(name=name, **_learn_group_stats(group))
+                for name, group in sorted(
+                    groups.items(), key=lambda kv: kv[0].lower())]
+
+    horizon = (today + timedelta(days=expiring_days)).isoformat()
+    expiring = []
+    for a in items:
+        cert = a["certificate"]
+        if not cert or not cert["expires_on"]:
+            continue
+        if cert["expires_on"] <= horizon:
+            entry = dict(a)
+            entry["certificate_expires_on"] = cert["expires_on"]
+            entry["certificate_status"] = (
+                "expired" if cert["expires_on"]
+                < today.isoformat() else "expiring")
+            expiring.append(entry)
+    expiring.sort(key=lambda a: (a["certificate_expires_on"],
+                                 a["id"]))
+    overdue = sorted((a for a in items if a["overdue"]),
+                     key=lambda a: (a["due_on"] or "", a["id"]))
+    catalog_rows = conn.execute(
+        "SELECT active, COUNT(*) AS n FROM erp_learning_catalog"
+        " GROUP BY active").fetchall()
+    catalog_counts = {bool(r["active"]): int(r["n"])
+                      for r in catalog_rows}
+    out = {
+        "as_of": today.isoformat(),
+        "expiring_days": expiring_days,
+        "totals": _learn_group_stats(items),
+        "catalog_total": sum(catalog_counts.values()),
+        "catalog_active": catalog_counts.get(True, 0),
+        "by_department": grouped(
+            lambda a: a["department"] or "(no department)"),
+        "by_site": grouped(
+            lambda a: a["work_site"] or "(no work site)"),
+        "by_category": grouped(
+            lambda a: a["category"] or "(no category)"),
+        "overdue": overdue,
+        "expiring_certificates": expiring,
+        "note": "Completion is self-attested by the employee or"
+                " admin-verified from evidence checked outside"
+                " the ERP; the ERP does not verify learning."
+                " Completion % excludes waived assignments.",
+    }
+    conn.close()
+    return jsonify(out)
+
+
+# ---- My HR: own learning assignments only ----
+
+@app.get("/api/erp/hr/learning/my")
+def hr_learning_my():
+    """The caller's own assignments: open first (by due date),
+    then history. Nobody else's assignments, ever; catalog cost
+    and assigned-by are not shown."""
+    _, err = _require_erp()
+    if err:
+        return err
+    conn = db()
+    emp, err_resp = _hr_me_resolve(conn)
+    if err_resp:
+        conn.close()
+        return err_resp
+    rows = conn.execute(
+        "SELECT * FROM erp_learning_assignments"
+        " WHERE employee_id = ? ORDER BY id DESC",
+        (emp["id"],)).fetchall()
+    today = _learn_today()
+    items = [_learn_assignment_dict(conn, r, today, own=True)
+             for r in rows]
+    open_items = sorted(
+        (a for a in items if a["status"] in _LEARN_OPEN),
+        key=lambda a: (a["due_on"] is None, a["due_on"] or "",
+                       a["id"]))
+    history = [a for a in items if a["status"] not in _LEARN_OPEN]
+    conn.close()
+    return jsonify(employee_id=emp["id"], open=open_items,
+                   history=history,
+                   open_count=len(open_items),
+                   overdue_count=sum(1 for a in open_items
+                                     if a["overdue"]))
+
+
+def _learn_own_assignment(conn, assignment_id):
+    """(employee, row, error): the caller's own assignment only.
+    Someone else's assignment reads as not found -- its existence
+    is never confirmed to another employee."""
+    emp, err_resp = _hr_me_resolve(conn)
+    if err_resp:
+        return None, None, err_resp
+    row = _learn_assignment_row(conn, assignment_id)
+    if row is None or int(row["employee_id"]) != int(emp["id"]):
+        return emp, None, (jsonify(
+            error="assignment not found"), 404)
+    return emp, row, None
+
+
+@app.post("/api/erp/hr/learning/my/<int:assignment_id>/start")
+def hr_learning_my_start(assignment_id):
+    """Mark my own assignment in progress. Idempotent while open;
+    a completed/waived assignment cannot be restarted here."""
+    actor, err = _require_erp()
+    if err:
+        return err
+    conn = db()
+    emp, row, err_resp = _learn_own_assignment(conn, assignment_id)
+    if err_resp:
+        conn.close()
+        return err_resp
+    if row["status"] not in _LEARN_OPEN:
+        conn.close()
+        return jsonify(
+            error="this assignment is %s and cannot be started"
+            % row["status"]), 409
+    if row["status"] == "assigned":
+        now = _learn_now()
+        conn.execute(
+            "UPDATE erp_learning_assignments"
+            " SET status = 'in_progress', updated_by = ?,"
+            " updated_at = ? WHERE id = ?",
+            (actor, now, assignment_id))
+        _erp_staff_audit(conn, actor, "hr.learning_started",
+                         "learning_assignment", assignment_id,
+                         "%s started their assigned learning"
+                         % emp["name"])
+        conn.commit()
+    out = _learn_assignment_dict(
+        conn, _learn_assignment_row(conn, assignment_id), own=True)
+    conn.close()
+    return jsonify(assignment=out)
+
+
+@app.post("/api/erp/hr/learning/my/<int:assignment_id>/complete")
+def hr_learning_my_complete(assignment_id):
+    """Self-attest completion of my own assignment. The attestation
+    checkbox is required (attested: true) and the record is
+    labelled self_attested -- the ERP does not verify learning.
+    An optional self-reported score percent may be included."""
+    actor, err = _require_erp()
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    if data.get("attested") is not True:
+        return jsonify(
+            error="tick the attestation to record completion:"
+            " you are attesting that you completed this learning"
+            " with the provider"), 400
+    score, score_err = _learn_validate_score(data)
+    if score_err:
+        return score_err
+    conn = db()
+    emp, row, err_resp = _learn_own_assignment(conn, assignment_id)
+    if err_resp:
+        conn.close()
+        return err_resp
+    if row["status"] not in _LEARN_OPEN:
+        conn.close()
+        return jsonify(
+            error="this assignment is %s and cannot be completed"
+            % row["status"]), 409
+    now = _learn_now()
+    conn.execute(
+        "UPDATE erp_learning_assignments SET status = 'completed',"
+        " completed_at = ?,"
+        " completion_source = 'self_attested', score = ?,"
+        " updated_by = ?, updated_at = ? WHERE id = ?",
+        (now, score, actor, now, assignment_id))
+    out = _learn_assignment_dict(
+        conn, _learn_assignment_row(conn, assignment_id), own=True)
+    _erp_staff_audit(
+        conn, actor, "hr.learning_completed_self_attested",
+        "learning_assignment", assignment_id,
+        "%s self-attested completion of %r (the ERP did not"
+        " verify the learning)" % (emp["name"], out["title"]))
+    conn.commit()
+    conn.close()
+    return jsonify(assignment=out)
+
+
+
+# ---------- Phase 2 module 15: shift-swap marketplace ----------
+# (SOPs 12.77-12.78). Employees post their OWN future published
+# shifts (erp_published_shifts, Tier 1 module 11) on an open board
+# in My HR as a give-away or a trade. Another employee claims a
+# give-away, or proposes a trade by offering one of their own
+# future published shifts; a trade first needs the poster's
+# acceptance (status 'claimed'), then -- unless an admin has
+# turned approval off in the config (labelled everywhere it
+# matters) -- a manager/admin approval (status
+# 'pending_approval') before anything on the schedule changes.
+# Approval reassigns the published shift(s) atomically in one
+# transaction (a trade swaps both), preserves the original
+# assignment in the swap record, cancels any other active swap
+# touching those shifts, and writes staff-audit rows. Deny and
+# cancel never touch the schedule. This is beside, not instead
+# of, the store rota swap/drop requests (erp_store_rota_requests,
+# SOP 15.41): rota shifts keep that flow, and rota shifts are
+# counted here only as existing commitments in the conflict
+# checks. Eligibility is checked at claim, at poster acceptance,
+# and again at approval: overlapping dated rota/published shifts
+# and approved PTO are hard blocks; availability problems, a
+# weekly-template overlap, role/site differences (configurable:
+# warn by default, block, or off) and overtime impact are
+# warnings with the estimate labelled. Shift times are local
+# (America/Los_Angeles, like attendance); an active swap whose
+# shift has started reads 'expired' and an approved swap whose
+# shift has started reads 'completed' -- both computed at read
+# time, never stored stale. There are NO notifications: no
+# email, text, or push is sent by this module; people check the
+# My HR board and admins check the HR queue. Nothing here touches
+# the timeclock, a payrun, or payroll: a published shift is a
+# plan, and swapping it changes the plan only.
+
+_SWAP_TYPES = ("give_away", "trade")
+_SWAP_ACTIVE = ("open", "claimed", "pending_approval")
+_SWAP_ROLE_SITE_MODES = ("warn", "block", "off")
+_SWAP_NOTE = ("No email, text, or push notifications are sent for "
+              "shift swaps. Check My HR (Shift swaps) for the board "
+              "and your swaps; admins check the HR Shift swaps "
+              "queue.")
+
+
+def _swap_now():
+    return datetime.now(_LA_TZ)
+
+
+def _swap_now_iso():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _swap_config(conn):
+    """Swap config with honest defaults. No row yet = approval
+    required (the default) and role/site differences warn (the
+    default), both labelled via is_default flags."""
+    row = conn.execute(
+        "SELECT * FROM erp_shift_swap_config WHERE id = 1").fetchone()
+    if not row:
+        return {"configured": False, "approval_required": True,
+                "approval_required_is_default": True,
+                "role_site_mode": "warn",
+                "role_site_mode_is_default": True,
+                "notes": "", "updated_by": "", "updated_at": ""}
+    return {"configured": True,
+            "approval_required": bool(row["approval_required"]),
+            "approval_required_is_default": False,
+            "role_site_mode": row["role_site_mode"] or "warn",
+            "role_site_mode_is_default": False,
+            "notes": row["notes"] or "",
+            "updated_by": row["updated_by"] or "",
+            "updated_at": row["updated_at"] or ""}
+
+
+def _swap_shift_row(conn, shift_id):
+    return conn.execute(
+        "SELECT p.*, e.name AS employee_name, s.name AS store_name"
+        " FROM erp_published_shifts p"
+        " LEFT JOIN erp_hr_employees e ON e.id = p.employee_id"
+        " LEFT JOIN erp_stores s ON s.id = p.store_id"
+        " WHERE p.id = ?", (shift_id,)).fetchone()
+
+
+def _swap_shift_start(shift):
+    """Aware local start datetime for a published-shift row/dict,
+    or None when the date/time cannot be read."""
+    if not shift:
+        return None
+    try:
+        day = datetime.strptime(
+            shift["shift_date"], "%Y-%m-%d").date()
+    except (TypeError, ValueError, KeyError):
+        return None
+    return _att_local_dt(day, shift["start_time"])
+
+
+def _swap_shift_dict(row, now=None):
+    if row is None:
+        return None
+    now = now or _swap_now()
+    start = _stores_time_minutes(row["start_time"])
+    end = _stores_time_minutes(row["end_time"])
+    try:
+        day = datetime.strptime(row["shift_date"], "%Y-%m-%d").date()
+        weekday_label = _STORE_WEEKDAYS[day.weekday()]
+    except (TypeError, ValueError):
+        weekday_label = ""
+    start_dt = _swap_shift_start(row)
+    site = ""
+    if row["store_id"]:
+        site = "store"
+    elif (row["location"] or "").strip().lower() in (
+            "store", "corporate", "warehouse"):
+        site = (row["location"] or "").strip().lower()
+    return {
+        "id": row["id"], "employee_id": row["employee_id"],
+        "employee_name": row["employee_name"] or "",
+        "store_id": row["store_id"],
+        "store_name": row["store_name"] or "",
+        "shift_date": row["shift_date"],
+        "weekday_label": weekday_label,
+        "start_time": row["start_time"], "end_time": row["end_time"],
+        "hours": (round((end - start) / 60.0, 2)
+                  if start is not None and end is not None
+                  and end > start else None),
+        "role": row["role"] or "", "location": row["location"] or "",
+        "site": site, "status": row["status"],
+        "is_future": bool(start_dt and start_dt > now),
+    }
+
+
+def _swap_emp(conn, employee_id):
+    if employee_id is None:
+        return None
+    return conn.execute(
+        "SELECT id, name, role, department, work_site, active"
+        " FROM erp_hr_employees WHERE id = ?",
+        (employee_id,)).fetchone()
+
+
+def _swap_emp_dict(row):
+    if row is None:
+        return None
+    return {"id": row["id"], "name": row["name"] or "",
+            "role": row["role"] or "",
+            "department": row["department"] or "",
+            "work_site": row["work_site"] or "",
+            "active": bool(row["active"])}
+
+
+def _swap_effective_status(swap, offered, wanted, now=None):
+    """Stored status, with expired/completed computed from the
+    shift start (local time) so they are never stored stale."""
+    now = now or _swap_now()
+    status = swap["status"]
+    offered_start = _swap_shift_start(offered) if offered else None
+    wanted_start = _swap_shift_start(wanted) if wanted else None
+    if status in _SWAP_ACTIVE:
+        if (offered_start and offered_start <= now) or (
+                wanted_start and wanted_start <= now):
+            return "expired"
+    if status == "approved" and offered_start \
+            and offered_start <= now:
+        return "completed"
+    return status
+
+
+def _swap_row(conn, swap_id):
+    return conn.execute(
+        "SELECT * FROM erp_shift_swaps WHERE id = ?",
+        (swap_id,)).fetchone()
+
+
+def _swap_dict(conn, row, config=None, now=None,
+               include_checks=False):
+    now = now or _swap_now()
+    offered_row = _swap_shift_row(conn, row["offered_shift_id"])
+    wanted_row = (_swap_shift_row(conn, row["wanted_shift_id"])
+                  if row["wanted_shift_id"] else None)
+    offered = _swap_shift_dict(offered_row, now)
+    wanted = _swap_shift_dict(wanted_row, now)
+    effective = _swap_effective_status(
+        row, offered_row, wanted_row, now)
+    out = {
+        "id": row["id"], "swap_type": row["swap_type"],
+        "status": effective, "stored_status": row["status"],
+        "offered_shift_id": row["offered_shift_id"],
+        "offered_shift": offered,
+        "offered_by": row["offered_by"],
+        "offered_by_name": (offered["employee_name"]
+                            if offered and row["status"] != "approved"
+                            else ""),
+        "wanted_shift_id": row["wanted_shift_id"],
+        "wanted_shift": wanted,
+        "claimed_by": row["claimed_by"],
+        "claimed_at": row["claimed_at"] or "",
+        "poster_accepted_at": row["poster_accepted_at"] or "",
+        "original_offered_employee_id":
+            row["original_offered_employee_id"],
+        "original_wanted_employee_id":
+            row["original_wanted_employee_id"],
+        "reason": row["reason"] or "",
+        "decided_by": row["decided_by"] or "",
+        "decided_at": row["decided_at"] or "",
+        "denial_reason": row["denial_reason"] or "",
+        "cancel_reason": row["cancel_reason"] or "",
+        "auto_approved": bool(row["auto_approved"]),
+        "created_by": row["created_by"] or "",
+        "created_at": row["created_at"],
+        "updated_by": row["updated_by"] or "",
+        "updated_at": row["updated_at"] or "",
+    }
+    poster = _swap_emp(conn, row["offered_by"])
+    claimant = _swap_emp(conn, row["claimed_by"])
+    out["offered_by_name"] = poster["name"] if poster else ""
+    out["offered_by_role"] = poster["role"] if poster else ""
+    out["offered_by_work_site"] = (
+        poster["work_site"] if poster else "") or ""
+    out["claimed_by_name"] = claimant["name"] if claimant else ""
+    out["claimed_by_role"] = claimant["role"] if claimant else ""
+    out["claimed_by_work_site"] = (
+        claimant["work_site"] if claimant else "") or ""
+    out["checks"] = None
+    if include_checks and row["claimed_by"] and row["status"] in (
+            "claimed", "pending_approval"):
+        out["checks"] = _swap_checks(
+            conn, row["offered_by"], offered_row, row["claimed_by"],
+            wanted_row, config or _swap_config(conn), now)
+    return out
+
+
+def _swap_norm(value):
+    return " ".join(str(value or "").strip().lower().split())
+
+
+def _swap_person_checks(conn, person, shift_row, giving_row,
+                        commitments, config, threshold,
+                        threshold_is_default, hard, warn, ot):
+    """Checks for one person taking one shift. giving_row is the
+    shift they hand over in the same swap (trade), or None."""
+    now = _swap_now()
+    name = person["name"] or ("Employee #%d" % person["id"])
+    shift = _swap_shift_dict(shift_row, now)
+    label = "%s %s-%s" % (shift["shift_date"], shift["start_time"],
+                          shift["end_time"])
+    if not int(person["active"] or 0):
+        hard.append({"type": "inactive_employee",
+                     "employee_id": person["id"],
+                     "detail": "%s is inactive and cannot take "
+                               "the %s shift" % (name, label)})
+    start_dt = _swap_shift_start(shift_row)
+    if not start_dt or start_dt <= now:
+        hard.append({"type": "shift_started",
+                     "employee_id": person["id"],
+                     "detail": "the %s shift has already started "
+                               "(local time) and cannot be swapped"
+                               % label})
+    if shift_row["status"] != "published":
+        hard.append({"type": "shift_not_published",
+                     "employee_id": person["id"],
+                     "detail": "the %s shift is %s, not published"
+                               % (label, shift_row["status"])})
+    # Approved PTO is a hard block (same rule as scheduling
+    # suggest/confirm).
+    for pto in _rota_pto_conflicts(
+            conn, person["id"], shift["shift_date"]):
+        hard.append({
+            "type": "pto", "employee_id": person["id"],
+            "detail": "%s has approved time off (%s, %s to %s) "
+                      "covering %s" % (
+                          name, pto["type_name"] or "PTO",
+                          pto["start_date"], pto["end_date"],
+                          shift["shift_date"])})
+    # Overlapping commitments: dated rota/published shifts block;
+    # a weekly template only warns (a dated shift supersedes the
+    # template that day in the scheduling counts).
+    start = _stores_time_minutes(shift["start_time"])
+    end = _stores_time_minutes(shift["end_time"])
+    giving_id = giving_row["id"] if giving_row else None
+    template_hours_taken_day = 0.0
+    for c in commitments:
+        if c["employee_id"] != person["id"]:
+            continue
+        if c["date"] != shift["shift_date"]:
+            continue
+        if c["source"] == "template":
+            template_hours_taken_day = round(
+                template_hours_taken_day + c["hours"], 2)
+        if start is None or end is None:
+            continue
+        if not (start < c["end"] and c["start"] < end):
+            continue
+        if c["source"] == "published" and c.get("id") in (
+                giving_id, shift_row["id"]):
+            continue
+        if c["source"] == "template":
+            warn.append({
+                "type": "template_overlap",
+                "employee_id": person["id"],
+                "detail": "%s has a weekly template shift %s-%s "
+                          "on %s overlapping this shift; a dated "
+                          "shift supersedes the template that day "
+                          "in scheduling counts -- check the rota "
+                          "is what you expect" % (
+                              name, _sched_hhmm(c["start"]),
+                              _sched_hhmm(c["end"]),
+                              shift["shift_date"])})
+        else:
+            hard.append({
+                "type": "overlap", "employee_id": person["id"],
+                "detail": "%s already has a %s shift %s-%s on %s "
+                          "overlapping this one" % (
+                              name, c["source"],
+                              _sched_hhmm(c["start"]),
+                              _sched_hhmm(c["end"]),
+                              shift["shift_date"])})
+    # Availability warns, never blocks: no window recorded means
+    # unknown (never assumed available), an unavailable window
+    # overlapping warns, and no available window fully covering
+    # the shift warns.
+    try:
+        weekday = datetime.strptime(
+            shift["shift_date"], "%Y-%m-%d").date().weekday()
+    except ValueError:
+        weekday = None
+    if weekday is not None and start is not None and end is not None:
+        windows = conn.execute(
+            "SELECT * FROM erp_employee_availability"
+            " WHERE employee_id = ? AND weekday = ?",
+            (person["id"], weekday)).fetchall()
+        if not windows:
+            warn.append({
+                "type": "availability_unknown",
+                "employee_id": person["id"],
+                "detail": "%s has no availability window recorded "
+                          "for %ss -- availability is unknown, not "
+                          "assumed" % (
+                              name, _STORE_WEEKDAYS[weekday])})
+        else:
+            covered = False
+            for w in windows:
+                w_start = _stores_time_minutes(w["start_time"])
+                w_end = _stores_time_minutes(w["end_time"])
+                if w_start is None or w_end is None:
+                    continue
+                if w["available"] and w_start <= start \
+                        and end <= w_end:
+                    covered = True
+                if not w["available"] and start < w_end \
+                        and w_start < end:
+                    warn.append({
+                        "type": "availability_unavailable",
+                        "employee_id": person["id"],
+                        "detail": "%s is marked unavailable %s-%s "
+                                  "on %ss, overlapping this shift"
+                                  % (name, w["start_time"],
+                                     w["end_time"],
+                                     _STORE_WEEKDAYS[weekday])})
+            if not covered:
+                warn.append({
+                    "type": "availability_not_covered",
+                    "employee_id": person["id"],
+                    "detail": "no available window for %s on %ss "
+                              "fully covers %s-%s" % (
+                                  name, _STORE_WEEKDAYS[weekday],
+                                  shift["start_time"],
+                                  shift["end_time"])})
+    # Role / site: configurable warn (default) / block / off. Only
+    # a known mismatch can block; an unknown role or site warns
+    # even in block mode, and the warning says so.
+    mode = config["role_site_mode"]
+    if mode != "off":
+        mismatches = []
+        unknowns = []
+        if shift["role"] and person["role"]:
+            if _swap_norm(shift["role"]) != _swap_norm(person["role"]):
+                mismatches.append(
+                    "shift role %r differs from %s's role %r" % (
+                        shift["role"], name, person["role"]))
+        elif shift["role"] or person["role"]:
+            unknowns.append(
+                "role cannot be compared for %s (shift role %s, "
+                "employee role %s)" % (
+                    name, shift["role"] or "not recorded",
+                    person["role"] or "not recorded"))
+        person_site = _swap_norm(person["work_site"])
+        if shift["site"] and person_site:
+            if shift["site"] != person_site:
+                mismatches.append(
+                    "shift site %r differs from %s's work site %r"
+                    % (shift["site"], name, person_site))
+        elif shift["site"] or person_site:
+            unknowns.append(
+                "site cannot be compared for %s (shift site %s, "
+                "work site %s)" % (
+                    name, shift["site"] or "not recorded",
+                    person_site or "not recorded"))
+        for detail in mismatches:
+            entry = {"type": "role_site_mismatch",
+                     "employee_id": person["id"], "detail": detail}
+            if mode == "block":
+                hard.append(entry)
+            else:
+                warn.append(entry)
+        for detail in unknowns:
+            warn.append({"type": "role_site_unknown",
+                         "employee_id": person["id"],
+                         "detail": detail})
+    # Overtime impact estimate for the Mon-Sun week of the shift
+    # taken: already-scheduled hours (dated rota/published plus
+    # template hours where no dated shift supersedes them), minus
+    # a shift handed over in the same swap that week, minus
+    # template hours on the taken day that the dated shift would
+    # supersede, plus the shift taken. An estimate, labelled.
+    try:
+        day = datetime.strptime(
+            shift["shift_date"], "%Y-%m-%d").date()
+    except ValueError:
+        return
+    monday = _sched_week_monday(day)
+    sunday = monday + timedelta(days=6)
+    before = round(sum(
+        c["hours"] for c in commitments
+        if c["employee_id"] == person["id"]
+        and monday.isoformat() <= c["date"] <= sunday.isoformat()), 2)
+    giving_hours = 0.0
+    if giving_row is not None:
+        giving = _swap_shift_dict(giving_row, now)
+        try:
+            giving_day = datetime.strptime(
+                giving["shift_date"], "%Y-%m-%d").date()
+        except ValueError:
+            giving_day = None
+        if giving_day and monday <= giving_day <= sunday \
+                and giving["hours"] is not None:
+            giving_hours = giving["hours"]
+    taken_hours = shift["hours"] or 0.0
+    superseded = 0.0
+    if giving_row is None or giving_row["shift_date"] \
+            != shift["shift_date"]:
+        superseded = template_hours_taken_day
+    after = round(before - giving_hours - superseded
+                  + taken_hours, 2)
+    overtime_after = round(max(0.0, after - threshold), 2)
+    ot.append({
+        "employee_id": person["id"], "employee_name": name,
+        "week_start": monday.isoformat(),
+        "week_end": sunday.isoformat(),
+        "scheduled_hours_before": before,
+        "giving_hours_same_week": giving_hours,
+        "template_hours_superseded": superseded,
+        "taken_hours": taken_hours,
+        "scheduled_hours_after": after,
+        "overtime_threshold_hours": threshold,
+        "overtime_threshold_is_default": threshold_is_default,
+        "overtime_hours_after": overtime_after,
+        "estimate": True,
+    })
+    if overtime_after > 0:
+        warn.append({
+            "type": "overtime", "employee_id": person["id"],
+            "detail": "estimate: %s would be scheduled %.2f h in "
+                      "the week of %s, %.2f h past the %.1f h "
+                      "weekly overtime threshold%s" % (
+                          name, after, monday.isoformat(),
+                          overtime_after, threshold,
+                          " (the labelled default; set it in the "
+                          "staffing config)" if threshold_is_default
+                          else "")})
+
+
+def _swap_checks(conn, offered_by, offered_row, claimed_by,
+                 wanted_row, config, now=None):
+    """Eligibility checks for a claim/approval. Hard blocks stop
+    the claim or approval; warnings are shown to the claimant and
+    the approving admin. wanted_row may be None for a give-away
+    (or a trade preview before a wanted shift is chosen)."""
+    now = now or _swap_now()
+    hard, warn, ot = [], [], []
+    poster = _swap_emp(conn, offered_by)
+    claimant = _swap_emp(conn, claimed_by)
+    if poster is None:
+        hard.append({"type": "poster_missing", "employee_id": None,
+                     "detail": "the employee who posted this shift "
+                               "no longer has an HR record"})
+    if claimant is None:
+        hard.append({"type": "claimant_missing",
+                     "employee_id": None,
+                     "detail": "the claiming employee has no HR "
+                               "record"})
+    if offered_row is None:
+        hard.append({"type": "offered_shift_missing",
+                     "employee_id": None,
+                     "detail": "the offered shift no longer exists"})
+    if hard:
+        return {"eligible": False, "hard_blocks": hard,
+                "warnings": warn, "overtime_estimates": ot,
+                "role_site_mode": config["role_site_mode"],
+                "note": "Estimate only: overtime counts dated "
+                        "rota/published shifts plus weekly "
+                        "template hours where no dated shift "
+                        "supersedes them."}
+    if claimed_by == offered_by:
+        hard.append({"type": "own_shift",
+                     "employee_id": claimed_by,
+                     "detail": "you cannot claim your own shift"})
+    if int(offered_row["employee_id"]) != int(offered_by):
+        hard.append({
+            "type": "offered_shift_reassigned",
+            "employee_id": offered_by,
+            "detail": "the offered shift is no longer assigned "
+                      "to the employee who posted it -- the "
+                      "posting is stale"})
+    if wanted_row is not None and claimed_by is not None \
+            and int(wanted_row["employee_id"]) != int(claimed_by):
+        hard.append({
+            "type": "wanted_shift_reassigned",
+            "employee_id": claimed_by,
+            "detail": "the trade shift offered back is no longer "
+                      "assigned to the claiming employee -- the "
+                      "proposal is stale"})
+    dates = [offered_row["shift_date"]]
+    if wanted_row is not None:
+        dates.append(wanted_row["shift_date"])
+    days = [datetime.strptime(d, "%Y-%m-%d").date() for d in dates]
+    wide_from = _sched_week_monday(min(days))
+    wide_to = _sched_week_monday(max(days)) + timedelta(days=6)
+    commitments = _sched_commitments(conn, wide_from, wide_to)
+    sched = _sched_config(conn)
+    threshold = float(sched["overtime_weekly_hours"])
+    threshold_is_default = bool(sched["overtime_is_default"])
+    if claimant is not None:
+        _swap_person_checks(
+            conn, claimant, offered_row, wanted_row, commitments,
+            config, threshold, threshold_is_default, hard, warn, ot)
+    if wanted_row is not None and poster is not None:
+        _swap_person_checks(
+            conn, poster, wanted_row, offered_row, commitments,
+            config, threshold, threshold_is_default, hard, warn, ot)
+    return {"eligible": not hard, "hard_blocks": hard,
+            "warnings": warn, "overtime_estimates": ot,
+            "role_site_mode": config["role_site_mode"],
+            "note": "Estimate only: overtime counts dated "
+                    "rota/published shifts plus weekly template "
+                    "hours where no dated shift supersedes them, "
+                    "against the staffing-config weekly threshold."}
+
+
+def _swap_apply(conn, swap, actor, auto):
+    """Reassign the shift(s) and mark the swap approved, in the
+    caller's transaction. Checks must have passed immediately
+    before; ownership is re-verified here so a stale swap can
+    never reassign someone else's shift. Returns an error string
+    or None. Other active swaps touching either shift are
+    cancelled -- their postings are stale once this completes."""
+    offered = _swap_shift_row(conn, swap["offered_shift_id"])
+    wanted = (_swap_shift_row(conn, swap["wanted_shift_id"])
+              if swap["wanted_shift_id"] else None)
+    if offered is None or int(offered["employee_id"]) \
+            != int(swap["offered_by"]):
+        return "the offered shift is no longer assigned to the " \
+               "employee who posted it"
+    if swap["swap_type"] == "trade":
+        if wanted is None or int(wanted["employee_id"]) \
+                != int(swap["claimed_by"]):
+            return "the trade shift is no longer assigned to the " \
+                   "claiming employee"
+    now_iso = _swap_now_iso()
+    poster = _swap_emp(conn, swap["offered_by"])
+    claimant = _swap_emp(conn, swap["claimed_by"])
+    poster_name = poster["name"] if poster else "Employee #%d" % swap["offered_by"]
+    claimant_name = claimant["name"] if claimant else "Employee #%d" % swap["claimed_by"]
+    decided_by = ("auto (approval not required)" if auto else actor)
+    moves = [(offered, swap["claimed_by"], poster_name,
+              claimant_name)]
+    if wanted is not None:
+        moves.append((wanted, swap["offered_by"], claimant_name,
+                      poster_name))
+    for shift_row, new_employee, from_name, to_name in moves:
+        note = "Shift swap #%d: %s -> %s%s." % (
+            swap["id"], from_name, to_name,
+            " (auto-approved: approval not required in config)"
+            if auto else "")
+        notes = ((shift_row["notes"] or "").rstrip() + " " + note) \
+            .strip()[:1000]
+        conn.execute(
+            "UPDATE erp_published_shifts SET employee_id = ?,"
+            " notes = ?, updated_by = ?, updated_at = ?"
+            " WHERE id = ?",
+            (new_employee, notes, actor, now_iso, shift_row["id"]))
+        _erp_staff_audit(
+            conn, actor, "hr.shift_swap_reassigned",
+            "published_shift", shift_row["id"],
+            "shift swap #%d (%s): %s %s-%s reassigned %s -> %s%s"
+            % (swap["id"], swap["swap_type"],
+               shift_row["shift_date"], shift_row["start_time"],
+               shift_row["end_time"], from_name, to_name,
+               " (auto-approved)" if auto else ""))
+    conn.execute(
+        "UPDATE erp_shift_swaps SET status = 'approved',"
+        " decided_by = ?, decided_at = ?, denial_reason = '',"
+        " auto_approved = ?, updated_by = ?, updated_at = ?"
+        " WHERE id = ?",
+        (decided_by, now_iso, 1 if auto else 0, actor, now_iso,
+         swap["id"]))
+    _erp_staff_audit(
+        conn, actor, "hr.shift_swap_approved", "shift_swap",
+        swap["id"],
+        "shift swap #%d (%s) %s: %s's %s shift to %s%s" % (
+            swap["id"], swap["swap_type"],
+            "auto-approved (approval not required)" if auto
+            else "approved", poster_name,
+            offered["shift_date"], claimant_name,
+            ("; %s's %s shift to %s" % (
+                claimant_name, wanted["shift_date"], poster_name))
+            if wanted is not None else ""))
+    shift_ids = [swap["offered_shift_id"]]
+    if swap["wanted_shift_id"]:
+        shift_ids.append(swap["wanted_shift_id"])
+    marks = ",".join("?" for _ in shift_ids)
+    stale = conn.execute(
+        "SELECT id FROM erp_shift_swaps WHERE id != ?"
+        " AND status IN ('open', 'claimed', 'pending_approval')"
+        " AND (offered_shift_id IN (%s)"
+        "      OR wanted_shift_id IN (%s))" % (marks, marks),
+        [swap["id"]] + shift_ids + shift_ids).fetchall()
+    for other in stale:
+        conn.execute(
+            "UPDATE erp_shift_swaps SET status = 'cancelled',"
+            " cancel_reason = ?, decided_by = ?, decided_at = ?,"
+            " updated_by = ?, updated_at = ? WHERE id = ?",
+            ("cancelled because shift swap #%d completed and "
+             "reassigned the shift" % swap["id"], decided_by,
+             now_iso, actor, now_iso, other["id"]))
+        _erp_staff_audit(
+            conn, actor, "hr.shift_swap_cancelled", "shift_swap",
+            other["id"],
+            "shift swap #%d cancelled: shift swap #%d completed "
+            "and reassigned the shift" % (other["id"], swap["id"]))
+    return None
+
+
+def _swap_int(value):
+    if isinstance(value, bool):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+@app.get("/api/erp/hr/shift-swaps/my")
+def hr_shift_swaps_my():
+    """My HR shift-swap marketplace: my future published shifts
+    (postable ones flagged), the open board (other employees'
+    postings, with an eligibility preview for me), and my swaps
+    (posted or claimed). Identity is resolved server-side; no
+    employee id is trusted from the client. No pay data."""
+    _, err = _require_erp()
+    if err:
+        return err
+    conn = db()
+    emp, err_resp = _hr_me_resolve(conn)
+    if err_resp:
+        conn.close()
+        return err_resp
+    now = _swap_now()
+    config = _swap_config(conn)
+    active_offered = {
+        r["offered_shift_id"] for r in conn.execute(
+            "SELECT offered_shift_id FROM erp_shift_swaps"
+            " WHERE status IN ('open', 'claimed',"
+            " 'pending_approval')").fetchall()}
+    my_shifts = []
+    for r in conn.execute(
+            "SELECT p.*, e.name AS employee_name,"
+            " s.name AS store_name FROM erp_published_shifts p"
+            " LEFT JOIN erp_hr_employees e"
+            "   ON e.id = p.employee_id"
+            " LEFT JOIN erp_stores s ON s.id = p.store_id"
+            " WHERE p.employee_id = ? AND p.status = 'published'"
+            " AND p.shift_date >= ?"
+            " ORDER BY p.shift_date, p.start_time, p.id LIMIT 100",
+            (emp["id"], now.date().isoformat())).fetchall():
+        shift = _swap_shift_dict(r, now)
+        if not shift["is_future"]:
+            shift["postable"] = False
+            shift["postable_reason"] = "this shift has started"
+        elif r["id"] in active_offered:
+            shift["postable"] = False
+            shift["postable_reason"] = (
+                "already posted on the swap board")
+        elif not int(emp["active"] or 0):
+            shift["postable"] = False
+            shift["postable_reason"] = "your HR record is inactive"
+        else:
+            shift["postable"] = True
+            shift["postable_reason"] = ""
+        my_shifts.append(shift)
+    board = []
+    for r in conn.execute(
+            "SELECT * FROM erp_shift_swaps WHERE status = 'open'"
+            " AND offered_by != ? ORDER BY created_at, id"
+            " LIMIT 100", (emp["id"],)).fetchall():
+        swap = _swap_dict(conn, r, config, now)
+        if swap["status"] != "open":
+            continue
+        offered_row = _swap_shift_row(conn, r["offered_shift_id"])
+        swap["checks_preview"] = _swap_checks(
+            conn, r["offered_by"], offered_row, emp["id"], None,
+            config, now)
+        if r["swap_type"] == "trade":
+            swap["checks_preview"]["note"] += (
+                " Trade preview: this checks you taking the "
+                "offered shift only; the full checks run when "
+                "you propose one of your shifts in return.")
+        board.append(swap)
+    board.sort(key=lambda s: (
+        (s["offered_shift"] or {}).get("shift_date") or "",
+        (s["offered_shift"] or {}).get("start_time") or "", s["id"]))
+    my_swaps = [
+        _swap_dict(conn, r, config, now, include_checks=True)
+        for r in conn.execute(
+            "SELECT * FROM erp_shift_swaps"
+            " WHERE offered_by = ? OR claimed_by = ?"
+            " ORDER BY id DESC LIMIT 200",
+            (emp["id"], emp["id"])).fetchall()]
+    conn.close()
+    return jsonify(employee_id=emp["id"], config=config,
+                   my_shifts=my_shifts, open_board=board,
+                   my_swaps=my_swaps, note=_SWAP_NOTE)
+
+
+@app.post("/api/erp/hr/shift-swaps/my/post")
+def hr_shift_swaps_post():
+    """Post my own future published shift as a give-away or a
+    trade. Posting someone else's shift is refused; a past or
+    already-started shift is refused; one active posting per
+    shift."""
+    actor, err = _require_erp()
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    shift_id = _swap_int(data.get("offered_shift_id"))
+    if shift_id is None:
+        return jsonify(error="offered_shift_id is required"), 400
+    swap_type = str(data.get("swap_type") or "").strip()
+    if swap_type not in _SWAP_TYPES:
+        return jsonify(
+            error="swap_type must be give_away or trade"), 400
+    reason = str(data.get("reason") or "").strip()[:500]
+    conn = db()
+    emp, err_resp = _hr_me_resolve(conn)
+    if err_resp:
+        conn.close()
+        return err_resp
+    shift = _swap_shift_row(conn, shift_id)
+    if shift is None:
+        conn.close()
+        return jsonify(error="published shift not found"), 404
+    if int(shift["employee_id"]) != int(emp["id"]):
+        conn.close()
+        return jsonify(
+            error="you can only post your own published shifts"), 403
+    if not int(emp["active"] or 0):
+        conn.close()
+        return jsonify(error="your HR record is inactive"), 409
+    if shift["status"] != "published":
+        conn.close()
+        return jsonify(
+            error="only a published shift can be posted (this "
+                  "one is %s)" % shift["status"]), 409
+    start_dt = _swap_shift_start(shift)
+    if not start_dt or start_dt <= _swap_now():
+        conn.close()
+        return jsonify(
+            error="that shift has already started (local time) "
+                  "and cannot be posted"), 409
+    dupe = conn.execute(
+        "SELECT id FROM erp_shift_swaps WHERE offered_shift_id = ?"
+        " AND status IN ('open', 'claimed', 'pending_approval')",
+        (shift_id,)).fetchone()
+    if dupe:
+        conn.close()
+        return jsonify(
+            error="that shift is already posted (swap #%d)"
+                  % dupe["id"]), 409
+    now_iso = _swap_now_iso()
+    cur = conn.execute(
+        "INSERT INTO erp_shift_swaps (offered_shift_id, offered_by,"
+        " swap_type, reason, status, original_offered_employee_id,"
+        " created_by, created_at, updated_by, updated_at)"
+        " VALUES (?, ?, ?, ?, 'open', ?, ?, ?, ?, ?)",
+        (shift_id, emp["id"], swap_type, reason, emp["id"], actor,
+         now_iso, actor, now_iso))
+    swap_id = cur.lastrowid
+    _erp_staff_audit(
+        conn, actor, "hr.shift_swap_posted", "shift_swap", swap_id,
+        "%s posted their %s %s-%s shift as a %s (swap #%d)" % (
+            emp["name"], shift["shift_date"], shift["start_time"],
+            shift["end_time"],
+            "give-away" if swap_type == "give_away" else "trade",
+            swap_id))
+    out = _swap_dict(conn, _swap_row(conn, swap_id))
+    conn.commit()
+    conn.close()
+    return jsonify(swap=out, note=_SWAP_NOTE), 201
+
+
+@app.post("/api/erp/hr/shift-swaps/my/<int:swap_id>/claim")
+def hr_shift_swaps_claim(swap_id):
+    """Claim an open give-away, or propose a trade by offering
+    one of my own future published shifts. Hard eligibility
+    blocks (overlap, approved PTO, stale/past shift, role/site
+    in block mode) refuse the claim with the checks attached.
+    A give-away claim waits for manager approval unless the
+    config has approval turned off, in which case it completes
+    immediately and says so. A trade waits for the poster's
+    acceptance first."""
+    actor, err = _require_erp()
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    conn = db()
+    emp, err_resp = _hr_me_resolve(conn)
+    if err_resp:
+        conn.close()
+        return err_resp
+    swap = _swap_row(conn, swap_id)
+    if swap is None:
+        conn.close()
+        return jsonify(error="shift swap not found"), 404
+    offered = _swap_shift_row(conn, swap["offered_shift_id"])
+    effective = _swap_effective_status(swap, offered, None)
+    if effective != "open":
+        conn.close()
+        return jsonify(
+            error="this swap is %s and cannot be claimed"
+                  % effective), 409
+    if int(swap["offered_by"]) == int(emp["id"]):
+        conn.close()
+        return jsonify(error="you cannot claim your own shift"), 409
+    wanted = None
+    wanted_id = data.get("wanted_shift_id")
+    if swap["swap_type"] == "give_away":
+        if wanted_id not in (None, ""):
+            conn.close()
+            return jsonify(
+                error="a give-away takes no wanted_shift_id; "
+                      "claim it as-is"), 400
+    else:
+        wanted_id = _swap_int(wanted_id)
+        if wanted_id is None:
+            conn.close()
+            return jsonify(
+                error="a trade needs wanted_shift_id: one of "
+                      "your own future published shifts"), 400
+        if wanted_id == swap["offered_shift_id"]:
+            conn.close()
+            return jsonify(
+                error="you cannot trade a shift for itself"), 400
+        wanted = _swap_shift_row(conn, wanted_id)
+        if wanted is None:
+            conn.close()
+            return jsonify(
+                error="wanted published shift not found"), 404
+        if int(wanted["employee_id"]) != int(emp["id"]):
+            conn.close()
+            return jsonify(
+                error="you can only offer your own published "
+                      "shifts in a trade"), 403
+        if wanted["status"] != "published":
+            conn.close()
+            return jsonify(
+                error="only a published shift can be offered in "
+                      "a trade"), 409
+        wanted_start = _swap_shift_start(wanted)
+        if not wanted_start or wanted_start <= _swap_now():
+            conn.close()
+            return jsonify(
+                error="that trade shift has already started "
+                      "(local time) and cannot be offered"), 409
+    config = _swap_config(conn)
+    checks = _swap_checks(conn, swap["offered_by"], offered,
+                          emp["id"], wanted, config)
+    if checks["hard_blocks"]:
+        conn.close()
+        return jsonify(
+            error="; ".join(b["detail"]
+                            for b in checks["hard_blocks"]),
+            checks=checks), 409
+    now_iso = _swap_now_iso()
+    if swap["swap_type"] == "trade":
+        new_status = "claimed"
+    elif config["approval_required"]:
+        new_status = "pending_approval"
+    else:
+        new_status = "pending_approval"  # applied just below
+    conn.execute(
+        "UPDATE erp_shift_swaps SET status = ?, claimed_by = ?,"
+        " claimed_at = ?, wanted_shift_id = ?,"
+        " original_wanted_employee_id = ?, updated_by = ?,"
+        " updated_at = ? WHERE id = ? AND status = 'open'",
+        (new_status, emp["id"], now_iso,
+         wanted["id"] if wanted else None,
+         emp["id"] if wanted else None, actor, now_iso, swap_id))
+    if conn.execute("SELECT changes()").fetchone()[0] != 1:
+        conn.rollback()
+        conn.close()
+        return jsonify(
+            error="this swap was just claimed by someone else"), 409
+    _erp_staff_audit(
+        conn, actor, "hr.shift_swap_claimed", "shift_swap", swap_id,
+        "%s %s shift swap #%d (%s)%s" % (
+            emp["name"],
+            "proposed a trade on" if swap["swap_type"] == "trade"
+            else "claimed", swap_id, swap["swap_type"],
+            " offering their %s shift" % wanted["shift_date"]
+            if wanted else ""))
+    swap = _swap_row(conn, swap_id)
+    if swap["swap_type"] == "give_away" \
+            and not config["approval_required"]:
+        apply_err = _swap_apply(conn, swap, actor, auto=True)
+        if apply_err:
+            conn.rollback()
+            conn.close()
+            return jsonify(error=apply_err), 409
+    out = _swap_dict(conn, _swap_row(conn, swap_id), config,
+                     include_checks=True)
+    conn.commit()
+    conn.close()
+    return jsonify(swap=out, checks=checks, note=_SWAP_NOTE)
+
+
+@app.post("/api/erp/hr/shift-swaps/my/<int:swap_id>/accept-trade")
+def hr_shift_swaps_accept_trade(swap_id):
+    """Poster accepts a proposed trade. Eligibility is re-checked;
+    then the swap waits for manager approval, or completes
+    immediately when the config has approval turned off
+    (labelled auto-approved)."""
+    actor, err = _require_erp()
+    if err:
+        return err
+    conn = db()
+    emp, err_resp = _hr_me_resolve(conn)
+    if err_resp:
+        conn.close()
+        return err_resp
+    swap = _swap_row(conn, swap_id)
+    if swap is None:
+        conn.close()
+        return jsonify(error="shift swap not found"), 404
+    if int(swap["offered_by"]) != int(emp["id"]):
+        conn.close()
+        return jsonify(
+            error="only the employee who posted this swap can "
+                  "accept the trade"), 403
+    offered = _swap_shift_row(conn, swap["offered_shift_id"])
+    wanted = (_swap_shift_row(conn, swap["wanted_shift_id"])
+              if swap["wanted_shift_id"] else None)
+    effective = _swap_effective_status(swap, offered, wanted)
+    if effective != "claimed":
+        conn.close()
+        return jsonify(
+            error="this swap is %s; there is no trade proposal "
+                  "waiting for your acceptance" % effective), 409
+    config = _swap_config(conn)
+    checks = _swap_checks(conn, swap["offered_by"], offered,
+                          swap["claimed_by"], wanted, config)
+    if checks["hard_blocks"]:
+        conn.close()
+        return jsonify(
+            error="; ".join(b["detail"]
+                            for b in checks["hard_blocks"]),
+            checks=checks), 409
+    now_iso = _swap_now_iso()
+    conn.execute(
+        "UPDATE erp_shift_swaps SET poster_accepted_at = ?,"
+        " status = 'pending_approval', updated_by = ?,"
+        " updated_at = ? WHERE id = ?",
+        (now_iso, actor, now_iso, swap_id))
+    _erp_staff_audit(
+        conn, actor, "hr.shift_swap_trade_accepted", "shift_swap",
+        swap_id, "%s accepted the trade proposed on shift swap "
+                 "#%d" % (emp["name"], swap_id))
+    if not config["approval_required"]:
+        apply_err = _swap_apply(
+            conn, _swap_row(conn, swap_id), actor, auto=True)
+        if apply_err:
+            conn.rollback()
+            conn.close()
+            return jsonify(error=apply_err), 409
+    out = _swap_dict(conn, _swap_row(conn, swap_id), config,
+                     include_checks=True)
+    conn.commit()
+    conn.close()
+    return jsonify(swap=out, checks=checks, note=_SWAP_NOTE)
+
+
+@app.post("/api/erp/hr/shift-swaps/my/<int:swap_id>/decline-trade")
+def hr_shift_swaps_decline_trade(swap_id):
+    """Poster declines a proposed trade: the claim is cleared and
+    the posting goes back on the open board. The schedule never
+    changed."""
+    actor, err = _require_erp()
+    if err:
+        return err
+    conn = db()
+    emp, err_resp = _hr_me_resolve(conn)
+    if err_resp:
+        conn.close()
+        return err_resp
+    swap = _swap_row(conn, swap_id)
+    if swap is None:
+        conn.close()
+        return jsonify(error="shift swap not found"), 404
+    if int(swap["offered_by"]) != int(emp["id"]):
+        conn.close()
+        return jsonify(
+            error="only the employee who posted this swap can "
+                  "decline the trade"), 403
+    offered = _swap_shift_row(conn, swap["offered_shift_id"])
+    wanted = (_swap_shift_row(conn, swap["wanted_shift_id"])
+              if swap["wanted_shift_id"] else None)
+    effective = _swap_effective_status(swap, offered, wanted)
+    if effective != "claimed":
+        conn.close()
+        return jsonify(
+            error="this swap is %s; there is no trade proposal "
+                  "to decline" % effective), 409
+    now_iso = _swap_now_iso()
+    conn.execute(
+        "UPDATE erp_shift_swaps SET status = 'open',"
+        " claimed_by = NULL, claimed_at = '',"
+        " wanted_shift_id = NULL, original_wanted_employee_id = NULL,"
+        " poster_accepted_at = '', updated_by = ?, updated_at = ?"
+        " WHERE id = ?", (actor, now_iso, swap_id))
+    _erp_staff_audit(
+        conn, actor, "hr.shift_swap_trade_declined", "shift_swap",
+        swap_id, "%s declined the trade proposed on shift swap "
+                 "#%d; the posting is open again"
+                 % (emp["name"], swap_id))
+    out = _swap_dict(conn, _swap_row(conn, swap_id))
+    conn.commit()
+    conn.close()
+    return jsonify(swap=out, note=_SWAP_NOTE)
+
+
+@app.post("/api/erp/hr/shift-swaps/my/<int:swap_id>/withdraw")
+def hr_shift_swaps_withdraw(swap_id):
+    """Withdraw, by identity: the poster withdraws the posting
+    (swap cancelled, schedule untouched); the claimant withdraws
+    their claim/proposal (posting back to open). Anyone else is
+    refused."""
+    actor, err = _require_erp()
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    reason = str(data.get("reason") or "").strip()[:500]
+    conn = db()
+    emp, err_resp = _hr_me_resolve(conn)
+    if err_resp:
+        conn.close()
+        return err_resp
+    swap = _swap_row(conn, swap_id)
+    if swap is None:
+        conn.close()
+        return jsonify(error="shift swap not found"), 404
+    is_poster = int(swap["offered_by"]) == int(emp["id"])
+    is_claimant = swap["claimed_by"] is not None \
+        and int(swap["claimed_by"]) == int(emp["id"])
+    if not is_poster and not is_claimant:
+        conn.close()
+        return jsonify(
+            error="only the poster or the claimant can withdraw "
+                  "this swap"), 403
+    offered = _swap_shift_row(conn, swap["offered_shift_id"])
+    wanted = (_swap_shift_row(conn, swap["wanted_shift_id"])
+              if swap["wanted_shift_id"] else None)
+    effective = _swap_effective_status(swap, offered, wanted)
+    if effective not in _SWAP_ACTIVE:
+        conn.close()
+        return jsonify(
+            error="this swap is %s and cannot be withdrawn"
+                  % effective), 409
+    now_iso = _swap_now_iso()
+    if is_poster:
+        conn.execute(
+            "UPDATE erp_shift_swaps SET status = 'cancelled',"
+            " cancel_reason = ?, decided_by = ?, decided_at = ?,"
+            " updated_by = ?, updated_at = ? WHERE id = ?",
+            (reason or "withdrawn by the poster", actor, now_iso,
+             actor, now_iso, swap_id))
+        _erp_staff_audit(
+            conn, actor, "hr.shift_swap_cancelled", "shift_swap",
+            swap_id, "%s withdrew their shift-swap posting #%d; "
+                     "the schedule is unchanged"
+                     % (emp["name"], swap_id))
+    else:
+        if effective == "open":
+            conn.close()
+            return jsonify(
+                error="there is no claim of yours to withdraw"), 409
+        conn.execute(
+            "UPDATE erp_shift_swaps SET status = 'open',"
+            " claimed_by = NULL, claimed_at = '',"
+            " wanted_shift_id = NULL,"
+            " original_wanted_employee_id = NULL,"
+            " poster_accepted_at = '', updated_by = ?,"
+            " updated_at = ? WHERE id = ?",
+            (actor, now_iso, swap_id))
+        _erp_staff_audit(
+            conn, actor, "hr.shift_swap_claim_withdrawn",
+            "shift_swap", swap_id,
+            "%s withdrew their claim on shift swap #%d; the "
+            "posting is open again" % (emp["name"], swap_id))
+    out = _swap_dict(conn, _swap_row(conn, swap_id))
+    conn.commit()
+    conn.close()
+    return jsonify(swap=out, note=_SWAP_NOTE)
+
+
+@app.get("/api/erp/hr/shift-swaps")
+def hr_shift_swaps_admin_list():
+    """Admin queue + history (admin-only): claimed and
+    pending-approval swaps with their conflict checks, plus the
+    full history. ?status= filters by effective status, ?q=
+    searches names, dates, roles, and reasons."""
+    _, err = _require_erp_admin()
+    if err:
+        return err
+    conn = db()
+    config = _swap_config(conn)
+    now = _swap_now()
+    swaps = [
+        _swap_dict(conn, r, config, now,
+                   include_checks=r["status"] in (
+                       "claimed", "pending_approval"))
+        for r in conn.execute(
+            "SELECT * FROM erp_shift_swaps ORDER BY id DESC"
+            " LIMIT 500").fetchall()]
+    conn.close()
+    counts = {}
+    for s in swaps:
+        counts[s["status"]] = counts.get(s["status"], 0) + 1
+    queue = [s for s in swaps
+             if s["status"] in ("claimed", "pending_approval")]
+    queue.sort(key=lambda s: (
+        (s["offered_shift"] or {}).get("shift_date") or "",
+        s["id"]))
+    status_filter = (request.args.get("status") or "").strip()
+    query = (request.args.get("q") or "").strip().lower()
+    history = swaps
+    if status_filter:
+        history = [s for s in history
+                   if s["status"] == status_filter]
+    if query:
+        def _hay(s):
+            offered = s["offered_shift"] or {}
+            wanted = s["wanted_shift"] or {}
+            return " ".join(str(v) for v in (
+                s["id"], s["swap_type"], s["status"],
+                s["offered_by_name"], s["claimed_by_name"],
+                offered.get("shift_date"), offered.get("role"),
+                offered.get("location"), wanted.get("shift_date"),
+                s["reason"], s["denial_reason"])).lower()
+        history = [s for s in history if query in _hay(s)]
+    return jsonify(config=config, queue=queue, swaps=history,
+                   counts=counts, note=_SWAP_NOTE)
+
+
+@app.get("/api/erp/hr/shift-swaps/config")
+def hr_shift_swaps_config_get():
+    _, err = _require_erp_admin()
+    if err:
+        return err
+    conn = db()
+    config = _swap_config(conn)
+    conn.close()
+    return jsonify(config=config, note=_SWAP_NOTE)
+
+
+@app.post("/api/erp/hr/shift-swaps/config")
+def hr_shift_swaps_config_set():
+    """Admin config: approval_required (default on -- turning it
+    off means claims/trades complete without a manager, labelled
+    auto-approved on the record) and role_site_mode (warn by
+    default, block, or off). Absent keys keep their value."""
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    conn = db()
+    current = _swap_config(conn)
+    if "approval_required" in data:
+        if not isinstance(data["approval_required"], bool):
+            conn.close()
+            return jsonify(
+                error="approval_required must be true or false"), 400
+        approval = data["approval_required"]
+    else:
+        approval = current["approval_required"]
+    if "role_site_mode" in data:
+        mode = str(data["role_site_mode"] or "").strip()
+        if mode not in _SWAP_ROLE_SITE_MODES:
+            conn.close()
+            return jsonify(
+                error="role_site_mode must be warn, block, or off"), 400
+    else:
+        mode = current["role_site_mode"]
+    notes = (str(data.get("notes") or "").strip()[:500]
+             if "notes" in data else current["notes"])
+    now_iso = _swap_now_iso()
+    conn.execute(
+        "INSERT INTO erp_shift_swap_config (id, approval_required,"
+        " role_site_mode, notes, created_by, created_at,"
+        " updated_by, updated_at) VALUES (1, ?, ?, ?, ?, ?, ?, ?)"
+        " ON CONFLICT(id) DO UPDATE SET"
+        " approval_required = excluded.approval_required,"
+        " role_site_mode = excluded.role_site_mode,"
+        " notes = excluded.notes, updated_by = excluded.updated_by,"
+        " updated_at = excluded.updated_at",
+        (1 if approval else 0, mode, notes, actor, now_iso, actor,
+         now_iso))
+    _erp_staff_audit(
+        conn, actor, "hr.shift_swap_config_updated",
+        "shift_swap_config", 1,
+        "shift-swap config: manager approval %s, role/site "
+        "differences %s" % (
+            "required" if approval else
+            "NOT required (claims complete immediately, "
+            "auto-approved)", mode))
+    config = _swap_config(conn)
+    conn.commit()
+    conn.close()
+    return jsonify(config=config, note=_SWAP_NOTE)
+
+
+@app.post("/api/erp/hr/shift-swaps/<int:swap_id>/approve")
+def hr_shift_swaps_approve(swap_id):
+    """Manager/admin approval: eligibility is re-checked (hard
+    blocks refuse and leave the swap pending), then the
+    published shift(s) are reassigned atomically. A trade the
+    poster has not accepted yet cannot be approved."""
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    conn = db()
+    swap = _swap_row(conn, swap_id)
+    if swap is None:
+        conn.close()
+        return jsonify(error="shift swap not found"), 404
+    offered = _swap_shift_row(conn, swap["offered_shift_id"])
+    wanted = (_swap_shift_row(conn, swap["wanted_shift_id"])
+              if swap["wanted_shift_id"] else None)
+    effective = _swap_effective_status(swap, offered, wanted)
+    if effective not in ("claimed", "pending_approval"):
+        conn.close()
+        return jsonify(
+            error="this swap is %s and cannot be approved"
+                  % effective), 409
+    if swap["swap_type"] == "trade" \
+            and not swap["poster_accepted_at"]:
+        conn.close()
+        return jsonify(
+            error="the poster has not accepted this trade yet; "
+                  "it cannot be approved before they do"), 409
+    config = _swap_config(conn)
+    checks = _swap_checks(conn, swap["offered_by"], offered,
+                          swap["claimed_by"], wanted, config)
+    if checks["hard_blocks"]:
+        conn.close()
+        return jsonify(
+            error="; ".join(b["detail"]
+                            for b in checks["hard_blocks"]),
+            checks=checks), 409
+    apply_err = _swap_apply(conn, swap, actor, auto=False)
+    if apply_err:
+        conn.rollback()
+        conn.close()
+        return jsonify(error=apply_err), 409
+    out = _swap_dict(conn, _swap_row(conn, swap_id), config,
+                     include_checks=True)
+    conn.commit()
+    conn.close()
+    return jsonify(swap=out, checks=checks, note=_SWAP_NOTE)
+
+
+@app.post("/api/erp/hr/shift-swaps/<int:swap_id>/deny")
+def hr_shift_swaps_deny(swap_id):
+    """Manager/admin denial with a required reason. The schedule
+    is left exactly as it was."""
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    denial = str(data.get("denial_reason") or "").strip()[:500]
+    if not denial:
+        return jsonify(
+            error="denial_reason is required so the employees "
+                  "can see why"), 400
+    conn = db()
+    swap = _swap_row(conn, swap_id)
+    if swap is None:
+        conn.close()
+        return jsonify(error="shift swap not found"), 404
+    offered = _swap_shift_row(conn, swap["offered_shift_id"])
+    wanted = (_swap_shift_row(conn, swap["wanted_shift_id"])
+              if swap["wanted_shift_id"] else None)
+    effective = _swap_effective_status(swap, offered, wanted)
+    if effective not in ("claimed", "pending_approval"):
+        conn.close()
+        return jsonify(
+            error="this swap is %s and cannot be denied"
+                  % effective), 409
+    now_iso = _swap_now_iso()
+    conn.execute(
+        "UPDATE erp_shift_swaps SET status = 'denied',"
+        " denial_reason = ?, decided_by = ?, decided_at = ?,"
+        " updated_by = ?, updated_at = ? WHERE id = ?",
+        (denial, actor, now_iso, actor, now_iso, swap_id))
+    _erp_staff_audit(
+        conn, actor, "hr.shift_swap_denied", "shift_swap", swap_id,
+        "shift swap #%d (%s) denied: %s -- schedule unchanged"
+        % (swap_id, swap["swap_type"], denial))
+    out = _swap_dict(conn, _swap_row(conn, swap_id))
+    conn.commit()
+    conn.close()
+    return jsonify(swap=out, note=_SWAP_NOTE)
+
+
+@app.post("/api/erp/hr/shift-swaps/<int:swap_id>/cancel")
+def hr_shift_swaps_cancel(swap_id):
+    """Admin cancel of an active swap. The schedule is left
+    exactly as it was."""
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    reason = str(data.get("reason") or "").strip()[:500]
+    conn = db()
+    swap = _swap_row(conn, swap_id)
+    if swap is None:
+        conn.close()
+        return jsonify(error="shift swap not found"), 404
+    offered = _swap_shift_row(conn, swap["offered_shift_id"])
+    wanted = (_swap_shift_row(conn, swap["wanted_shift_id"])
+              if swap["wanted_shift_id"] else None)
+    effective = _swap_effective_status(swap, offered, wanted)
+    if effective not in _SWAP_ACTIVE:
+        conn.close()
+        return jsonify(
+            error="this swap is %s and cannot be cancelled"
+                  % effective), 409
+    now_iso = _swap_now_iso()
+    conn.execute(
+        "UPDATE erp_shift_swaps SET status = 'cancelled',"
+        " cancel_reason = ?, decided_by = ?, decided_at = ?,"
+        " updated_by = ?, updated_at = ? WHERE id = ?",
+        (reason or "cancelled by an admin", actor, now_iso, actor,
+         now_iso, swap_id))
+    _erp_staff_audit(
+        conn, actor, "hr.shift_swap_cancelled", "shift_swap",
+        swap_id, "shift swap #%d cancelled by an admin: %s -- "
+                 "schedule unchanged"
+                 % (swap_id, reason or "no reason given"))
+    out = _swap_dict(conn, _swap_row(conn, swap_id))
+    conn.commit()
+    conn.close()
+    return jsonify(swap=out, note=_SWAP_NOTE)
+
+
+# ---------- Phase 2 module 17: labor forecasting by department ----------
+# (SOPs 12.79-12.80). Advisory only: this section never publishes
+# a schedule, creates a shift, or touches payroll. It EXTENDS the
+# Tier 1 module 1 statistical demand forecast
+# (_erp_statistical_forecast: weekly bags per flavor x channel,
+# 4-week horizon) and the Tier 1 module 11 workforce-scheduling
+# commitments (_sched_commitments: dated rota + published shifts,
+# plus weekly-template hours where no dated shift supersedes
+# them); it does not replace the Stores workforce view or the
+# module 11 staffing targets, which stay company-wide.
+#
+# Semantics, honestly:
+#   * The demand driver is COMPANY-WIDE. The statistical forecast
+#     has no department or site dimension, so every department's
+#     required hours are computed against the same company demand
+#     (weekly bags spread evenly over 7 days; forecast revenue is
+#     bags x the $8 bag price). An admin's ratio for a department
+#     must therefore express that department's hours per unit of
+#     company demand -- ratios are never seeded or assumed, and a
+#     department with no config row reads "not configured" with
+#     required hours null, never 0.
+#   * Departments are the free-text department on the employee
+#     record (the ERP has no department master list), grouped by
+#     work site (store / corporate / warehouse, '' = all sites).
+#     A department has either one all-sites config or per-site
+#     configs, never both -- mixing them would double-count the
+#     same employees' scheduled hours, so the save endpoint
+#     refuses it.
+#   * Weeks beyond the statistical forecast's 4-week horizon
+#     have demand null ("outside horizon"); a fixed-hours
+#     department still computes required hours there because it
+#     does not depend on demand. Flavor-channels with
+#     insufficient data are excluded from the demand sum and
+#     counted, like module 11 targets.
+#   * Estimated labor cost is required hours x the average rate
+#     of the department's scheduled staff that day (hours-
+#     weighted), falling back to the simple average of the
+#     department's active staff with a recorded rate. No known
+#     rate = cost null, never invented. Every endpoint here is
+#     admin-only because the estimate derives from pay rates.
+#   * The backtest applies TODAY's config to past complete
+#     Monday-Sunday weeks (there is no config history) against
+#     actual demand (the same channel sales events the forecast
+#     reads) and actual hours worked from the store timeclock
+#     (erp_store_timeclock -- converted punches land there too).
+#     A week with no recorded sales events or no timeclock rows
+#     for the department is insufficient data (null), not zero.
+#   * A scenario is a read-only what-if: an admin-entered demand
+#     adjustment % per department recomputes required hours,
+#     gap, cost, and labor % beside the base forecast. Nothing
+#     is saved. Fixed-hours departments do not move with demand.
+
+_LABOR_FC_DRIVERS = ("revenue_cents_per_labor_hour",
+                     "units_per_labor_hour",
+                     "fixed_hours_per_day")
+_LABOR_FC_SITES = ("", "store", "corporate", "warehouse")
+_LABOR_FC_DAYPARTS = (("morning", "Morning"),
+                      ("afternoon", "Afternoon"),
+                      ("evening", "Evening"))
+_LABOR_FC_NOTE = (
+    "Advisory only -- nothing is scheduled or published from "
+    "this table. Demand is the company-wide statistical "
+    "forecast (weekly bags spread evenly over 7 days; forecast "
+    "revenue is bags at the $8 bag price), so each "
+    "department's ratio must express that department's hours "
+    "per unit of company demand. Required hours are null "
+    "(shown as a dash) for a department that is not "
+    "configured, or when there is not enough sales history to "
+    "forecast. Scheduled hours are dated rota/published shifts "
+    "plus weekly-template hours where no dated shift "
+    "supersedes them. Estimated labor cost is required hours "
+    "at the average recorded rate of the department's "
+    "scheduled staff (else its active staff); no known rate "
+    "means the cost is unknown, never invented.")
+
+
+def _labor_fc_config_dict(row):
+    if row is None:
+        return None
+    return {
+        "id": row["id"], "department": row["department"],
+        "site": row["site"] or "", "driver": row["driver"],
+        "driver_value": (float(row["driver_value"])
+                         if row["driver_value"] is not None
+                         else None),
+        "daypart_morning_pct": row["daypart_morning_pct"],
+        "daypart_afternoon_pct": row["daypart_afternoon_pct"],
+        "daypart_evening_pct": row["daypart_evening_pct"],
+        "notes": row["notes"] or "",
+        "updated_by": row["updated_by"] or "",
+        "updated_at": row["updated_at"] or "",
+    }
+
+
+def _labor_fc_employees(conn):
+    """All employee rows keyed by id, with the department/site/
+    rate facts the forecast needs. Inactive employees stay in the
+    map (a scheduled shift or past timeclock row may point at
+    one); department rows are built from active staff only."""
+    out = {}
+    for r in conn.execute(
+            "SELECT id, name, department, work_site, "
+            "hourly_rate_cents, active FROM erp_hr_employees"
+    ).fetchall():
+        dept = (r["department"] or "").strip()
+        out[int(r["id"])] = {
+            "id": int(r["id"]), "name": r["name"] or "",
+            "department": dept,
+            "department_key": dept.lower(),
+            "site": (r["work_site"] or "").strip().lower(),
+            "hourly_rate_cents": r["hourly_rate_cents"],
+            "active": bool(r["active"]),
+        }
+    return out
+
+
+def _labor_fc_departments(conn, employees=None):
+    """One row per department/site the forecast reports on:
+    every configured department/site, plus employee departments
+    (or uncovered employee sites) with no config, marked
+    configured=False. Each row carries its matching active
+    employee ids and their average recorded rate (null when no
+    matching employee has one)."""
+    if employees is None:
+        employees = _labor_fc_employees(conn)
+    configs = {}
+    dept_display = {}
+    for r in conn.execute(
+            "SELECT * FROM erp_labor_forecast_config"
+            " ORDER BY department, site").fetchall():
+        cfg = _labor_fc_config_dict(r)
+        key = cfg["department"].strip().lower()
+        configs[(key, cfg["site"])] = cfg
+        dept_display.setdefault(key, cfg["department"].strip())
+    emp_sites = {}
+    for emp in employees.values():
+        if not emp["active"] or not emp["department_key"]:
+            continue
+        dept_display.setdefault(emp["department_key"],
+                                emp["department"])
+        emp_sites.setdefault(emp["department_key"],
+                             set()).add(emp["site"])
+    rows = []
+    for dept_key in sorted(set(dept_display)):
+        cfg_sites = sorted(site for (key, site) in configs
+                           if key == dept_key)
+        if not cfg_sites:
+            row_sites = [""]
+        elif "" in cfg_sites:
+            row_sites = cfg_sites
+        else:
+            uncovered = sorted(
+                site for site in emp_sites.get(dept_key, set())
+                if site not in cfg_sites)
+            row_sites = cfg_sites + uncovered
+        for site in row_sites:
+            cfg = configs.get((dept_key, site))
+            matching = [
+                emp for emp in employees.values()
+                if emp["active"]
+                and emp["department_key"] == dept_key
+                and (site == "" or emp["site"] == site)]
+            rates = [int(emp["hourly_rate_cents"])
+                     for emp in matching
+                     if emp["hourly_rate_cents"]
+                     and int(emp["hourly_rate_cents"]) > 0]
+            rows.append({
+                "department": dept_display[dept_key],
+                "department_key": dept_key,
+                "site": site,
+                "configured": cfg is not None,
+                "config": cfg,
+                "employee_ids": [emp["id"] for emp in matching],
+                "employee_count": len(matching),
+                "avg_rate_cents": (int(round(sum(rates) / len(rates)))
+                                   if rates else None),
+                "rated_employee_count": len(rates),
+            })
+    rows.sort(key=lambda r: (r["department"].lower(), r["site"]))
+    return rows
+
+
+def _labor_fc_required_hours(config, demand_units,
+                             demand_revenue_cents):
+    """Required labor hours from the config driver, or None when
+    the driver needs demand that is not available. Fixed hours
+    never depend on demand."""
+    if not config:
+        return None
+    value = float(config["driver_value"])
+    if config["driver"] == "fixed_hours_per_day":
+        return round(value, 2)
+    if config["driver"] == "units_per_labor_hour":
+        if demand_units is None:
+            return None
+        return round(demand_units / value, 2)
+    if demand_revenue_cents is None:
+        return None
+    return round(demand_revenue_cents / value, 2)
+
+
+def _labor_fc_dayparts(config, required_hours):
+    """Daypart split of required hours, or None when no split is
+    configured (or required hours are unknown)."""
+    if not config or required_hours is None:
+        return None
+    parts = []
+    for key, label in _LABOR_FC_DAYPARTS:
+        pct = config.get("daypart_%s_pct" % key)
+        if pct is None:
+            continue
+        parts.append({
+            "daypart": key, "label": label, "pct": float(pct),
+            "required_hours": round(
+                required_hours * float(pct) / 100.0, 2)})
+    return parts or None
+
+
+def _labor_fc_weeks_param(raw, default, maximum):
+    """(weeks, error_response)."""
+    if raw is None or str(raw).strip() == "":
+        return default, None
+    try:
+        weeks = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return None, (jsonify(error="weeks must be a whole number"),
+                      400)
+    if weeks < 1 or weeks > maximum:
+        return None, (jsonify(
+            error="weeks must be between 1 and %d" % maximum), 400)
+    return weeks, None
+
+
+def _labor_fc_forecast(conn, weeks, adjustments=None):
+    """The department labor forecast. adjustments, when given,
+    maps (department_key, site) -> demand adjustment % and adds
+    labelled scenario fields beside the base figures; it writes
+    nothing."""
+    employees = _labor_fc_employees(conn)
+    dept_rows = _labor_fc_departments(conn, employees)
+    forecast = _erp_statistical_forecast(conn)
+    horizon_starts = [datetime.strptime(w, "%Y-%m-%d").date()
+                      for w in forecast["forecast_week_starts"]]
+    weekly_units = [0.0] * len(horizon_starts)
+    insufficient_rows = 0
+    insufficient_flavors = set()
+    forecasted_rows = 0
+    for row in forecast["forecasts"]:
+        if not row["forecast"]:
+            insufficient_rows += 1
+            insufficient_flavors.add(row["flavor"])
+            continue
+        forecasted_rows += 1
+        for i, week in enumerate(row["forecast"]):
+            weekly_units[i] += float(week["qty"] or 0)
+    forecast_available = forecasted_rows > 0
+    week_starts = []
+    for i in range(weeks):
+        if i < len(horizon_starts):
+            week_starts.append(horizon_starts[i])
+        else:
+            week_starts.append(
+                horizon_starts[-1] + timedelta(days=7 * (i - len(horizon_starts) + 1)))
+    first_day = week_starts[0]
+    last_day = week_starts[-1] + timedelta(days=6)
+    # Scheduled hours per (department_key, site-scope, date).
+    # A commitment belongs to its employee's department; a
+    # site-scoped row only counts employees at that site, an
+    # all-sites row counts the whole department.
+    sched = {}
+    sched_emp_hours = {}
+    for c in _sched_commitments(conn, first_day, last_day):
+        emp = employees.get(int(c["employee_id"]))
+        if not emp or not emp["department_key"]:
+            continue
+        for scope in ("", emp["site"]):
+            key = (emp["department_key"], scope, c["date"])
+            sched[key] = round(sched.get(key, 0.0) + c["hours"], 2)
+            ekey = (emp["department_key"], scope, c["date"],
+                    emp["id"])
+            sched_emp_hours[ekey] = round(
+                sched_emp_hours.get(ekey, 0.0) + c["hours"], 2)
+
+    def day_avg_rate(dept, date_iso):
+        """Hours-weighted average rate of the department's
+        scheduled staff that day with a known rate; else the
+        department's active-staff average; else None. Returns
+        (rate_cents_or_None, source)."""
+        weighted = 0.0
+        hours = 0.0
+        for (dkey, scope, ds, eid), hrs in sched_emp_hours.items():
+            if dkey != dept["department_key"] or ds != date_iso \
+                    or scope != dept["site"]:
+                continue
+            rate = employees[eid]["hourly_rate_cents"]
+            if rate and int(rate) > 0:
+                weighted += hrs * int(rate)
+                hours += hrs
+        if hours > 0:
+            return int(round(weighted / hours)), "scheduled_staff"
+        if dept["avg_rate_cents"] is not None:
+            return dept["avg_rate_cents"], "department_staff"
+        return None, "unknown"
+
+    departments = []
+    for dept in dept_rows:
+        cfg = dept["config"]
+        adj = None
+        if adjustments is not None:
+            adj = float(adjustments.get(
+                (dept["department_key"], dept["site"]), 0.0))
+        days = []
+        weekly = []
+        for wi, ws in enumerate(week_starts):
+            in_horizon = wi < len(horizon_starts)
+            week_days = []
+            for offset in range(7):
+                day = ws + timedelta(days=offset)
+                ds = day.isoformat()
+                if not forecast_available:
+                    demand_units = None
+                    demand_reason = (
+                        "not enough sales history to forecast yet "
+                        "(4+ weeks with sales per flavor-channel "
+                        "needed)")
+                    status = "insufficient_data"
+                elif not in_horizon:
+                    demand_units = None
+                    demand_reason = (
+                        "outside the %d-week statistical forecast "
+                        "horizon" % len(horizon_starts))
+                    status = "outside_horizon"
+                else:
+                    demand_units = round(weekly_units[wi] / 7.0, 2)
+                    demand_reason = ""
+                    status = "ok"
+                demand_revenue = (
+                    int(round(demand_units * BAG_PRICE_CENTS))
+                    if demand_units is not None else None)
+                if cfg is None:
+                    required = None
+                    required_reason = (
+                        "not configured -- set this department's "
+                        "labor model to compute required hours; "
+                        "no productivity ratio is assumed")
+                    day_status = "not_configured"
+                else:
+                    required = _labor_fc_required_hours(
+                        cfg, demand_units, demand_revenue)
+                    if required is None:
+                        required_reason = demand_reason
+                        day_status = status
+                    else:
+                        required_reason = ""
+                        day_status = "ok"
+                scheduled = sched.get(
+                    (dept["department_key"], dept["site"], ds), 0.0)
+                rate, rate_source = day_avg_rate(dept, ds)
+                cost = (int(round(required * rate))
+                        if required is not None and rate is not None
+                        else None)
+                labor_pct = (
+                    round(cost * 100.0 / demand_revenue, 2)
+                    if cost is not None and demand_revenue
+                    else None)
+                entry = {
+                    "date": ds, "weekday": day.weekday(),
+                    "weekday_label": _STORE_WEEKDAYS[day.weekday()],
+                    "week_start": ws.isoformat(),
+                    "status": day_status,
+                    "demand_units": demand_units,
+                    "demand_revenue_cents": demand_revenue,
+                    "demand_reason": demand_reason,
+                    "required_hours": required,
+                    "required_reason": required_reason,
+                    "dayparts": _labor_fc_dayparts(cfg, required),
+                    "scheduled_hours": scheduled,
+                    "gap_hours": (round(required - scheduled, 2)
+                                  if required is not None
+                                  else None),
+                    "avg_rate_cents": rate,
+                    "avg_rate_source": rate_source,
+                    "estimated_labor_cost_cents": cost,
+                    "labor_pct_of_revenue": labor_pct,
+                }
+                if adj is not None:
+                    factor = 1.0 + adj / 100.0
+                    s_units = (round(demand_units * factor, 2)
+                               if demand_units is not None
+                               else None)
+                    s_revenue = (
+                        int(round(s_units * BAG_PRICE_CENTS))
+                        if s_units is not None else None)
+                    s_required = _labor_fc_required_hours(
+                        cfg, s_units, s_revenue)
+                    s_cost = (
+                        int(round(s_required * rate))
+                        if s_required is not None
+                        and rate is not None else None)
+                    entry["scenario"] = {
+                        "adjustment_pct": adj,
+                        "demand_units": s_units,
+                        "demand_revenue_cents": s_revenue,
+                        "required_hours": s_required,
+                        "dayparts": _labor_fc_dayparts(
+                            cfg, s_required),
+                        "gap_hours": (
+                            round(s_required - scheduled, 2)
+                            if s_required is not None else None),
+                        "estimated_labor_cost_cents": s_cost,
+                        "labor_pct_of_revenue": (
+                            round(s_cost * 100.0 / s_revenue, 2)
+                            if s_cost is not None and s_revenue
+                            else None),
+                    }
+                week_days.append(entry)
+                days.append(entry)
+            weekly.append(_labor_fc_rollup(ws, week_days,
+                                           adj is not None))
+        dept_out = {
+            "department": dept["department"],
+            "site": dept["site"],
+            "configured": dept["configured"],
+            "status": ("configured" if dept["configured"]
+                       else "not_configured"),
+            "config": cfg,
+            "employee_count": dept["employee_count"],
+            "avg_rate_cents": dept["avg_rate_cents"],
+            "rated_employee_count": dept["rated_employee_count"],
+            "days": days, "weekly": weekly,
+        }
+        if adj is not None:
+            dept_out["scenario_adjustment_pct"] = adj
+        departments.append(dept_out)
+    out = {
+        "weeks": weeks,
+        "forecast_generated_on": forecast["generated_on"],
+        "forecast_available": forecast_available,
+        "forecast_horizon_weeks": len(horizon_starts),
+        "forecast_week_starts": [w.isoformat()
+                                 for w in week_starts],
+        "insufficient_data_rows": insufficient_rows,
+        "insufficient_data_flavors": len(insufficient_flavors),
+        "forecasted_rows": forecasted_rows,
+        "bag_price_cents": BAG_PRICE_CENTS,
+        "departments": departments,
+        "note": _LABOR_FC_NOTE,
+    }
+    if adjustments is not None:
+        out["scenario"] = True
+        out["scenario_note"] = (
+            "Scenario (what-if) figures sit beside the base "
+            "forecast and are computed read-only from the "
+            "demand adjustment % you entered per department; "
+            "nothing was saved and no schedule was changed. "
+            "Fixed-hours departments do not move with demand.")
+    return out
+
+
+def _labor_fc_rollup(week_start, week_days, with_scenario):
+    """Weekly rollup for one department. A sum is null when any
+    day in the week is null for that figure -- a partial sum
+    would read as a total it is not. Scheduled hours are always
+    known, so they always sum."""
+
+    def total(key, source=None):
+        values = []
+        for d in week_days:
+            v = (d.get("scenario") or {}).get(key) \
+                if source == "scenario" else d.get(key)
+            if v is None:
+                return None
+            values.append(v)
+        return round(sum(values), 2)
+
+    def money_total(key, source=None):
+        v = total(key, source)
+        return int(round(v)) if v is not None else None
+
+    rollup = {
+        "week_start": week_start.isoformat(),
+        "demand_units": total("demand_units"),
+        "demand_revenue_cents": money_total(
+            "demand_revenue_cents"),
+        "required_hours": total("required_hours"),
+        "scheduled_hours": round(sum(
+            d["scheduled_hours"] for d in week_days), 2),
+        "gap_hours": total("gap_hours"),
+        "estimated_labor_cost_cents": money_total(
+            "estimated_labor_cost_cents"),
+    }
+    rollup["labor_pct_of_revenue"] = (
+        round(rollup["estimated_labor_cost_cents"] * 100.0
+              / rollup["demand_revenue_cents"], 2)
+        if rollup["estimated_labor_cost_cents"] is not None
+        and rollup["demand_revenue_cents"] else None)
+    if with_scenario:
+        s = {
+            "demand_units": total("demand_units", "scenario"),
+            "demand_revenue_cents": money_total(
+                "demand_revenue_cents", "scenario"),
+            "required_hours": total("required_hours",
+                                    "scenario"),
+            "gap_hours": total("gap_hours", "scenario"),
+            "estimated_labor_cost_cents": money_total(
+                "estimated_labor_cost_cents", "scenario"),
+        }
+        s["labor_pct_of_revenue"] = (
+            round(s["estimated_labor_cost_cents"] * 100.0
+                  / s["demand_revenue_cents"], 2)
+            if s["estimated_labor_cost_cents"] is not None
+            and s["demand_revenue_cents"] else None)
+        rollup["scenario"] = s
+    return rollup
+
+
+def _labor_fc_backtest(conn, weeks):
+    """Past complete Monday-Sunday weeks: required-hours
+    estimate (today's config applied to that week's actual
+    demand) vs actual hours worked (store timeclock). Null --
+    never 0 -- where either side has no data."""
+    employees = _labor_fc_employees(conn)
+    dept_rows = _labor_fc_departments(conn, employees)
+    today = datetime.now(timezone.utc).date()
+    this_monday = today - timedelta(days=today.weekday())
+    week_starts = [this_monday - timedelta(days=7 * (weeks - i))
+                   for i in range(weeks)]
+    range_start = week_starts[0].isoformat()
+    range_end = (week_starts[-1] + timedelta(days=6)).isoformat()
+    demand_by_week = {}
+    for channel, name, qty, date_str in _erp_channel_sales_events(
+            conn, range_start, range_end):
+        try:
+            d = datetime.strptime((date_str or "")[:10],
+                                  "%Y-%m-%d").date()
+        except ValueError:
+            continue
+        monday = (d - timedelta(days=d.weekday())).isoformat()
+        entry = demand_by_week.setdefault(
+            monday, {"units": 0.0, "events": 0})
+        entry["units"] += float(qty or 0)
+        entry["events"] += 1
+    actual = {}
+    for r in conn.execute(
+            "SELECT employee_id, clock_in, hours"
+            " FROM erp_store_timeclock"
+            " WHERE hours IS NOT NULL AND hours > 0"
+            " AND substr(clock_in, 1, 10) >= ?"
+            " AND substr(clock_in, 1, 10) <= ?",
+            (range_start, range_end)).fetchall():
+        emp = employees.get(int(r["employee_id"]))
+        if not emp or not emp["department_key"]:
+            continue
+        try:
+            d = datetime.strptime((r["clock_in"] or "")[:10],
+                                  "%Y-%m-%d").date()
+        except ValueError:
+            continue
+        monday = (d - timedelta(days=d.weekday())).isoformat()
+        for scope in ("", emp["site"]):
+            key = (emp["department_key"], scope, monday)
+            entry = actual.setdefault(key, {"hours": 0.0,
+                                            "rows": 0})
+            entry["hours"] += float(r["hours"])
+            entry["rows"] += 1
+    departments = []
+    for dept in dept_rows:
+        cfg = dept["config"]
+        rows = []
+        errors = []
+        for ws in week_starts:
+            monday = ws.isoformat()
+            demand = demand_by_week.get(monday)
+            demand_units = (round(demand["units"], 2)
+                            if demand else None)
+            demand_revenue = (
+                int(round(demand_units * BAG_PRICE_CENTS))
+                if demand_units is not None else None)
+            if cfg is None:
+                estimate = None
+                reason = "not configured"
+            elif cfg["driver"] == "fixed_hours_per_day":
+                estimate = round(float(cfg["driver_value"]) * 7, 2)
+                reason = ""
+            elif demand_units is None:
+                estimate = None
+                reason = ("no recorded sales that week -- not "
+                          "enough data to estimate")
+            else:
+                per_day = _labor_fc_required_hours(
+                    cfg, demand_units, demand_revenue)
+                estimate = (round(per_day, 2)
+                            if per_day is not None else None)
+                reason = "" if estimate is not None else \
+                    "not enough data to estimate"
+            act = actual.get(
+                (dept["department_key"], dept["site"], monday))
+            actual_hours = (round(act["hours"], 2)
+                            if act else None)
+            if estimate is not None and actual_hours:
+                error_pct = round(
+                    (estimate - actual_hours) * 100.0
+                    / actual_hours, 2)
+                errors.append(abs(error_pct))
+            else:
+                error_pct = None
+                if not reason and actual_hours is None:
+                    reason = ("no timeclock hours recorded for "
+                              "this department that week")
+            rows.append({
+                "week_start": monday,
+                "week_end": (ws + timedelta(days=6)).isoformat(),
+                "actual_demand_units": demand_units,
+                "actual_demand_revenue_cents": demand_revenue,
+                "estimated_required_hours": estimate,
+                "actual_hours_worked": actual_hours,
+                "error_pct": error_pct,
+                "reason": reason,
+            })
+        departments.append({
+            "department": dept["department"],
+            "site": dept["site"],
+            "configured": dept["configured"],
+            "config": cfg,
+            "weeks": rows,
+            "weeks_compared": len(errors),
+            "mean_abs_error_pct": (
+                round(sum(errors) / len(errors), 2)
+                if errors else None),
+        })
+    return {
+        "weeks": weeks,
+        "week_starts": [w.isoformat() for w in week_starts],
+        "departments": departments,
+        "note": ("Backtest: today's labor-model config applied "
+                 "to each past complete Monday-Sunday week's "
+                 "actual demand (online + wholesale + completed "
+                 "route visits; revenue at the $8 bag price), "
+                 "against actual hours worked from the store "
+                 "timeclock. There is no config history, so a "
+                 "recently changed ratio is judged against "
+                 "weeks it was not in force. A week with no "
+                 "recorded sales or no timeclock hours for the "
+                 "department shows a dash -- not enough data, "
+                 "never zero. Error % is (estimate - actual) / "
+                 "actual."),
+    }
+
+
+@app.get("/api/erp/hr/labor-forecast/config")
+def hr_labor_forecast_config_get():
+    """Department labor-model configs + every employee
+    department (admin-only). A department with no config reads
+    configured=False -- no ratio is ever seeded."""
+    _, err = _require_erp_admin()
+    if err:
+        return err
+    conn = db()
+    departments = [{
+        "department": d["department"], "site": d["site"],
+        "configured": d["configured"], "config": d["config"],
+        "employee_count": d["employee_count"],
+        "avg_rate_cents": d["avg_rate_cents"],
+        "rated_employee_count": d["rated_employee_count"],
+    } for d in _labor_fc_departments(conn)]
+    conn.close()
+    return jsonify(
+        departments=departments,
+        drivers=list(_LABOR_FC_DRIVERS),
+        sites=list(_LABOR_FC_SITES),
+        note=_LABOR_FC_NOTE)
+
+
+@app.post("/api/erp/hr/labor-forecast/config")
+def hr_labor_forecast_config_save():
+    """Upsert one department/site labor model (admin-only,
+    audited). Daypart percentages are optional; when any is set
+    they must sum to 100."""
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    department = str(data.get("department") or "").strip()[:100]
+    if not department:
+        return jsonify(error="department is required"), 400
+    site = str(data.get("site") or "").strip().lower()
+    if site not in _LABOR_FC_SITES:
+        return jsonify(
+            error="site must be blank (all sites), store, "
+                  "corporate, or warehouse"), 400
+    driver = str(data.get("driver") or "").strip()
+    if driver not in _LABOR_FC_DRIVERS:
+        return jsonify(error="driver must be one of: %s"
+                       % ", ".join(_LABOR_FC_DRIVERS)), 400
+    value, verr = _sched_num(data.get("driver_value"),
+                             "driver_value", 0.0001, 10000000)
+    if verr or value is None:
+        return jsonify(
+            error=verr or "driver_value is required and must "
+                          "be greater than 0"), 400
+    if driver == "fixed_hours_per_day" and value > 1000:
+        return jsonify(
+            error="fixed hours per day must be 1000 or fewer"), 400
+    dayparts = {}
+    for key, _label in _LABOR_FC_DAYPARTS:
+        pct, perr = _sched_num(
+            data.get("daypart_%s_pct" % key),
+            "daypart_%s_pct" % key, 0, 100)
+        if perr:
+            return jsonify(error=perr), 400
+        dayparts[key] = pct
+    set_pcts = [p for p in dayparts.values() if p is not None]
+    if set_pcts and abs(sum(set_pcts) - 100.0) > 0.01:
+        return jsonify(
+            error="daypart percentages must sum to 100 when "
+                  "set (they sum to %s)"
+                  % round(sum(set_pcts), 2)), 400
+    notes = str(data.get("notes") or "").strip()[:500]
+    conn = db()
+    dept_key = department.lower()
+    existing_sites = [r["site"] or "" for r in conn.execute(
+        "SELECT site FROM erp_labor_forecast_config"
+        " WHERE lower(department) = ?", (dept_key,)).fetchall()]
+    if site == "" and any(s for s in existing_sites):
+        conn.close()
+        return jsonify(
+            error="this department already has per-site labor "
+                  "models; delete those before saving an "
+                  "all-sites model (mixing them would "
+                  "double-count scheduled hours)"), 409
+    if site and "" in existing_sites:
+        conn.close()
+        return jsonify(
+            error="this department already has an all-sites "
+                  "labor model; delete it before saving "
+                  "per-site models (mixing them would "
+                  "double-count scheduled hours)"), 409
+    now = datetime.now(timezone.utc).isoformat()
+    conn.execute(
+        "INSERT INTO erp_labor_forecast_config (department, site,"
+        " driver, driver_value, daypart_morning_pct,"
+        " daypart_afternoon_pct, daypart_evening_pct, notes,"
+        " created_by, created_at, updated_by, updated_at)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        " ON CONFLICT(lower(department), site) DO UPDATE SET"
+        " department = excluded.department,"
+        " driver = excluded.driver,"
+        " driver_value = excluded.driver_value,"
+        " daypart_morning_pct = excluded.daypart_morning_pct,"
+        " daypart_afternoon_pct ="
+        " excluded.daypart_afternoon_pct,"
+        " daypart_evening_pct = excluded.daypart_evening_pct,"
+        " notes = excluded.notes,"
+        " updated_by = excluded.updated_by,"
+        " updated_at = excluded.updated_at",
+        (department, site, driver, value, dayparts["morning"],
+         dayparts["afternoon"], dayparts["evening"], notes,
+         actor, now, actor, now))
+    row = conn.execute(
+        "SELECT * FROM erp_labor_forecast_config"
+        " WHERE lower(department) = ? AND site = ?",
+        (dept_key, site)).fetchone()
+    _erp_staff_audit(
+        conn, actor, "hr.labor_forecast_config_saved",
+        "labor_forecast_config", row["id"],
+        "labor forecast model for %s%s: %s = %s, dayparts "
+        "morning %s / afternoon %s / evening %s" % (
+            department, (" (%s)" % site) if site else "",
+            driver, value, dayparts["morning"],
+            dayparts["afternoon"], dayparts["evening"]))
+    config = _labor_fc_config_dict(row)
+    conn.commit()
+    conn.close()
+    return jsonify(config=config)
+
+
+@app.post("/api/erp/hr/labor-forecast/config/<int:config_id>/delete")
+def hr_labor_forecast_config_delete(config_id):
+    """Delete one department labor model (admin-only, audited).
+    The department returns to not configured."""
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    conn = db()
+    row = conn.execute(
+        "SELECT * FROM erp_labor_forecast_config WHERE id = ?",
+        (config_id,)).fetchone()
+    if row is None:
+        conn.close()
+        return jsonify(error="labor forecast config not found"), 404
+    conn.execute("DELETE FROM erp_labor_forecast_config"
+                 " WHERE id = ?", (config_id,))
+    _erp_staff_audit(
+        conn, actor, "hr.labor_forecast_config_deleted",
+        "labor_forecast_config", config_id,
+        "labor forecast model deleted for %s%s -- department "
+        "is not configured again" % (
+            row["department"],
+            (" (%s)" % row["site"]) if row["site"] else ""))
+    conn.commit()
+    conn.close()
+    return jsonify(ok=True, deleted_id=config_id)
+
+
+@app.get("/api/erp/hr/labor-forecast")
+def hr_labor_forecast():
+    """Department labor forecast for the next N weeks
+    (admin-only, advisory): ?weeks= default 4, max 8 (demand
+    past the 4-week statistical horizon reads null)."""
+    _, err = _require_erp_admin()
+    if err:
+        return err
+    weeks, werr = _labor_fc_weeks_param(
+        request.args.get("weeks"), 4, 8)
+    if werr:
+        return werr
+    conn = db()
+    out = _labor_fc_forecast(conn, weeks)
+    conn.close()
+    return jsonify(out)
+
+
+@app.post("/api/erp/hr/labor-forecast/scenario")
+def hr_labor_forecast_scenario():
+    """What-if demand adjustment % per department (admin-only,
+    read-only): the same forecast with labelled scenario
+    figures beside the base. Writes nothing."""
+    _, err = _require_erp_admin()
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    weeks, werr = _labor_fc_weeks_param(data.get("weeks"), 4, 8)
+    if werr:
+        return werr
+    raw = data.get("adjustments")
+    if raw is None:
+        raw = []
+    if not isinstance(raw, list):
+        return jsonify(error="adjustments must be a list"), 400
+    adjustments = {}
+    for item in raw:
+        if not isinstance(item, dict):
+            return jsonify(
+                error="each adjustment must be an object"), 400
+        department = str(item.get("department") or "").strip()
+        if not department:
+            return jsonify(
+                error="each adjustment needs a department"), 400
+        site = str(item.get("site") or "").strip().lower()
+        if site not in _LABOR_FC_SITES:
+            return jsonify(
+                error="site must be blank (all sites), store, "
+                      "corporate, or warehouse"), 400
+        pct, perr = _sched_num(item.get("adjustment_pct"),
+                               "adjustment_pct", -90, 500)
+        if perr or pct is None:
+            return jsonify(
+                error=perr or "adjustment_pct is required"), 400
+        key = (department.lower(), site)
+        if key in adjustments:
+            return jsonify(
+                error="duplicate adjustment for %s" % department), 400
+        adjustments[key] = pct
+    conn = db()
+    known = {(d["department_key"], d["site"])
+             for d in _labor_fc_departments(conn)}
+    unknown = [key for key in adjustments if key not in known]
+    if unknown:
+        conn.close()
+        return jsonify(
+            error="unknown department/site in adjustments: %s"
+                  % ", ".join("%s%s" % (k[0], (" (%s)" % k[1])
+                                         if k[1] else "")
+                              for k in unknown)), 400
+    out = _labor_fc_forecast(conn, weeks, adjustments)
+    conn.close()
+    return jsonify(out)
+
+
+@app.get("/api/erp/hr/labor-forecast/backtest")
+def hr_labor_forecast_backtest():
+    """Accuracy backtest over past complete weeks (admin-only):
+    ?weeks= default 8, max 26."""
+    _, err = _require_erp_admin()
+    if err:
+        return err
+    weeks, werr = _labor_fc_weeks_param(
+        request.args.get("weeks"), 8, 26)
+    if werr:
+        return werr
+    conn = db()
+    out = _labor_fc_backtest(conn, weeks)
+    conn.close()
+    return jsonify(out)
+
+
+@app.get("/api/erp/hr/labor-forecast.csv")
+def hr_labor_forecast_csv():
+    """Base forecast by department/day as CSV (admin-only).
+    Blank cells are unknown/not configured -- never zero-filled."""
+    _, err = _require_erp_admin()
+    if err:
+        return err
+    weeks, werr = _labor_fc_weeks_param(
+        request.args.get("weeks"), 4, 8)
+    if werr:
+        return werr
+    conn = db()
+    out = _labor_fc_forecast(conn, weeks)
+    conn.close()
+    header = ["department", "site", "configured", "date",
+              "week_start", "status", "demand_units",
+              "demand_revenue_cents", "required_hours",
+              "scheduled_hours", "gap_hours", "avg_rate_cents",
+              "estimated_labor_cost_cents",
+              "labor_pct_of_revenue"]
+    rows = []
+    for dept in out["departments"]:
+        for d in dept["days"]:
+            rows.append([
+                dept["department"], dept["site"] or "all",
+                "yes" if dept["configured"] else "no",
+                d["date"], d["week_start"], d["status"],
+                "" if d["demand_units"] is None
+                else d["demand_units"],
+                "" if d["demand_revenue_cents"] is None
+                else d["demand_revenue_cents"],
+                "" if d["required_hours"] is None
+                else d["required_hours"],
+                d["scheduled_hours"],
+                "" if d["gap_hours"] is None else d["gap_hours"],
+                "" if d["avg_rate_cents"] is None
+                else d["avg_rate_cents"],
+                "" if d["estimated_labor_cost_cents"] is None
+                else d["estimated_labor_cost_cents"],
+                "" if d["labor_pct_of_revenue"] is None
+                else d["labor_pct_of_revenue"],
+            ])
+    return _erp_csv_response(
+        "erp-labor-forecast-%s.csv" % out["forecast_generated_on"],
+        header, rows)
+
+
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 8000)))
