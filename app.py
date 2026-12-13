@@ -100652,7 +100652,7 @@ def _aca_ale(conn, year, employees=None, events=None):
         "ale_status": status, "ale_label": label,
         "coverage": coverage,
         "note": ("Monthly totals are a lower bound when "
-                 "unknown_hours_employees is non-empty: those "
+                 "employees with unknown hours are listed: those "
                  "employees are never assumed part-time. Seasonal-"
                  "worker and other exceptions are not modelled."),
     }
