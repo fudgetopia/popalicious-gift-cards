@@ -9613,6 +9613,518 @@ def init_db():
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_erp_recipes_upc_a"
             " ON erp_recipes(upc_a) WHERE upc_a IS NOT NULL")
         _erp_migrate_barcode_pool(conn)
+    # Tier 1 module 1 (statistical demand forecasting): one row per
+    # flavor x channel x forecast week from an admin-saved snapshot
+    # run. forecast_qty is the base (unadjusted) weekly bags;
+    # seasonal_multiplier records the admin-set seasonal index that
+    # was shown as a labelled adjustment at snapshot time (NULL when
+    # none applied), so accuracy can judge the adjusted figure the
+    # admin actually saw without baking it into the base. Only
+    # flavor-channels with enough data are stored. NOT in
+    # _ERP_RESET_TABLES: planning history survives a wipe, like the
+    # demand settings it sits beside.
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS erp_demand_forecasts ("
+        " id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        " run_at TEXT NOT NULL,"
+        " flavor TEXT NOT NULL,"
+        " channel TEXT NOT NULL,"
+        " week_start TEXT NOT NULL,"
+        " forecast_qty REAL,"
+        " seasonal_multiplier REAL,"
+        " method TEXT NOT NULL,"
+        " data_weeks INTEGER NOT NULL DEFAULT 0,"
+        " created_by TEXT NOT NULL DEFAULT '')")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_erp_demand_forecasts_week"
+        " ON erp_demand_forecasts (week_start, flavor, channel)")
+    # Tier 1 module 2 (sales-tax nexus monitoring): admin-entered
+    # economic-nexus thresholds, one row per state. Starts EMPTY --
+    # no per-state threshold is ever seeded or presented as law; an
+    # admin enters the figure they verified (the UI offers a clearly
+    # labelled common-default prefill they can accept or change).
+    # threshold_cents / txn_threshold are independently nullable (a
+    # state may be monitored on dollars, transactions, or both).
+    # Advisory config only: nothing here calculates tax, files, or
+    # creates nexus register rows. NOT in _ERP_RESET_TABLES and not
+    # in the accounting backup set (that set is erp_acct_* tables;
+    # adding a table would break restoring older snapshots).
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS erp_tax_nexus_thresholds ("
+        " id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        " state TEXT NOT NULL UNIQUE,"
+        " threshold_cents INTEGER,"
+        " txn_threshold INTEGER,"
+        " period_basis TEXT NOT NULL DEFAULT 'calendar_year',"
+        " alert_pct INTEGER NOT NULL DEFAULT 80,"
+        " notes TEXT NOT NULL DEFAULT '',"
+        " created_by TEXT NOT NULL DEFAULT '',"
+        " created_at TEXT NOT NULL,"
+        " updated_by TEXT NOT NULL DEFAULT '',"
+        " updated_at TEXT)")
+    # Tier 1 module 3 (capacity-constrained production scheduling):
+    # scheduling resources (kettles / shifts / lines) are admin-entered
+    # and start EMPTY -- no fake equipment is seeded, and
+    # batches_per_day NULL means capacity not set (never invented).
+    # This sits beside, and does not replace, the equipment register
+    # (erp_prod_equipment, whose per-machine caps drive the production
+    # calendar) and the daily capacity settings: a resource is the
+    # thing a schedule row is booked against, which may be a shift or
+    # a line rather than one machine. Resources survive a reset like
+    # the equipment register; schedule rows point at recipes/orders
+    # that a wipe removes, so erp_prod_schedule IS in
+    # _ERP_RESET_TABLES. Advisory-first: a schedule row plans work, it
+    # never creates a batch, work order, or order by itself.
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS erp_prod_resources ("
+        " id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        " name TEXT NOT NULL,"
+        " kind TEXT NOT NULL DEFAULT 'other',"
+        " batches_per_day INTEGER,"
+        " active INTEGER NOT NULL DEFAULT 1,"
+        " notes TEXT NOT NULL DEFAULT '',"
+        " created_by TEXT NOT NULL DEFAULT '',"
+        " created_at TEXT NOT NULL,"
+        " updated_by TEXT NOT NULL DEFAULT '',"
+        " updated_at TEXT NOT NULL DEFAULT '')")
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS erp_prod_schedule ("
+        " id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        " scheduled_date TEXT NOT NULL,"
+        " resource_id INTEGER,"
+        " recipe_id INTEGER,"
+        " flavor TEXT NOT NULL DEFAULT '',"
+        " batches INTEGER NOT NULL,"
+        " bags_planned REAL,"
+        " source TEXT NOT NULL DEFAULT 'manual',"
+        " source_ref TEXT,"
+        " status TEXT NOT NULL DEFAULT 'planned',"
+        " sequence INTEGER NOT NULL DEFAULT 0,"
+        " notes TEXT NOT NULL DEFAULT '',"
+        " created_by TEXT NOT NULL DEFAULT '',"
+        " created_at TEXT NOT NULL,"
+        " updated_by TEXT NOT NULL DEFAULT '',"
+        " updated_at TEXT NOT NULL DEFAULT '')")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_erp_prod_schedule_day"
+        " ON erp_prod_schedule (scheduled_date, resource_id, sequence)")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_erp_prod_schedule_status"
+        " ON erp_prod_schedule (status, scheduled_date)")
+    # Tier 1 module 4 (multi-location replenishment and allocation):
+    # one par row per (ledger location, inventory item). Starts
+    # EMPTY -- no par is ever seeded or invented. This is deliberately
+    # separate from the two older par-like systems, and neither is
+    # migrated into it: erp_route_stop_pars is keyed by wholesale
+    # account + flavor name and counts bags on a customer's shelf
+    # (shelf stock is not in the stock ledger, so it cannot
+    # generalise to locations/items), and erp_reorder_rules is the
+    # vendor-reorder rule (reorder point + preferred vendor) that
+    # drives low-stock alerts and draft POs. Location pars here drive
+    # transfers BETWEEN locations only. reorder_point NULL = not set
+    # (the plan then triggers below par, and says so); safety_qty is
+    # the floor the location should not drop under. Rows point at
+    # items/locations a wipe removes, so the table IS in
+    # _ERP_RESET_TABLES, like erp_reorder_rules.
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS erp_loc_par_levels ("
+        " id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        " location_id INTEGER NOT NULL,"
+        " item_id INTEGER NOT NULL,"
+        " par_qty REAL NOT NULL,"
+        " safety_qty REAL NOT NULL DEFAULT 0,"
+        " reorder_point REAL,"
+        " active INTEGER NOT NULL DEFAULT 1,"
+        " notes TEXT NOT NULL DEFAULT '',"
+        " created_by TEXT NOT NULL DEFAULT '',"
+        " created_at TEXT NOT NULL,"
+        " updated_by TEXT NOT NULL DEFAULT '',"
+        " updated_at TEXT NOT NULL DEFAULT '',"
+        " UNIQUE(location_id, item_id))")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_erp_loc_par_location"
+        " ON erp_loc_par_levels (location_id)")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_erp_loc_par_item"
+        " ON erp_loc_par_levels (item_id)")
+    # Tier 1 module 5 (S&OP monthly plan): one advisory plan per
+    # calendar month, lines per flavor x channel. Demand/supply bags
+    # and revenue/cost cents are all nullable -- null means not set /
+    # not enough data, never 0, and no price or cost is ever invented
+    # (revenue/cost are admin-entered only). Seeded lines record
+    # their source (forecast / insufficient_data / schedule) so a
+    # seeded figure is never mistaken for a hand-entered one. Plans
+    # are planning history keyed by flavor text only (no FK to rows a
+    # wipe removes), so like demand-forecast snapshots they survive
+    # a reset and are NOT in _ERP_RESET_TABLES. Advisory only: a plan
+    # never creates orders, batches, POs, or journals.
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS erp_sop_plans ("
+        " id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        " plan_month TEXT NOT NULL UNIQUE,"
+        " status TEXT NOT NULL DEFAULT 'draft',"
+        " notes TEXT NOT NULL DEFAULT '',"
+        " seeded_demand INTEGER NOT NULL DEFAULT 0,"
+        " seeded_supply INTEGER NOT NULL DEFAULT 0,"
+        " approved_by TEXT NOT NULL DEFAULT '',"
+        " approved_at TEXT,"
+        " closed_by TEXT NOT NULL DEFAULT '',"
+        " closed_at TEXT,"
+        " created_by TEXT NOT NULL DEFAULT '',"
+        " created_at TEXT NOT NULL,"
+        " updated_by TEXT NOT NULL DEFAULT '',"
+        " updated_at TEXT NOT NULL DEFAULT '')")
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS erp_sop_plan_lines ("
+        " id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        " plan_id INTEGER NOT NULL,"
+        " flavor TEXT NOT NULL,"
+        " flavor_key TEXT NOT NULL,"
+        " channel TEXT NOT NULL DEFAULT 'total',"
+        " demand_bags REAL,"
+        " supply_bags REAL,"
+        " demand_source TEXT NOT NULL DEFAULT 'manual',"
+        " supply_source TEXT NOT NULL DEFAULT 'manual',"
+        " supply_unknown_rows INTEGER NOT NULL DEFAULT 0,"
+        " revenue_cents INTEGER,"
+        " cost_cents INTEGER,"
+        " notes TEXT NOT NULL DEFAULT '',"
+        " created_by TEXT NOT NULL DEFAULT '',"
+        " created_at TEXT NOT NULL,"
+        " updated_by TEXT NOT NULL DEFAULT '',"
+        " updated_at TEXT NOT NULL DEFAULT '',"
+        " UNIQUE(plan_id, flavor_key, channel))")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_erp_sop_plan_lines_plan"
+        " ON erp_sop_plan_lines (plan_id, flavor_key, channel)")
+    # Tier 1 module 6 (order promising / ATP): allocation holds --
+    # bags explicitly promised by an admin (orders.write) for a
+    # customer/account label and/or a wholesale order, before or
+    # beside an open order. An active, unexpired hold subtracts
+    # from available-to-promise; released/fulfilled holds and
+    # expired active holds do not (expired rows are flagged in the
+    # list, never auto-deleted). Creating a hold is the explicit
+    # confirm action -- the promise-check endpoint writes nothing.
+    # Holds point at wholesale orders a wipe removes and reserve
+    # against stock a wipe removes, so the table IS in
+    # _ERP_RESET_TABLES, like erp_prod_schedule.
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS erp_atp_holds ("
+        " id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        " flavor TEXT NOT NULL,"
+        " flavor_key TEXT NOT NULL,"
+        " qty_bags REAL NOT NULL,"
+        " wholesale_order_id INTEGER,"
+        " customer_label TEXT NOT NULL DEFAULT '',"
+        " promised_date TEXT NOT NULL,"
+        " status TEXT NOT NULL DEFAULT 'active',"
+        " expires_at TEXT,"
+        " notes TEXT NOT NULL DEFAULT '',"
+        " created_by TEXT NOT NULL DEFAULT '',"
+        " created_at TEXT NOT NULL,"
+        " updated_by TEXT NOT NULL DEFAULT '',"
+        " updated_at TEXT NOT NULL DEFAULT '')")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_erp_atp_holds_flavor"
+        " ON erp_atp_holds (flavor_key, status, promised_date)")
+    # Tier 1 module 7 (trade promotion + deduction management):
+    # trade promos are admin planning records for wholesale
+    # promotions (account_id NULL = all wholesale accounts, flavor
+    # NULL = all flavors); expected lift/cost and the entered
+    # actual cost are admin-typed only, never estimated. Deductions
+    # are the register of amounts wholesale customers deducted
+    # (slotting, promo allowance, shortage, damage, pricing) --
+    # accounting-adjacent money records. Accepting a deduction
+    # records the decision ONLY: it never posts a journal or a
+    # credit note (credit_note_id is a link an admin records after
+    # using the existing credit-note flow). Both tables survive a
+    # reset (asserted below): invoices/credit notes survive a wipe,
+    # so the deduction register that explains them must too, and
+    # promos are planning history like S&OP plans. A wipe may leave
+    # account_id pointing at a removed wholesale account; reads
+    # show the name as unknown rather than inventing one.
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS erp_trade_promos ("
+        " id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        " name TEXT NOT NULL,"
+        " account_id INTEGER,"
+        " flavor TEXT,"
+        " flavor_key TEXT,"
+        " start_date TEXT NOT NULL,"
+        " end_date TEXT NOT NULL,"
+        " mechanic TEXT NOT NULL DEFAULT 'other',"
+        " expected_lift_pct REAL,"
+        " expected_cost_cents INTEGER,"
+        " actual_cost_cents INTEGER,"
+        " status TEXT NOT NULL DEFAULT 'planned',"
+        " notes TEXT NOT NULL DEFAULT '',"
+        " created_by TEXT NOT NULL DEFAULT '',"
+        " created_at TEXT NOT NULL,"
+        " updated_by TEXT NOT NULL DEFAULT '',"
+        " updated_at TEXT NOT NULL DEFAULT '')")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_erp_trade_promos_window"
+        " ON erp_trade_promos (start_date, end_date, status)")
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS erp_deductions ("
+        " id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        " account_id INTEGER NOT NULL,"
+        " invoice_id INTEGER,"
+        " trade_promo_id INTEGER,"
+        " amount_cents INTEGER NOT NULL,"
+        " reason_code TEXT NOT NULL DEFAULT 'other',"
+        " status TEXT NOT NULL DEFAULT 'open',"
+        " deduction_date TEXT NOT NULL,"
+        " resolved_date TEXT,"
+        " credit_note_id INTEGER,"
+        " notes TEXT NOT NULL DEFAULT '',"
+        " created_by TEXT NOT NULL DEFAULT '',"
+        " created_at TEXT NOT NULL,"
+        " updated_by TEXT NOT NULL DEFAULT '',"
+        " updated_at TEXT NOT NULL DEFAULT '')")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_erp_deductions_status"
+        " ON erp_deductions (status, deduction_date, account_id)")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_erp_deductions_promo"
+        " ON erp_deductions (trade_promo_id, status)")
+    # Tier 1 module 8 (recipe PLM): recipe change log + NPI
+    # pipeline. Changes point at recipes a wipe removes, so
+    # erp_recipe_changes is in _ERP_RESET_TABLES; NPI items are
+    # planning history and survive a wipe (asserted below), with
+    # recipe_id possibly orphaned. source marks manual entries vs
+    # the auto-logged recipe-edit / label-settings hooks.
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS erp_recipe_changes ("
+        " id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        " recipe_id INTEGER NOT NULL,"
+        " change_type TEXT NOT NULL DEFAULT 'recipe',"
+        " summary TEXT NOT NULL,"
+        " detail TEXT NOT NULL DEFAULT '',"
+        " status TEXT NOT NULL DEFAULT 'draft',"
+        " requested_by TEXT NOT NULL DEFAULT '',"
+        " reviewed_by TEXT,"
+        " decided_at TEXT,"
+        " effective_date TEXT,"
+        " source TEXT NOT NULL DEFAULT 'manual',"
+        " recipe_version INTEGER,"
+        " created_by TEXT NOT NULL DEFAULT '',"
+        " created_at TEXT NOT NULL,"
+        " updated_by TEXT NOT NULL DEFAULT '',"
+        " updated_at TEXT NOT NULL DEFAULT '')")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_erp_recipe_changes_recipe"
+        " ON erp_recipe_changes (recipe_id, change_type, status)")
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS erp_npi_items ("
+        " id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        " name TEXT NOT NULL,"
+        " flavor TEXT,"
+        " stage TEXT NOT NULL DEFAULT 'idea',"
+        " target_date TEXT,"
+        " owner TEXT,"
+        " recipe_id INTEGER,"
+        " notes TEXT NOT NULL DEFAULT '',"
+        " stage_changed_at TEXT,"
+        " created_by TEXT NOT NULL DEFAULT '',"
+        " created_at TEXT NOT NULL,"
+        " updated_by TEXT NOT NULL DEFAULT '',"
+        " updated_at TEXT NOT NULL DEFAULT '')")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_erp_npi_items_stage"
+        " ON erp_npi_items (stage, target_date)")
+    # Tier 1 module 9 (warehouse depth): bin/slot assignments, pick
+    # waves, pick productivity. Bins themselves already exist
+    # (erp_inventory_bins, Wave 4 WMS) -- this module EXTENDS that
+    # table with zone/capacity/notes instead of creating a parallel
+    # erp_wh_bins, so bin stock computed from the ledger bin_code
+    # keeps one home. erp_item_bins is slot assignment ONLY: it
+    # records where an item belongs, never how many are there --
+    # quantities stay in erp_stock_ledger. Pick waves batch several
+    # wholesale orders into one picking pass; confirming a pick
+    # records qty/picker/time and posts NO stock movement (existing
+    # pick lists behave the same, and shipment via the Order hub
+    # fulfillment flow does not decrement the ledger today either --
+    # finished-goods stock leaves through adjustments/transfers/
+    # production consumption), so waves can never double-decrement.
+    _bincols = [r["name"] for r in conn.execute(
+        "PRAGMA table_info(erp_inventory_bins)").fetchall()]
+    for _col, _ddl in (("zone", "TEXT"),
+                       ("capacity", "REAL"),
+                       ("notes", "TEXT NOT NULL DEFAULT ''")):
+        if _bincols and _col not in _bincols:
+            conn.execute("ALTER TABLE erp_inventory_bins ADD COLUMN %s %s"
+                         % (_col, _ddl))
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS erp_item_bins ("
+        " id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        " item_id INTEGER NOT NULL,"
+        " bin_id INTEGER NOT NULL,"
+        " is_primary INTEGER NOT NULL DEFAULT 0,"
+        " created_by TEXT NOT NULL DEFAULT '',"
+        " created_at TEXT NOT NULL,"
+        " updated_by TEXT NOT NULL DEFAULT '',"
+        " updated_at TEXT NOT NULL DEFAULT '',"
+        " UNIQUE(item_id, bin_id))")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_erp_item_bins_bin"
+        " ON erp_item_bins (bin_id)")
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS erp_pick_waves ("
+        " id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        " wave_date TEXT NOT NULL,"
+        " location_id INTEGER NOT NULL,"
+        " status TEXT NOT NULL DEFAULT 'draft',"
+        " notes TEXT NOT NULL DEFAULT '',"
+        " created_by TEXT NOT NULL DEFAULT '',"
+        " created_at TEXT NOT NULL,"
+        " released_at TEXT,"
+        " completed_at TEXT,"
+        " updated_by TEXT NOT NULL DEFAULT '',"
+        " updated_at TEXT NOT NULL DEFAULT '')")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_erp_pick_waves_status"
+        " ON erp_pick_waves (status, wave_date)")
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS erp_pick_wave_lines ("
+        " id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        " wave_id INTEGER NOT NULL,"
+        " wholesale_order_id INTEGER,"
+        " item_id INTEGER,"
+        " flavor_name TEXT NOT NULL DEFAULT '',"
+        " qty_needed REAL NOT NULL,"
+        " qty_picked REAL,"
+        " bin_id INTEGER,"
+        " picker TEXT,"
+        " picked_at TEXT,"
+        " status TEXT NOT NULL DEFAULT 'pending',"
+        " created_by TEXT NOT NULL DEFAULT '',"
+        " created_at TEXT NOT NULL,"
+        " updated_by TEXT NOT NULL DEFAULT '',"
+        " updated_at TEXT NOT NULL DEFAULT '')")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_erp_pick_wave_lines_wave"
+        " ON erp_pick_wave_lines (wave_id, status)")
+    # Tier 1 module 10 (transportation management): one row per
+    # freight shipment -- what the carrier actually charged us
+    # (cost_cents, required) vs what the customer paid for shipping
+    # (charged_cents, NULL = unknown, never assumed 0). Rows are
+    # admin-entered or auto-captured when a Shippo label purchase
+    # succeeds (the rate Shippo returned; see
+    # _erp_freight_record_shippo). order_ref_type/id link to the
+    # online order / wholesale order / PO the shipment belongs to,
+    # or 'manual' with no link. bags is the bag count when known
+    # (entered, or the Shippo label's bag count) so cost-per-bag
+    # never has to guess; when bags is NULL the summary derives it
+    # from a linked order or reports it unknown. PO freight_cents
+    # (landed cost) stays on the PO -- an inbound freight row here
+    # is the carrier bill record, it does not rewrite PO costing.
+    # Joins the wipe list (order data, like delivery routes).
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS erp_freight_shipments ("
+        " id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        " ship_date TEXT NOT NULL,"
+        " carrier TEXT NOT NULL,"
+        " service TEXT,"
+        " tracking_number TEXT,"
+        " direction TEXT NOT NULL DEFAULT 'outbound',"
+        " order_ref_type TEXT NOT NULL DEFAULT 'manual',"
+        " order_ref_id INTEGER,"
+        " dest_state TEXT,"
+        " dest_zip TEXT,"
+        " weight_oz REAL,"
+        " bags REAL,"
+        " cost_cents INTEGER NOT NULL,"
+        " charged_cents INTEGER,"
+        " notes TEXT NOT NULL DEFAULT '',"
+        " created_by TEXT NOT NULL DEFAULT '',"
+        " created_at TEXT NOT NULL,"
+        " updated_by TEXT NOT NULL DEFAULT '',"
+        " updated_at TEXT NOT NULL DEFAULT '')")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_erp_freight_ship_date"
+        " ON erp_freight_shipments (ship_date, direction)")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_erp_freight_tracking"
+        " ON erp_freight_shipments (tracking_number)")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_erp_freight_ref"
+        " ON erp_freight_shipments (order_ref_type, order_ref_id)")
+    # Tier 1 module 11 (workforce scheduling optimization):
+    # demand-based staffing targets from the module 1 statistical
+    # forecast, availability windows, conflict-checked suggested
+    # schedules, and an admin-only labor-cost estimate. The config
+    # is a single row (id = 1) and starts ABSENT: no productivity
+    # number is ever seeded -- bags/sales per labor hour stay NULL
+    # until an admin sets them, and targets then honestly report
+    # themselves unavailable. overtime_weekly_hours defaults to 40
+    # (labelled a default in the API/UI/SOP, like the Stores OT
+    # thresholds); overtime_multiplier NULL means no premium is
+    # configured, so labor cost is straight-time and says so.
+    # Availability is per employee per weekday (0=Monday..6=Sunday,
+    # the store-shift convention); available = 0 marks an
+    # unavailable window. Config + availability are people/admin
+    # records like the other HR tables, so they survive a reset
+    # (asserted below). Confirmed suggestions write into the
+    # existing dated rota (erp_store_rota_shifts) when a store is
+    # known; erp_published_shifts holds confirmed shifts with no
+    # store (warehouse/corporate/production), because the rota
+    # requires a store_id. Published shifts are schedule plans
+    # like the rota and may point at a store a wipe removes, so
+    # erp_published_shifts IS in _ERP_RESET_TABLES. Nothing here
+    # creates a payrun or posts payroll: a published shift is a
+    # plan, and labor cost is an estimate from the employee's
+    # recorded hourly rate only (NULL rate = cost unknown).
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS erp_staffing_config ("
+        " id INTEGER PRIMARY KEY CHECK (id = 1),"
+        " bags_per_labor_hour REAL,"
+        " sales_cents_per_labor_hour INTEGER,"
+        " min_staff_per_shift INTEGER,"
+        " overtime_weekly_hours REAL NOT NULL DEFAULT 40,"
+        " overtime_multiplier REAL,"
+        " notes TEXT NOT NULL DEFAULT '',"
+        " created_by TEXT NOT NULL DEFAULT '',"
+        " created_at TEXT NOT NULL DEFAULT '',"
+        " updated_by TEXT NOT NULL DEFAULT '',"
+        " updated_at TEXT NOT NULL DEFAULT '')")
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS erp_employee_availability ("
+        " id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        " employee_id INTEGER NOT NULL,"
+        " weekday INTEGER NOT NULL,"
+        " start_time TEXT NOT NULL,"
+        " end_time TEXT NOT NULL,"
+        " available INTEGER NOT NULL DEFAULT 1,"
+        " notes TEXT NOT NULL DEFAULT '',"
+        " created_by TEXT NOT NULL DEFAULT '',"
+        " created_at TEXT NOT NULL,"
+        " updated_by TEXT NOT NULL DEFAULT '',"
+        " updated_at TEXT NOT NULL DEFAULT '',"
+        " UNIQUE(employee_id, weekday, start_time))")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_erp_emp_availability_emp"
+        " ON erp_employee_availability (employee_id, weekday)")
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS erp_published_shifts ("
+        " id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        " employee_id INTEGER NOT NULL,"
+        " store_id INTEGER,"
+        " shift_date TEXT NOT NULL,"
+        " start_time TEXT NOT NULL,"
+        " end_time TEXT NOT NULL,"
+        " role TEXT NOT NULL DEFAULT '',"
+        " location TEXT NOT NULL DEFAULT '',"
+        " source TEXT NOT NULL DEFAULT 'suggested',"
+        " status TEXT NOT NULL DEFAULT 'published',"
+        " notes TEXT NOT NULL DEFAULT '',"
+        " created_by TEXT NOT NULL DEFAULT '',"
+        " created_at TEXT NOT NULL,"
+        " updated_by TEXT NOT NULL DEFAULT '',"
+        " updated_at TEXT NOT NULL DEFAULT '')")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_erp_published_shifts_date"
+        " ON erp_published_shifts (shift_date, employee_id)")
     conn.commit()
     conn.close()
 
@@ -10353,6 +10865,11 @@ def fulfill_order(session, meta):
          campaign_key or None, now),
     )
     order_id = cur.lastrowid
+    # Tier 1 module 10: link the auto-captured Shippo freight row to
+    # this order. Charged stays unknown: the shipping the customer
+    # paid is not stored on the orders row or in session metadata.
+    _erp_freight_link_shippo(conn, tracking_number, "online_order",
+                             order_id)
     # Loyalty: mark a redeemed reward code as used (single use).
     if rcode:
         conn.execute(
@@ -10837,6 +11354,8 @@ def _create_shippo_label_detailed(address_to, total_qty, order_ref=""):
         rates = data.get("rates") or []
         best_rate_id = None
         best_cents = None
+        best_carrier = ""
+        best_service = ""
         for r in rates:
             provider = (r.get("provider") or "").lower()
             if provider not in {"usps", "ups", "fedex"}:
@@ -10848,6 +11367,12 @@ def _create_shippo_label_detailed(address_to, total_qty, order_ref=""):
             if best_cents is None or cents < best_cents:
                 best_cents = cents
                 best_rate_id = r.get("object_id")
+                # Tier 1 module 10: keep the winning rate's carrier /
+                # service so the freight register can record what was
+                # actually bought, not just what it cost.
+                best_carrier = (r.get("provider") or "").strip()
+                best_service = ((r.get("servicelevel") or {})
+                                .get("name") or "").strip()
         if not best_rate_id:
             msg = "Shippo returned no purchasable rates"
             reason = _shippo_messages(data)
@@ -10886,6 +11411,18 @@ def _create_shippo_label_detailed(address_to, total_qty, order_ref=""):
             print(f"[shippo] transaction not successful for order {order_ref}: "
                   f"{tdata.get('messages')}", flush=True)
             return None, None, None, msg[:200]
+        # Tier 1 module 10: auto-capture the freight cost Shippo just
+        # charged us. best_cents is the purchased rate's amount (the
+        # only cost Shippo returns); when it is missing nothing is
+        # recorded -- a cost is never invented. The helper never
+        # raises and dedupes on tracking number; callers link the
+        # row to their order by tracking number afterwards
+        # (_erp_freight_link_shippo). Charged-to-customer stays NULL
+        # (unknown) unless a caller knows it.
+        _erp_freight_record_shippo(
+            address_to, total_qty, order_ref, best_carrier,
+            best_service, tdata.get("tracking_number"), best_cents,
+            weight_oz)
         return tdata.get("label_url"), tdata.get("tracking_number"), best_cents, ""
     except Exception as e:
         msg = "Shippo label creation failed: %s" % (e,)
@@ -12396,6 +12933,9 @@ def paypal_capture_order():
          row["campaign_key"], now),
     )
     new_order_id = cur.lastrowid
+    # Tier 1 module 10: link the auto-captured Shippo freight row.
+    _erp_freight_link_shippo(conn, tracking_number, "online_order",
+                             new_order_id)
     # Loyalty: mark a redeemed reward code as used (single use).
     rcode = prcode
     if rcode:
@@ -15939,6 +16479,9 @@ def admin_order_create_label(order_id):
         "UPDATE orders SET shippo_label_url = ?, shippo_tracking_number = ?,"
         " shippo_label_created_at = ?, shippo_label_error = '' WHERE id = ?",
         (label_url, tracking_number or "", now, r["id"]))
+    # Tier 1 module 10: link the auto-captured Shippo freight row.
+    _erp_freight_link_shippo(conn, tracking_number, "online_order",
+                             r["id"])
     conn.commit()
     conn.close()
     return jsonify(ok=True, label_url=label_url,
@@ -72587,6 +73130,11 @@ def fundraiser_order_confirm():
              json.dumps(items), subtotal, donation, roundup, ship_cents, total,
              pi_id, label_url or "", tracking_number or "", label_created_at, now),
         )
+        # Tier 1 module 10: fundraiser orders have no freight ref
+        # type, so the row stays manual; the shipping the buyer paid
+        # (ship_cents, part of the charged total) is known here.
+        _erp_freight_link_shippo(conn, tracking_number, "manual", None,
+                                 charged_cents=ship_cents)
     except RuntimeError:
         conn.close()
         return jsonify(error="could not record the order"), 500
@@ -73021,6 +73569,9 @@ def _record_subscription_renewal_payment(conn, sub, renewal, items, amount, orde
          label_url or "", tracking_number or "", label_created_at,
          "" if label_url else (label_error or ""), now))
     order_id = cur.lastrowid
+    # Tier 1 module 10: link the auto-captured Shippo freight row.
+    _erp_freight_link_shippo(conn, tracking_number, "online_order",
+                             order_id)
     # Advance the billing cycle from the later of the old billing date / today.
     days = SUB_FREQUENCIES.get(sub["frequency"], {}).get("days", 30)
     try:
@@ -75120,9 +75671,19 @@ def erp_delete_location(location_id):
     # location shows as "?" afterwards).
     conn.execute("DELETE FROM erp_cycle_counts WHERE location_id = ?",
                  (location_id,))
+    # Tier 1 module 9: slot assignments go with the location's bins;
+    # pick waves stay, like pick lists (location shows as "?").
+    conn.execute(
+        "DELETE FROM erp_item_bins WHERE bin_id IN"
+        " (SELECT id FROM erp_inventory_bins WHERE location_id = ?)",
+        (location_id,))
     conn.execute("DELETE FROM erp_inventory_bins WHERE location_id = ?",
                  (location_id,))
     conn.execute("DELETE FROM erp_reorder_rules WHERE location_id = ?",
+                 (location_id,))
+    # Tier 1 module 4: a deleted location takes its par levels with
+    # it, like its reorder rules.
+    conn.execute("DELETE FROM erp_loc_par_levels WHERE location_id = ?",
                  (location_id,))
     conn.execute("DELETE FROM erp_stock_ledger WHERE location_id = ?",
                  (location_id,))
@@ -76445,6 +77006,20 @@ _WMS_PICK_STATUSES = ("open", "picking", "picked", "packed", "shipped")
 _WMS_CYCLE_STATUSES = ("open", "counted", "adjusted")
 
 
+def _erp_bin_capacity(value):
+    """(capacity, error): NULL when blank (not recorded -- never a
+    default), else a non-negative number."""
+    if value in (None, ""):
+        return None, None
+    try:
+        capacity = float(value)
+    except (TypeError, ValueError):
+        return None, "capacity must be a number"
+    if capacity < 0:
+        return None, "capacity cannot be negative"
+    return capacity, None
+
+
 def _erp_get_bin(conn, bin_id):
     try:
         bin_id = int(bin_id)
@@ -76502,6 +77077,20 @@ def _erp_bin_dict(conn, b):
     d["stock"] = _erp_bin_stock(conn, b)
     d["total_on_hand"] = sum(s["on_hand"] for s in d["stock"])
     d["item_count"] = len(d["stock"])
+    # Tier 1 module 9: slot assignments for this bin (where items
+    # belong -- not a stock count; stock above is ledger-derived).
+    try:
+        d["assigned_items"] = [
+            {"assignment_id": r["id"], "item_id": r["item_id"],
+             "sku": r["sku"], "name": r["name"],
+             "is_primary": bool(r["is_primary"])}
+            for r in conn.execute(
+                "SELECT ib.id, ib.item_id, ib.is_primary, i.sku, i.name"
+                " FROM erp_item_bins ib JOIN erp_items i"
+                " ON i.id = ib.item_id WHERE ib.bin_id = ?"
+                " ORDER BY ib.is_primary DESC, i.name", (b["id"],)).fetchall()]
+    except Exception:
+        d["assigned_items"] = []
     return d
 
 
@@ -76667,11 +77256,21 @@ def erp_create_bin():
                     (loc["id"], code)).fetchone():
         conn.close()
         return jsonify(error="a bin with that code already exists at this location"), 400
+    capacity, cap_err = _erp_bin_capacity(data.get("capacity"))
+    if cap_err:
+        conn.close()
+        return jsonify(error=cap_err), 400
     now = datetime.now(timezone.utc).isoformat()
     cur = conn.execute(
         "INSERT INTO erp_inventory_bins (location_id, code, description,"
-        " active, created_by, created_at) VALUES (?, ?, ?, 1, ?, ?)",
-        (loc["id"], code, (data.get("description") or "").strip(), actor, now))
+        " zone, capacity, notes, active, created_by, created_at)"
+        " VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)",
+        (loc["id"], code, (data.get("description") or "").strip(),
+         (data.get("zone") or "").strip() or None, capacity,
+         (data.get("notes") or "").strip(), actor, now))
+    _erp_staff_audit(conn, actor, "warehouse.bin_created", "bin",
+                     cur.lastrowid,
+                     "Bin %s created at %s" % (code, loc["code"]))
     b = conn.execute("SELECT * FROM erp_inventory_bins WHERE id = ?",
                      (cur.lastrowid,)).fetchone()
     conn.commit()
@@ -76694,6 +77293,16 @@ def erp_update_bin(bin_id):
     fields = {}
     if "description" in data:
         fields["description"] = (data.get("description") or "").strip()
+    if "zone" in data:
+        fields["zone"] = (data.get("zone") or "").strip() or None
+    if "capacity" in data:
+        capacity, cap_err = _erp_bin_capacity(data.get("capacity"))
+        if cap_err:
+            conn.close()
+            return jsonify(error=cap_err), 400
+        fields["capacity"] = capacity
+    if "notes" in data:
+        fields["notes"] = (data.get("notes") or "").strip()
     if "active" in data:
         fields["active"] = 1 if data.get("active") else 0
     if fields:
@@ -76702,6 +77311,9 @@ def erp_update_bin(bin_id):
         sets = ", ".join("%s = ?" % k for k in fields)
         conn.execute("UPDATE erp_inventory_bins SET %s WHERE id = %s" % (sets, "?"),
                      list(fields.values()) + [bin_id])
+        _erp_staff_audit(conn, actor, "warehouse.bin_updated", "bin",
+                         bin_id, "Bin %s updated (%s)"
+                         % (b["code"], ", ".join(sorted(fields))))
         conn.commit()
     b = conn.execute("SELECT * FROM erp_inventory_bins WHERE id = ?",
                      (bin_id,)).fetchone()
@@ -76745,7 +77357,20 @@ def erp_delete_bin(bin_id):
         conn.close()
         return jsonify(error="bin %s has an open cycle count -- apply or delete"
                        " the count first" % b["code"]), 409
+    open_wave = conn.execute(
+        "SELECT 1 FROM erp_pick_wave_lines l"
+        " JOIN erp_pick_waves w ON w.id = l.wave_id"
+        " WHERE l.bin_id = ? AND w.status NOT IN ('completed', 'cancelled')"
+        " LIMIT 1", (bin_id,)).fetchone()
+    if open_wave:
+        conn.close()
+        return jsonify(error="bin %s is suggested on an open pick wave --"
+                       " finish or cancel the wave first" % b["code"]), 409
+    # Slot assignments are planning rows for this bin; they go with it.
+    conn.execute("DELETE FROM erp_item_bins WHERE bin_id = ?", (bin_id,))
     conn.execute("DELETE FROM erp_inventory_bins WHERE id = ?", (bin_id,))
+    _erp_staff_audit(conn, actor, "warehouse.bin_deleted", "bin", bin_id,
+                     "Bin %s deleted" % b["code"])
     _erp_tombstone(conn, "bin", "%s:%s" % (b["location_id"], b["code"]), actor)
     conn.commit()
     conn.close()
@@ -77376,6 +78001,703 @@ def erp_delete_cycle_count(count_id):
     conn.commit()
     conn.close()
     return jsonify(ok=True)
+
+
+# ---------- Tier 1 module 9: warehouse depth (slotting, pick ----------
+# waves, pick productivity). Bins/pick lists/cycle counts already
+# exist above (Wave 4 WMS); this adds what they lacked: item->bin
+# slot assignments (with a primary slot per item per location),
+# multi-order pick waves generated from open wholesale orders, and
+# per-picker productivity. Gating: reads inventory.read (the
+# Warehouse panel gate); bin CRUD and item-bin assignment admin-only
+# (bin CRUD already was; item edit is admin-only, so slotting --
+# master data about an item -- matches it); wave create/generate/
+# manual lines/lifecycle admin-only (an explicit admin action, like
+# releasing work); pick confirmation inventory.adjust, exactly like
+# pick-list picking. Confirming a wave pick posts NO stock movement
+# and mirrors nothing onto the wholesale order: it is a picking
+# record only. Stock quantities stay in erp_stock_ledger; shipment
+# through the Order hub does not decrement the ledger today (see
+# _erp_set_fulfillment), so a wave can never double-decrement.
+_ERP_WAVE_STATUSES = ("draft", "released", "picking", "completed",
+                      "cancelled")
+_ERP_WAVE_TRANSITIONS = {
+    "draft": ("released", "cancelled"),
+    "released": ("picking", "cancelled"),
+    "picking": ("completed", "cancelled"),
+    "completed": (),
+    "cancelled": (),
+}
+_ERP_WAVE_NOTE = (
+    "Slot assignments say where an item belongs, not how many are "
+    "there -- quantities stay in the stock ledger. Confirming a "
+    "wave pick records what was picked, by whom, and when; it does "
+    "not move stock. Ship orders through the Order hub as before.")
+
+
+def _erp_item_bin_dict(conn, row):
+    d = dict(row)
+    d["is_primary"] = bool(row["is_primary"])
+    item = _erp_get_item(conn, row["item_id"])
+    d["sku"] = item["sku"] if item else ""
+    d["item_name"] = item["name"] if item else ""
+    b = _erp_get_bin(conn, row["bin_id"])
+    d["bin_code"] = b["code"] if b else ""
+    d["location_id"] = b["location_id"] if b else None
+    loc = (conn.execute("SELECT code FROM erp_locations WHERE id = ?",
+                        (b["location_id"],)).fetchone() if b else None)
+    d["location_code"] = loc["code"] if loc else "?"
+    return d
+
+
+def _erp_primary_bin_id(conn, item_id, location_id):
+    """The item's primary slot at this location, or None (no
+    suggestion is invented when no primary slot is assigned)."""
+    if not item_id:
+        return None
+    row = conn.execute(
+        "SELECT ib.bin_id FROM erp_item_bins ib"
+        " JOIN erp_inventory_bins b ON b.id = ib.bin_id"
+        " WHERE ib.item_id = ? AND ib.is_primary = 1"
+        " AND b.location_id = ? AND b.active = 1 ORDER BY ib.id LIMIT 1",
+        (item_id, location_id)).fetchone()
+    return row["bin_id"] if row else None
+
+
+def _erp_set_primary_bin(conn, item_id, bin_row, assignment_id, actor, now):
+    """One primary slot per item per location: clear the item's other
+    primaries at this bin's location, then flag this assignment."""
+    conn.execute(
+        "UPDATE erp_item_bins SET is_primary = 0, updated_by = ?,"
+        " updated_at = ? WHERE item_id = ? AND id != ? AND bin_id IN"
+        " (SELECT id FROM erp_inventory_bins WHERE location_id = ?)",
+        (actor, now, item_id, assignment_id, bin_row["location_id"]))
+    conn.execute(
+        "UPDATE erp_item_bins SET is_primary = 1, updated_by = ?,"
+        " updated_at = ? WHERE id = ?", (actor, now, assignment_id))
+
+
+@app.get("/api/erp/item-bins")
+def erp_list_item_bins():
+    actor, err = _erp_check_perm("inventory.read")
+    if err:
+        return err
+    conn = db()
+    clauses, params = [], []
+    for arg, col in (("item_id", "item_id"), ("bin_id", "bin_id")):
+        val = (request.args.get(arg) or "").strip()
+        if val:
+            try:
+                params.append(int(val))
+            except ValueError:
+                conn.close()
+                return jsonify(error="%s must be a number" % arg), 400
+            clauses.append(col + " = ?")
+    query = "SELECT * FROM erp_item_bins"
+    if clauses:
+        query += " WHERE " + " AND ".join(clauses)
+    query += " ORDER BY item_id, is_primary DESC, id"
+    rows = conn.execute(query, params).fetchall()
+    out = [_erp_item_bin_dict(conn, r) for r in rows]
+    conn.close()
+    return jsonify(item_bins=out, note=_ERP_WAVE_NOTE)
+
+
+@app.post("/api/erp/item-bins")
+def erp_assign_item_bin():
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    conn = db()
+    item = _erp_get_item(conn, data.get("item_id"))
+    if not item or not item["active"]:
+        conn.close()
+        return jsonify(error="valid item_id is required"), 400
+    b = _erp_get_bin(conn, data.get("bin_id"))
+    if not b:
+        conn.close()
+        return jsonify(error="valid bin_id is required"), 400
+    if not b["active"]:
+        conn.close()
+        return jsonify(error="bin %s is inactive" % b["code"]), 400
+    if conn.execute("SELECT id FROM erp_item_bins"
+                    " WHERE item_id = ? AND bin_id = ?",
+                    (item["id"], b["id"])).fetchone():
+        conn.close()
+        return jsonify(error="%s is already assigned to bin %s"
+                       % (item["sku"], b["code"])), 409
+    now = datetime.now(timezone.utc).isoformat()
+    cur = conn.execute(
+        "INSERT INTO erp_item_bins (item_id, bin_id, is_primary,"
+        " created_by, created_at) VALUES (?, ?, 0, ?, ?)",
+        (item["id"], b["id"], actor, now))
+    if data.get("is_primary"):
+        _erp_set_primary_bin(conn, item["id"], b, cur.lastrowid, actor, now)
+    _erp_staff_audit(conn, actor, "warehouse.item_bin_assigned",
+                     "item_bin", cur.lastrowid,
+                     "%s assigned to bin %s%s"
+                     % (item["sku"], b["code"],
+                        " (primary)" if data.get("is_primary") else ""))
+    row = conn.execute("SELECT * FROM erp_item_bins WHERE id = ?",
+                       (cur.lastrowid,)).fetchone()
+    conn.commit()
+    out = _erp_item_bin_dict(conn, row)
+    conn.close()
+    return jsonify(item_bin=out), 201
+
+
+@app.put("/api/erp/item-bins/<int:assignment_id>")
+def erp_update_item_bin(assignment_id):
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    conn = db()
+    row = conn.execute("SELECT * FROM erp_item_bins WHERE id = ?",
+                       (assignment_id,)).fetchone()
+    if not row:
+        conn.close()
+        return jsonify(error="assignment not found"), 404
+    if "is_primary" in data:
+        now = datetime.now(timezone.utc).isoformat()
+        if data.get("is_primary"):
+            b = _erp_get_bin(conn, row["bin_id"])
+            if not b:
+                conn.close()
+                return jsonify(error="bin not found"), 404
+            _erp_set_primary_bin(conn, row["item_id"], b, assignment_id,
+                                 actor, now)
+        else:
+            conn.execute(
+                "UPDATE erp_item_bins SET is_primary = 0, updated_by = ?,"
+                " updated_at = ? WHERE id = ?", (actor, now, assignment_id))
+        _erp_staff_audit(conn, actor, "warehouse.item_bin_primary",
+                         "item_bin", assignment_id,
+                         "Assignment #%d primary=%s"
+                         % (assignment_id, bool(data.get("is_primary"))))
+        conn.commit()
+    row = conn.execute("SELECT * FROM erp_item_bins WHERE id = ?",
+                       (assignment_id,)).fetchone()
+    out = _erp_item_bin_dict(conn, row)
+    conn.close()
+    return jsonify(item_bin=out)
+
+
+@app.delete("/api/erp/item-bins/<int:assignment_id>")
+def erp_unassign_item_bin(assignment_id):
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    conn = db()
+    row = conn.execute("SELECT * FROM erp_item_bins WHERE id = ?",
+                       (assignment_id,)).fetchone()
+    if not row:
+        conn.close()
+        return jsonify(error="assignment not found"), 404
+    out = _erp_item_bin_dict(conn, row)
+    conn.execute("DELETE FROM erp_item_bins WHERE id = ?", (assignment_id,))
+    _erp_staff_audit(conn, actor, "warehouse.item_bin_unassigned",
+                     "item_bin", assignment_id,
+                     "%s unassigned from bin %s"
+                     % (out["sku"], out["bin_code"]))
+    conn.commit()
+    conn.close()
+    return jsonify(ok=True)
+
+
+def _erp_wave_line_dict(conn, li):
+    d = dict(li)
+    item = _erp_get_item(conn, li["item_id"]) if li["item_id"] else None
+    d["sku"] = item["sku"] if item else ""
+    d["item_name"] = item["name"] if item else (li["flavor_name"] or "")
+    b = _erp_get_bin(conn, li["bin_id"]) if li["bin_id"] else None
+    d["bin_code"] = b["code"] if b else ""
+    d["order_number"] = ""
+    if li["wholesale_order_id"]:
+        o = conn.execute(
+            "SELECT order_number FROM erp_wholesale_orders WHERE id = ?",
+            (li["wholesale_order_id"],)).fetchone()
+        d["order_number"] = o["order_number"] if o else ""
+    return d
+
+
+def _erp_wave_dict(conn, w, with_lines=True):
+    d = dict(w)
+    loc = conn.execute("SELECT code, name FROM erp_locations WHERE id = ?",
+                       (w["location_id"],)).fetchone()
+    d["location_code"] = loc["code"] if loc else "?"
+    d["location_name"] = loc["name"] if loc else "?"
+    lines = conn.execute(
+        "SELECT * FROM erp_pick_wave_lines WHERE wave_id = ? ORDER BY id",
+        (w["id"],)).fetchall()
+    d["line_count"] = len(lines)
+    d["total_needed"] = sum(float(li["qty_needed"]) for li in lines)
+    d["total_picked"] = sum(float(li["qty_picked"] or 0) for li in lines)
+    d["pending_count"] = sum(1 for li in lines if li["status"] == "pending")
+    d["short_count"] = sum(1 for li in lines if li["status"] == "short")
+    d["order_ids"] = sorted({li["wholesale_order_id"] for li in lines
+                              if li["wholesale_order_id"]})
+    if with_lines:
+        d["lines"] = [_erp_wave_line_dict(conn, li) for li in lines]
+    return d
+
+
+def _erp_wave_date(value):
+    """(date_str, error): blank defaults to today (UTC, the backend
+    convention; the UI prefills today and labels it)."""
+    text = (value or "").strip() if isinstance(value, str) else value
+    if not text:
+        return datetime.now(timezone.utc).date().isoformat(), None
+    try:
+        parsed = datetime.strptime(str(text), "%Y-%m-%d").date()
+    except ValueError:
+        return None, "wave_date must be YYYY-MM-DD"
+    return parsed.isoformat(), None
+
+
+def _erp_wave_line_input(conn, wave_location_id, entry):
+    """Validate one manual wave line. Returns (fields, error)."""
+    entry = entry or {}
+    item = None
+    if entry.get("item_id") not in (None, ""):
+        item = _erp_get_item(conn, entry.get("item_id"))
+        if not item or not item["active"]:
+            return None, "valid item_id is required"
+    flavor = (entry.get("flavor_name") or "").strip()
+    if not item and not flavor:
+        return None, "item_id or flavor_name is required"
+    if item and not flavor:
+        flavor = item["name"]
+    try:
+        qty = float(entry.get("qty_needed"))
+    except (TypeError, ValueError):
+        return None, "qty_needed must be a number"
+    if qty <= 0:
+        return None, "qty_needed must be above 0"
+    order_id = entry.get("wholesale_order_id")
+    if order_id in (None, ""):
+        order_id = None
+    else:
+        try:
+            order_id = int(order_id)
+        except (TypeError, ValueError):
+            return None, "wholesale_order_id must be a number"
+        if not conn.execute(
+                "SELECT id FROM erp_wholesale_orders WHERE id = ?",
+                (order_id,)).fetchone():
+            return None, "wholesale order not found"
+    bin_id = entry.get("bin_id")
+    if bin_id in (None, ""):
+        bin_id = _erp_primary_bin_id(conn, item["id"] if item else None,
+                                     wave_location_id)
+    else:
+        code, berr = _erp_validate_bin(conn, bin_id, wave_location_id)
+        if berr:
+            return None, berr
+        bin_id = int(bin_id)
+    return {"wholesale_order_id": order_id,
+            "item_id": item["id"] if item else None,
+            "flavor_name": flavor, "qty_needed": qty,
+            "bin_id": bin_id}, None
+
+
+def _erp_insert_wave_line(conn, wave_id, fields, actor, now):
+    cur = conn.execute(
+        "INSERT INTO erp_pick_wave_lines (wave_id, wholesale_order_id,"
+        " item_id, flavor_name, qty_needed, bin_id, status, created_by,"
+        " created_at) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)",
+        (wave_id, fields["wholesale_order_id"], fields["item_id"],
+         fields["flavor_name"], fields["qty_needed"], fields["bin_id"],
+         actor, now))
+    return cur.lastrowid
+
+
+@app.get("/api/erp/pick-waves")
+def erp_list_pick_waves():
+    actor, err = _erp_check_perm("inventory.read")
+    if err:
+        return err
+    conn = db()
+    status = (request.args.get("status") or "").strip()
+    if status and status not in _ERP_WAVE_STATUSES:
+        conn.close()
+        return jsonify(error="unknown status"), 400
+    if status:
+        rows = conn.execute(
+            "SELECT * FROM erp_pick_waves WHERE status = ?"
+            " ORDER BY wave_date DESC, id DESC LIMIT 100",
+            (status,)).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT * FROM erp_pick_waves"
+            " ORDER BY wave_date DESC, id DESC LIMIT 100").fetchall()
+    out = [_erp_wave_dict(conn, r, with_lines=False) for r in rows]
+    conn.close()
+    return jsonify(pick_waves=out, note=_ERP_WAVE_NOTE)
+
+
+@app.get("/api/erp/pick-waves/<int:wave_id>")
+def erp_get_pick_wave(wave_id):
+    actor, err = _erp_check_perm("inventory.read")
+    if err:
+        return err
+    conn = db()
+    w = conn.execute("SELECT * FROM erp_pick_waves WHERE id = ?",
+                     (wave_id,)).fetchone()
+    if not w:
+        conn.close()
+        return jsonify(error="pick wave not found"), 404
+    out = _erp_wave_dict(conn, w)
+    conn.close()
+    return jsonify(pick_wave=out, note=_ERP_WAVE_NOTE)
+
+
+@app.post("/api/erp/pick-waves")
+def erp_create_pick_wave():
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    conn = db()
+    loc = _erp_get_location(conn, data.get("location_id"))
+    if not loc or not loc["active"]:
+        conn.close()
+        return jsonify(error="valid location_id is required"), 400
+    wave_date, derr = _erp_wave_date(data.get("wave_date"))
+    if derr:
+        conn.close()
+        return jsonify(error=derr), 400
+    lines_in = data.get("lines") or []
+    if not isinstance(lines_in, list):
+        conn.close()
+        return jsonify(error="lines must be a list"), 400
+    fields_list = []
+    for i, entry in enumerate(lines_in, 1):
+        fields, lerr = _erp_wave_line_input(conn, loc["id"], entry)
+        if lerr:
+            conn.close()
+            return jsonify(error="line %d: %s" % (i, lerr)), 400
+        fields_list.append(fields)
+    now = datetime.now(timezone.utc).isoformat()
+    cur = conn.execute(
+        "INSERT INTO erp_pick_waves (wave_date, location_id, status,"
+        " notes, created_by, created_at) VALUES (?, ?, 'draft', ?, ?, ?)",
+        (wave_date, loc["id"], (data.get("notes") or "").strip(), actor, now))
+    wave_id = cur.lastrowid
+    for fields in fields_list:
+        _erp_insert_wave_line(conn, wave_id, fields, actor, now)
+    _erp_staff_audit(conn, actor, "warehouse.wave_created", "pick_wave",
+                     wave_id, "Pick wave #%d created for %s at %s (%d lines)"
+                     % (wave_id, wave_date, loc["code"], len(fields_list)))
+    w = conn.execute("SELECT * FROM erp_pick_waves WHERE id = ?",
+                     (wave_id,)).fetchone()
+    conn.commit()
+    out = _erp_wave_dict(conn, w)
+    conn.close()
+    return jsonify(pick_wave=out), 201
+
+
+@app.post("/api/erp/pick-waves/generate")
+def erp_generate_pick_wave():
+    """Admin explicit action: build a draft wave from selected open
+    wholesale orders. Lines are each order's unshipped quantities
+    (qty_bags - qty_shipped), grouped by item/flavor within the
+    order so every line keeps its order link; the bin suggestion is
+    the item's primary slot at the wave location, or none."""
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    conn = db()
+    loc = _erp_get_location(conn, data.get("location_id"))
+    if not loc or not loc["active"]:
+        conn.close()
+        return jsonify(error="valid location_id is required"), 400
+    wave_date, derr = _erp_wave_date(data.get("wave_date"))
+    if derr:
+        conn.close()
+        return jsonify(error=derr), 400
+    order_ids = data.get("wholesale_order_ids") or []
+    if not isinstance(order_ids, list) or not order_ids:
+        conn.close()
+        return jsonify(error="wholesale_order_ids is required"), 400
+    seen, clean_ids = set(), []
+    for raw in order_ids:
+        try:
+            oid = int(raw)
+        except (TypeError, ValueError):
+            conn.close()
+            return jsonify(error="wholesale_order_ids must be numbers"), 400
+        if oid not in seen:
+            seen.add(oid)
+            clean_ids.append(oid)
+    grouped = {}  # (order_id, item_id, flavor) -> qty
+    order_numbers = {}
+    for oid in clean_ids:
+        order = conn.execute(
+            "SELECT * FROM erp_wholesale_orders WHERE id = ?",
+            (oid,)).fetchone()
+        if not order:
+            conn.close()
+            return jsonify(error="wholesale order %d not found" % oid), 404
+        if order["status"] in ("shipped", "picked_up", "cancelled"):
+            conn.close()
+            return jsonify(error="order %s is %s -- only open orders can"
+                           " join a wave"
+                           % (order["order_number"], order["status"])), 400
+        order_numbers[oid] = order["order_number"]
+        rows = conn.execute(
+            "SELECT * FROM erp_wholesale_order_lines WHERE order_id = ?"
+            " ORDER BY id", (oid,)).fetchall()
+        for r in rows:
+            unshipped = float(r["qty_bags"] or 0) - float(
+                r["qty_shipped"] or 0)
+            if unshipped <= 0:
+                continue
+            item = _erp_wholesale_return_item(conn, r["flavor_name"])
+            key = (oid, item["id"] if item else None, r["flavor_name"])
+            grouped[key] = grouped.get(key, 0.0) + unshipped
+    if not grouped:
+        conn.close()
+        return jsonify(error="selected orders have no unshipped lines"), 400
+    now = datetime.now(timezone.utc).isoformat()
+    cur = conn.execute(
+        "INSERT INTO erp_pick_waves (wave_date, location_id, status,"
+        " notes, created_by, created_at) VALUES (?, ?, 'draft', ?, ?, ?)",
+        (wave_date, loc["id"], (data.get("notes") or "").strip(), actor, now))
+    wave_id = cur.lastrowid
+    for (oid, item_id, flavor), qty in grouped.items():
+        _erp_insert_wave_line(
+            conn, wave_id,
+            {"wholesale_order_id": oid, "item_id": item_id,
+             "flavor_name": flavor, "qty_needed": qty,
+             "bin_id": _erp_primary_bin_id(conn, item_id, loc["id"])},
+            actor, now)
+    _erp_staff_audit(
+        conn, actor, "warehouse.wave_generated", "pick_wave", wave_id,
+        "Pick wave #%d generated from orders %s (%d lines)"
+        % (wave_id, ", ".join(order_numbers[o] for o in clean_ids),
+           len(grouped)))
+    w = conn.execute("SELECT * FROM erp_pick_waves WHERE id = ?",
+                     (wave_id,)).fetchone()
+    conn.commit()
+    out = _erp_wave_dict(conn, w)
+    conn.close()
+    return jsonify(pick_wave=out), 201
+
+
+@app.post("/api/erp/pick-waves/<int:wave_id>/lines")
+def erp_add_pick_wave_line(wave_id):
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    conn = db()
+    w = conn.execute("SELECT * FROM erp_pick_waves WHERE id = ?",
+                     (wave_id,)).fetchone()
+    if not w:
+        conn.close()
+        return jsonify(error="pick wave not found"), 404
+    if w["status"] != "draft":
+        conn.close()
+        return jsonify(error="lines can only be added to a draft wave"
+                       " (status: %s)" % w["status"]), 409
+    fields, lerr = _erp_wave_line_input(conn, w["location_id"], data)
+    if lerr:
+        conn.close()
+        return jsonify(error=lerr), 400
+    now = datetime.now(timezone.utc).isoformat()
+    line_id = _erp_insert_wave_line(conn, wave_id, fields, actor, now)
+    _erp_staff_audit(conn, actor, "warehouse.wave_line_added", "pick_wave",
+                     wave_id, "Manual line #%d added to wave #%d: %s x %s"
+                     % (line_id, wave_id, fields["flavor_name"],
+                        _erp_fmt_qty(fields["qty_needed"])))
+    conn.commit()
+    out = _erp_wave_dict(conn, w)
+    conn.close()
+    return jsonify(pick_wave=out), 201
+
+
+@app.post("/api/erp/pick-waves/<int:wave_id>/transition")
+def erp_transition_pick_wave(wave_id):
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    target = (data.get("status") or "").strip()
+    if target not in _ERP_WAVE_STATUSES:
+        return jsonify(error="status must be one of: "
+                       + ", ".join(_ERP_WAVE_STATUSES)), 400
+    conn = db()
+    w = conn.execute("SELECT * FROM erp_pick_waves WHERE id = ?",
+                     (wave_id,)).fetchone()
+    if not w:
+        conn.close()
+        return jsonify(error="pick wave not found"), 404
+    if target not in _ERP_WAVE_TRANSITIONS[w["status"]]:
+        conn.close()
+        return jsonify(error="wave is %s -- cannot move to %s"
+                       % (w["status"], target)), 409
+    lines = conn.execute(
+        "SELECT status FROM erp_pick_wave_lines WHERE wave_id = ?",
+        (wave_id,)).fetchall()
+    if target == "released" and not lines:
+        conn.close()
+        return jsonify(error="add at least one line before releasing"), 400
+    if target == "completed" and any(li["status"] == "pending"
+                                     for li in lines):
+        conn.close()
+        return jsonify(error="every line must be picked or short before"
+                       " completing"), 400
+    now = datetime.now(timezone.utc).isoformat()
+    extra = ""
+    if target == "released":
+        extra = ", released_at = '%s'" % now
+    elif target == "completed":
+        extra = ", completed_at = '%s'" % now
+    conn.execute(
+        "UPDATE erp_pick_waves SET status = ?, updated_by = ?,"
+        " updated_at = ?" + extra + " WHERE id = ?",
+        (target, actor, now, wave_id))
+    _erp_staff_audit(conn, actor, "warehouse.wave_" + target, "pick_wave",
+                     wave_id, "Pick wave #%d %s -> %s"
+                     % (wave_id, w["status"], target))
+    conn.commit()
+    w = conn.execute("SELECT * FROM erp_pick_waves WHERE id = ?",
+                     (wave_id,)).fetchone()
+    out = _erp_wave_dict(conn, w)
+    conn.close()
+    return jsonify(pick_wave=out)
+
+
+@app.post("/api/erp/pick-waves/<int:wave_id>/lines/<int:line_id>/pick")
+def erp_pick_wave_line_pick(wave_id, line_id):
+    """Confirm one line's pick: qty, picker, time, short flag. Posts
+    NO stock movement and mirrors nothing onto the order -- the same
+    confirmation-only rule as pick lists. Validated against the
+    location on-hand (not the suggested bin's, which is a slot
+    suggestion, not a stock claim) so a pick cannot exceed what the
+    ledger says is there."""
+    actor, err = _erp_check_perm("inventory.adjust")
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    conn = db()
+    w = conn.execute("SELECT * FROM erp_pick_waves WHERE id = ?",
+                     (wave_id,)).fetchone()
+    if not w:
+        conn.close()
+        return jsonify(error="pick wave not found"), 404
+    if w["status"] not in ("released", "picking"):
+        conn.close()
+        return jsonify(error="wave is %s -- release it before picking"
+                       % w["status"]), 409
+    line = conn.execute(
+        "SELECT * FROM erp_pick_wave_lines WHERE id = ? AND wave_id = ?",
+        (line_id, wave_id)).fetchone()
+    if not line:
+        conn.close()
+        return jsonify(error="wave line not found"), 404
+    try:
+        picked = float(data.get("qty_picked"))
+    except (TypeError, ValueError):
+        conn.close()
+        return jsonify(error="qty_picked must be a number"), 400
+    if picked < 0 or picked > float(line["qty_needed"]) + 1e-9:
+        conn.close()
+        return jsonify(error="qty_picked must be between 0 and %s"
+                       % _erp_fmt_qty(line["qty_needed"])), 400
+    if line["item_id"] and picked > 0:
+        available = _erp_on_hand(conn, line["item_id"], w["location_id"])
+        if picked > available + 1e-9:
+            loc = conn.execute("SELECT code FROM erp_locations WHERE id = ?",
+                               (w["location_id"],)).fetchone()
+            conn.close()
+            return jsonify(error="insufficient stock at %s (have %s,"
+                           " need %s) -- record the short qty instead"
+                           % (loc["code"] if loc else "?",
+                              _erp_fmt_qty(available),
+                              _erp_fmt_qty(picked))), 400
+    picker = (data.get("picker") or "").strip() or actor
+    status = ("picked" if picked >= float(line["qty_needed"]) - 1e-9
+              else "short")
+    now = datetime.now(timezone.utc).isoformat()
+    conn.execute(
+        "UPDATE erp_pick_wave_lines SET qty_picked = ?, picker = ?,"
+        " picked_at = ?, status = ?, updated_by = ?, updated_at = ?"
+        " WHERE id = ?", (picked, picker, now, status, actor, now, line_id))
+    if w["status"] == "released":
+        conn.execute(
+            "UPDATE erp_pick_waves SET status = 'picking', updated_by = ?,"
+            " updated_at = ? WHERE id = ?", (actor, now, wave_id))
+    _erp_staff_audit(conn, actor, "warehouse.wave_line_picked", "pick_wave",
+                     wave_id, "Wave #%d line #%d %s: %s of %s by %s"
+                     % (wave_id, line_id, status, _erp_fmt_qty(picked),
+                        _erp_fmt_qty(line["qty_needed"]), picker))
+    conn.commit()
+    w = conn.execute("SELECT * FROM erp_pick_waves WHERE id = ?",
+                     (wave_id,)).fetchone()
+    out = _erp_wave_dict(conn, w)
+    conn.close()
+    return jsonify(pick_wave=out)
+
+
+@app.get("/api/erp/pick-productivity")
+def erp_pick_productivity():
+    """Per picker per day from wave pick confirmations. picks_per_hour
+    is lines divided by the first-to-last pick span in hours, and is
+    null when fewer than 2 picks (or a zero span) make a rate
+    meaningless -- never a faked rate."""
+    actor, err = _erp_check_perm("inventory.read")
+    if err:
+        return err
+    conn = db()
+    clauses = ["picked_at IS NOT NULL", "picker IS NOT NULL",
+               "picker != ''"]
+    params = []
+    for arg, op in (("from", ">="), ("to", "<=")):
+        val = (request.args.get(arg) or "").strip()
+        if val:
+            try:
+                datetime.strptime(val, "%Y-%m-%d")
+            except ValueError:
+                conn.close()
+                return jsonify(error="%s must be YYYY-MM-DD" % arg), 400
+            clauses.append("date(picked_at) %s ?" % op)
+            params.append(val)
+    rows = conn.execute(
+        "SELECT picker, date(picked_at) AS pick_date, COUNT(*) AS lines,"
+        " COALESCE(SUM(qty_picked), 0) AS units,"
+        " COUNT(DISTINCT wave_id) AS waves,"
+        " MIN(picked_at) AS first_pick, MAX(picked_at) AS last_pick"
+        " FROM erp_pick_wave_lines WHERE " + " AND ".join(clauses)
+        + " GROUP BY picker, pick_date ORDER BY pick_date DESC, picker",
+        params).fetchall()
+    out = []
+    for r in rows:
+        rate = None
+        if int(r["lines"]) >= 2:
+            try:
+                span = (datetime.fromisoformat(r["last_pick"])
+                        - datetime.fromisoformat(r["first_pick"])
+                        ).total_seconds()
+            except (TypeError, ValueError):
+                span = 0
+            if span > 0:
+                rate = round(int(r["lines"]) / (span / 3600.0), 2)
+        out.append({"picker": r["picker"], "date": r["pick_date"],
+                    "lines_picked": int(r["lines"]),
+                    "units_picked": float(r["units"] or 0),
+                    "waves_touched": int(r["waves"]),
+                    "first_pick_at": r["first_pick"],
+                    "last_pick_at": r["last_pick"],
+                    "picks_per_hour": rate})
+    conn.close()
+    return jsonify(productivity=out, note=(
+        "Picks per hour is lines picked divided by the first-to-last "
+        "pick span that day. It shows — when fewer than 2 picks make "
+        "a rate meaningless."))
 
 
 @app.get("/api/erp/vendors")
@@ -89141,6 +90463,571 @@ def erp_acct_delete_tax_nexus(nexus_id):
     return jsonify(deleted=True)
 
 
+
+# ---- Tier 1 module 2: sales-tax nexus monitoring ----
+# Advisory only. The nexus register above records where nexus
+# EXISTS; this section watches gross sales by ship-to state against
+# admin-entered economic-nexus thresholds so an approaching state
+# is visible before it crosses. It never calculates tax, never
+# files, and never creates a nexus register row. No per-state
+# threshold is seeded or asserted as law: erp_tax_nexus_thresholds
+# starts empty and every figure in it was typed by an admin (the
+# UI's "$100,000 common default" is a labelled prefill, not data).
+#
+# Sales sources, each counted exactly once:
+#   online    -- orders (Stripe + subscription renewals; demo rows
+#                excluded; paypal-sourced copies excluded) plus
+#                captured paypal_orders, whose ship-to state comes
+#                from the orders copy capture wrote (paypal_orders
+#                itself stores no address). Gross = amount paid +
+#                gift-card discount (the gift-card portion is still
+#                a sale into the state; promo discount amounts are
+#                not stored anywhere, so they cannot be added back).
+#                State is parsed from the stored shipping_address
+#                ("line1, city, ST, zip, country" as Stripe/PayPal
+#                wrote it); unparseable -> unknown, never guessed.
+#   wholesale -- erp_wholesale_orders, cancelled excluded, and an
+#                order whose linked invoice was voided excluded
+#                (the F4 live-order rule). Gross = line totals.
+#                Date = order_date, else created date. State =
+#                the order's address_id location, else the account
+#                address text, else the single state shared by all
+#                the account's active locations, else unknown.
+#   invoice   -- erp_acct_invoices not linked to a live wholesale
+#                order (those sales count once, as the order):
+#                standalone invoices and route-sales invoices
+#                (a completed route visit bills through an invoice
+#                linked from erp_route_visits). Void excluded.
+#                Gross = subtotal (before tax). State from the
+#                route visit's / wholesale customer's account;
+#                a standalone retail invoice has no recorded
+#                ship-to state -> unknown.
+# Not counted (no ship-to state recorded, or a separate channel):
+# POS/store sales (erp_store_sales has no state field) and
+# fundraiser orders (separate channel, no ledger mapping decided).
+# Credit notes / returns are not subtracted: this is gross sales,
+# and whether a state measures gross or net is exactly the kind of
+# rule the admin verifies with the accountant (SOP 9.47).
+_ERP_US_STATE_NAMES = {
+    "AL": "Alabama", "AK": "Alaska", "AZ": "Arizona", "AR": "Arkansas",
+    "CA": "California", "CO": "Colorado", "CT": "Connecticut",
+    "DE": "Delaware", "DC": "District of Columbia", "FL": "Florida",
+    "GA": "Georgia", "HI": "Hawaii", "ID": "Idaho", "IL": "Illinois",
+    "IN": "Indiana", "IA": "Iowa", "KS": "Kansas", "KY": "Kentucky",
+    "LA": "Louisiana", "ME": "Maine", "MD": "Maryland",
+    "MA": "Massachusetts", "MI": "Michigan", "MN": "Minnesota",
+    "MS": "Mississippi", "MO": "Missouri", "MT": "Montana",
+    "NE": "Nebraska", "NV": "Nevada", "NH": "New Hampshire",
+    "NJ": "New Jersey", "NM": "New Mexico", "NY": "New York",
+    "NC": "North Carolina", "ND": "North Dakota", "OH": "Ohio",
+    "OK": "Oklahoma", "OR": "Oregon", "PA": "Pennsylvania",
+    "RI": "Rhode Island", "SC": "South Carolina", "SD": "South Dakota",
+    "TN": "Tennessee", "TX": "Texas", "UT": "Utah", "VT": "Vermont",
+    "VA": "Virginia", "WA": "Washington", "WV": "West Virginia",
+    "WI": "Wisconsin", "WY": "Wyoming",
+}
+_ERP_US_STATE_BY_NAME = dict(
+    (name.lower(), code) for code, name in _ERP_US_STATE_NAMES.items())
+_ERP_NEXUS_PERIOD_BASES = ("calendar_year", "rolling_12m")
+
+
+def _erp_normalize_state(value):
+    """2-letter state code from a code or full state name, else None.
+    Exact matches only -- never a guess."""
+    text = (value or "").strip()
+    if not text:
+        return None
+    if text.upper() in _ERP_US_STATE_NAMES:
+        return text.upper()
+    return _ERP_US_STATE_BY_NAME.get(text.lower())
+
+
+def _erp_state_from_address_text(text):
+    """Ship-to state parsed from a stored free-text address, else
+    None. Accepts the shapes the system actually writes: a comma
+    part that is exactly a state code or full name ("..., NV, ...",
+    "..., Nevada"), a part like "NV 89101" / "Nevada 89101", or a
+    "ST 12345" pair anywhere in the string. Anything else is
+    unknown -- the caller buckets it honestly."""
+    raw = (text or "").strip()
+    if not raw:
+        return None
+    for part in raw.split(","):
+        piece = part.strip()
+        code = _erp_normalize_state(piece)
+        if code:
+            return code
+        m = re.match(r"^([A-Za-z]{2})\s+\d{5}(?:-\d{4})?$", piece)
+        if m:
+            code = _erp_normalize_state(m.group(1))
+            if code:
+                return code
+        m = re.match(r"^(.+?)\s+\d{5}(?:-\d{4})?$", piece)
+        if m:
+            code = _erp_normalize_state(m.group(1))
+            if code:
+                return code
+    for m in re.finditer(r"\b([A-Z]{2})\s+\d{5}(?:-\d{4})?\b", raw):
+        code = _erp_normalize_state(m.group(1))
+        if code:
+            return code
+    return None
+
+
+def _erp_wholesale_account_state(conn, account_id, cache):
+    """Best recorded ship-to state for a wholesale account, else
+    None: the account's free-text address first, then the single
+    state shared by every active location that records one (if the
+    locations disagree, the ship-to state is genuinely unknown)."""
+    if account_id in cache:
+        return cache[account_id]
+    state = None
+    acct = conn.execute(
+        "SELECT address FROM erp_wholesale_accounts WHERE id = ?",
+        (account_id,)).fetchone()
+    if acct:
+        state = _erp_state_from_address_text(acct["address"])
+    if state is None:
+        codes = set()
+        for row in conn.execute(
+                "SELECT state FROM erp_wholesale_addresses"
+                " WHERE account_id = ? AND active = 1",
+                (account_id,)).fetchall():
+            code = _erp_normalize_state(row["state"])
+            if code:
+                codes.add(code)
+        if len(codes) == 1:
+            state = codes.pop()
+    cache[account_id] = state
+    return state
+
+
+def _erp_nexus_sales_rows(conn):
+    """Every counted sale as (date_iso, gross_cents, state_or_None,
+    source). See the section comment for sources and exclusions."""
+    rows = []
+    for r in conn.execute(
+            "SELECT shipping_address, amount_total_cents,"
+            " gift_card_discount_cents, created_at FROM orders"
+            " WHERE stripe_session_id NOT LIKE 'paypal:%'"
+            " AND COALESCE(is_demo, 0) = 0").fetchall():
+        rows.append(((r["created_at"] or "")[:10],
+                     int(r["amount_total_cents"] or 0)
+                     + int(r["gift_card_discount_cents"] or 0),
+                     _erp_state_from_address_text(r["shipping_address"]),
+                     "online"))
+    for r in conn.execute(
+            "SELECT p.amount_total_cents, p.gift_card_discount_cents,"
+            " p.created_at, o.shipping_address AS copy_address"
+            " FROM paypal_orders p"
+            " LEFT JOIN orders o"
+            "   ON o.stripe_session_id = 'paypal:' || p.paypal_order_id"
+            " WHERE p.status = 'captured'").fetchall():
+        rows.append(((r["created_at"] or "")[:10],
+                     int(r["amount_total_cents"] or 0)
+                     + int(r["gift_card_discount_cents"] or 0),
+                     _erp_state_from_address_text(r["copy_address"]),
+                     "online"))
+    acct_cache = {}
+    for r in conn.execute(
+            "SELECT o.account_id, o.address_id, o.order_date,"
+            " o.created_at,"
+            " COALESCE(SUM(l.line_total_cents), 0) AS total_cents,"
+            " a.state AS addr_state"
+            " FROM erp_wholesale_orders o"
+            " LEFT JOIN erp_wholesale_order_lines l ON l.order_id = o.id"
+            " LEFT JOIN erp_wholesale_addresses a ON a.id = o.address_id"
+            " WHERE o.status != 'cancelled'"
+            " AND NOT EXISTS (SELECT 1 FROM erp_acct_sale_posts sp"
+            "   JOIN erp_acct_invoices iv ON iv.id = sp.invoice_id"
+            "   WHERE sp.kind = 'wholesale' AND sp.ref_id = o.id"
+            "   AND iv.status = 'void')"
+            " GROUP BY o.id").fetchall():
+        state = _erp_normalize_state(r["addr_state"])
+        if state is None:
+            state = _erp_wholesale_account_state(
+                conn, r["account_id"], acct_cache)
+        day = r["order_date"] if _acct_valid_date(r["order_date"] or "") \
+            else (r["created_at"] or "")[:10]
+        rows.append((day, int(r["total_cents"] or 0), state, "wholesale"))
+    for r in conn.execute(
+            "SELECT i.date, i.subtotal_cents, i.customer_id,"
+            " i.customer_type, v.account_id AS route_account_id"
+            " FROM erp_acct_invoices i"
+            " LEFT JOIN erp_route_visits v ON v.invoice_id = i.id"
+            " WHERE i.status != 'void'"
+            " AND NOT EXISTS (SELECT 1 FROM erp_acct_sale_posts sp"
+            "   JOIN erp_wholesale_orders wo ON wo.id = sp.ref_id"
+            "   WHERE sp.kind = 'wholesale' AND sp.invoice_id = i.id"
+            "   AND wo.status != 'cancelled')").fetchall():
+        account_id = r["route_account_id"]
+        source = "route" if account_id else "invoice"
+        if not account_id and r["customer_type"] == "wholesale":
+            account_id = r["customer_id"]
+        state = (_erp_wholesale_account_state(conn, account_id, acct_cache)
+                 if account_id else None)
+        rows.append(((r["date"] or "")[:10],
+                     int(r["subtotal_cents"] or 0), state, source))
+    return rows
+
+
+def _erp_nexus_threshold_dict(row):
+    return {
+        "id": row["id"], "state": row["state"],
+        "threshold_cents": row["threshold_cents"],
+        "txn_threshold": row["txn_threshold"],
+        "period_basis": row["period_basis"],
+        "alert_pct": row["alert_pct"], "notes": row["notes"],
+        "created_by": row["created_by"], "created_at": row["created_at"],
+        "updated_by": row["updated_by"], "updated_at": row["updated_at"],
+    }
+
+
+def _erp_nexus_monitor(conn, today=None):
+    """Sales by ship-to state for calendar YTD and rolling 12
+    months, judged against the admin-entered threshold for each
+    state (on that threshold's own period basis). Advisory only."""
+    today = today or datetime.now(timezone.utc).date()
+    ytd_start = date(today.year, 1, 1)
+    try:
+        rolling_start = date(today.year - 1, today.month, today.day) \
+            + timedelta(days=1)
+    except ValueError:  # Feb 29: the 12-month window starts Mar 1
+        rolling_start = date(today.year - 1, 3, 1)
+    buckets = {}
+
+    def bucket(state):
+        return buckets.setdefault(state, {
+            "sales_ytd_cents": 0, "txns_ytd": 0,
+            "sales_rolling_12m_cents": 0, "txns_rolling_12m": 0})
+
+    for day_text, cents, state, _source in _erp_nexus_sales_rows(conn):
+        if not _acct_valid_date(day_text or ""):
+            continue
+        day = date(int(day_text[0:4]), int(day_text[5:7]),
+                   int(day_text[8:10]))
+        if day > today:
+            continue  # future-dated: not a sale yet
+        in_ytd = day >= ytd_start
+        in_rolling = day >= rolling_start
+        if not in_ytd and not in_rolling:
+            continue
+        b = bucket(state)
+        if in_ytd:
+            b["sales_ytd_cents"] += cents
+            b["txns_ytd"] += 1
+        if in_rolling:
+            b["sales_rolling_12m_cents"] += cents
+            b["txns_rolling_12m"] += 1
+    thresholds = {}
+    for row in conn.execute(
+            "SELECT * FROM erp_tax_nexus_thresholds").fetchall():
+        thresholds[row["state"]] = _erp_nexus_threshold_dict(row)
+    nexus_by_state = {}
+    for row in conn.execute(
+            "SELECT jurisdiction, state FROM erp_acct_tax_nexus"
+            " WHERE active = 1").fetchall():
+        code = (_erp_normalize_state(row["state"])
+                or _erp_normalize_state(row["jurisdiction"]))
+        if code:
+            nexus_by_state.setdefault(code, []).append(row["jurisdiction"])
+    states = set(thresholds) | set(nexus_by_state)
+    states |= set(s for s in buckets if s)
+    out_rows = []
+    for state in states:
+        b = buckets.get(state) or {
+            "sales_ytd_cents": 0, "txns_ytd": 0,
+            "sales_rolling_12m_cents": 0, "txns_rolling_12m": 0}
+        thr = thresholds.get(state)
+        row = {
+            "state": state,
+            "state_name": _ERP_US_STATE_NAMES.get(state, state),
+            "sales_ytd_cents": b["sales_ytd_cents"],
+            "txns_ytd": b["txns_ytd"],
+            "sales_rolling_12m_cents": b["sales_rolling_12m_cents"],
+            "txns_rolling_12m": b["txns_rolling_12m"],
+            "threshold": thr,
+            "basis_sales_cents": None, "basis_txns": None,
+            "pct_of_threshold": None, "pct_of_txn_threshold": None,
+            "status": "no_threshold_set",
+            "nexus_on_file": state in nexus_by_state,
+            "nexus_jurisdictions": nexus_by_state.get(state, []),
+        }
+        if thr:
+            if thr["period_basis"] == "rolling_12m":
+                row["basis_sales_cents"] = b["sales_rolling_12m_cents"]
+                row["basis_txns"] = b["txns_rolling_12m"]
+            else:
+                row["basis_sales_cents"] = b["sales_ytd_cents"]
+                row["basis_txns"] = b["txns_ytd"]
+            pcts = []
+            if thr["threshold_cents"]:
+                row["pct_of_threshold"] = round(
+                    100.0 * row["basis_sales_cents"]
+                    / thr["threshold_cents"], 1)
+                pcts.append(row["pct_of_threshold"])
+            if thr["txn_threshold"]:
+                row["pct_of_txn_threshold"] = round(
+                    100.0 * row["basis_txns"] / thr["txn_threshold"], 1)
+                pcts.append(row["pct_of_txn_threshold"])
+            worst = max(pcts) if pcts else 0.0
+            if worst >= 100:
+                row["status"] = "over"
+            elif worst >= thr["alert_pct"]:
+                row["status"] = "approaching"
+            else:
+                row["status"] = "ok"
+        out_rows.append(row)
+    rank = {"over": 0, "approaching": 1, "ok": 2, "no_threshold_set": 3}
+    out_rows.sort(key=lambda r: (
+        rank[r["status"]],
+        -(r["basis_sales_cents"]
+          if r["basis_sales_cents"] is not None
+          else r["sales_rolling_12m_cents"]),
+        r["state"]))
+    unknown = buckets.get(None)
+    unknown_row = None
+    if unknown:
+        unknown_row = {
+            "state": None, "state_name": "Unknown state",
+            "sales_ytd_cents": unknown["sales_ytd_cents"],
+            "txns_ytd": unknown["txns_ytd"],
+            "sales_rolling_12m_cents":
+                unknown["sales_rolling_12m_cents"],
+            "txns_rolling_12m": unknown["txns_rolling_12m"],
+            "threshold": None, "basis_sales_cents": None,
+            "basis_txns": None, "pct_of_threshold": None,
+            "pct_of_txn_threshold": None, "status": "unknown_state",
+            "nexus_on_file": False, "nexus_jurisdictions": [],
+        }
+    with_sales = [r for r in out_rows
+                  if r["sales_ytd_cents"] or r["sales_rolling_12m_cents"]
+                  or r["txns_ytd"] or r["txns_rolling_12m"]]
+    return {
+        "as_of": today.isoformat(),
+        "ytd_start": ytd_start.isoformat(),
+        "rolling_12m_start": rolling_start.isoformat(),
+        "states": out_rows,
+        "unknown": unknown_row,
+        "summary": {
+            "states_with_sales": len(with_sales),
+            "approaching": sum(1 for r in out_rows
+                               if r["status"] == "approaching"),
+            "over": sum(1 for r in out_rows if r["status"] == "over"),
+            "no_threshold_set": sum(
+                1 for r in with_sales
+                if r["status"] == "no_threshold_set"),
+            "unknown_sales_ytd_cents":
+                unknown["sales_ytd_cents"] if unknown else 0,
+            "unknown_txns_ytd": unknown["txns_ytd"] if unknown else 0,
+            "unknown_sales_rolling_12m_cents":
+                unknown["sales_rolling_12m_cents"] if unknown else 0,
+            "unknown_txns_rolling_12m":
+                unknown["txns_rolling_12m"] if unknown else 0,
+        },
+        "note": (
+            "Advisory only: gross sales by ship-to state (online "
+            "orders, wholesale orders, and invoices not linked to a "
+            "wholesale order, including route-sales invoices; "
+            "cancelled/void excluded) against thresholds an admin "
+            "entered. No threshold here is asserted as any state's "
+            "law -- verify each figure and period basis with the "
+            "accountant. This view calculates no tax, files "
+            "nothing, and creates no nexus rows. Sales with no "
+            "recorded ship-to state are shown as unknown, never "
+            "assigned to a state. POS/store sales and fundraiser "
+            "orders are not counted (no ship-to state recorded / "
+            "separate channel); credit notes and returns are not "
+            "subtracted."),
+    }
+
+
+def _erp_nexus_threshold_input(data, base=None):
+    """Validate threshold fields from a create (base None) or a
+    partial update. Returns (values_dict, error_or_None)."""
+    base = base or {}
+    values = {}
+    for field in ("threshold_cents", "txn_threshold"):
+        if field in data:
+            raw = data.get(field)
+            if raw is None or raw == "":
+                values[field] = None
+            elif isinstance(raw, bool) or not isinstance(raw, int) \
+                    or raw <= 0:
+                return None, ("%s must be a positive whole number "
+                              "or null" % field)
+            else:
+                values[field] = raw
+        elif field in base:
+            values[field] = base[field]
+        else:
+            values[field] = None
+    if values["threshold_cents"] is None \
+            and values["txn_threshold"] is None:
+        return None, ("set a dollar threshold, a transaction "
+                      "threshold, or both")
+    if "period_basis" in data:
+        basis = (data.get("period_basis") or "").strip()
+        if basis not in _ERP_NEXUS_PERIOD_BASES:
+            return None, ("period_basis must be calendar_year or "
+                          "rolling_12m")
+        values["period_basis"] = basis
+    else:
+        values["period_basis"] = base.get("period_basis",
+                                          "calendar_year")
+    if "alert_pct" in data:
+        raw = data.get("alert_pct")
+        if isinstance(raw, bool) or not isinstance(raw, int) \
+                or raw < 1 or raw > 100:
+            return None, "alert_pct must be a whole number from 1 to 100"
+        values["alert_pct"] = raw
+    else:
+        values["alert_pct"] = base.get("alert_pct", 80)
+    if "notes" in data:
+        values["notes"] = (data.get("notes") or "").strip()[:500]
+    else:
+        values["notes"] = base.get("notes", "")
+    return values, None
+
+
+@app.get("/api/erp/accounting/tax/nexus-thresholds")
+def erp_tax_list_nexus_thresholds():
+    actor, err = _erp_check_perm("tax.read")
+    if err:
+        return err
+    conn = db()
+    rows = conn.execute(
+        "SELECT * FROM erp_tax_nexus_thresholds ORDER BY state").fetchall()
+    conn.close()
+    return jsonify(thresholds=[_erp_nexus_threshold_dict(r) for r in rows])
+
+
+@app.post("/api/erp/accounting/tax/nexus-thresholds")
+def erp_tax_create_nexus_threshold():
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    state = _erp_normalize_state(data.get("state"))
+    if not state:
+        return jsonify(error="state must be a US state code or name"), 400
+    values, error = _erp_nexus_threshold_input(data)
+    if error:
+        return jsonify(error=error), 400
+    conn = db()
+    clash = conn.execute(
+        "SELECT 1 FROM erp_tax_nexus_thresholds WHERE state = ? LIMIT 1",
+        (state,)).fetchone()
+    if clash:
+        conn.close()
+        return jsonify(
+            error="a threshold is already set for %s; edit it instead"
+                  % state), 409
+    now = datetime.now(timezone.utc).isoformat()
+    cur = conn.execute(
+        "INSERT INTO erp_tax_nexus_thresholds (state, threshold_cents,"
+        " txn_threshold, period_basis, alert_pct, notes, created_by,"
+        " created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (state, values["threshold_cents"], values["txn_threshold"],
+         values["period_basis"], values["alert_pct"], values["notes"],
+         actor or "", now))
+    threshold_id = cur.lastrowid
+    _acct_audit(conn, actor, "tax.nexus_threshold.create",
+                "tax_nexus_threshold", threshold_id,
+                "%s threshold_cents=%s txn_threshold=%s basis=%s"
+                " alert_pct=%d" % (state, values["threshold_cents"],
+                                   values["txn_threshold"],
+                                   values["period_basis"],
+                                   values["alert_pct"]))
+    conn.commit()
+    row = conn.execute(
+        "SELECT * FROM erp_tax_nexus_thresholds WHERE id = ?",
+        (threshold_id,)).fetchone()
+    conn.close()
+    return jsonify(threshold=_erp_nexus_threshold_dict(row)), 201
+
+
+@app.post("/api/erp/accounting/tax/nexus-thresholds/<int:threshold_id>")
+def erp_tax_update_nexus_threshold(threshold_id):
+    """Edit a threshold's figures. The state itself is the row's
+    identity and does not change -- delete and re-add to move a
+    threshold to another state."""
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    if not any(k in data for k in ("threshold_cents", "txn_threshold",
+                                   "period_basis", "alert_pct",
+                                   "notes")):
+        return jsonify(error="nothing to update"), 400
+    conn = db()
+    row = conn.execute(
+        "SELECT * FROM erp_tax_nexus_thresholds WHERE id = ?",
+        (threshold_id,)).fetchone()
+    if not row:
+        conn.close()
+        return jsonify(error="threshold not found"), 404
+    values, error = _erp_nexus_threshold_input(data, dict(row))
+    if error:
+        conn.close()
+        return jsonify(error=error), 400
+    now = datetime.now(timezone.utc).isoformat()
+    conn.execute(
+        "UPDATE erp_tax_nexus_thresholds SET threshold_cents = ?,"
+        " txn_threshold = ?, period_basis = ?, alert_pct = ?,"
+        " notes = ?, updated_by = ?, updated_at = ? WHERE id = ?",
+        (values["threshold_cents"], values["txn_threshold"],
+         values["period_basis"], values["alert_pct"], values["notes"],
+         actor or "", now, threshold_id))
+    _acct_audit(conn, actor, "tax.nexus_threshold.update",
+                "tax_nexus_threshold", threshold_id,
+                "%s threshold_cents=%s txn_threshold=%s basis=%s"
+                " alert_pct=%d" % (row["state"],
+                                   values["threshold_cents"],
+                                   values["txn_threshold"],
+                                   values["period_basis"],
+                                   values["alert_pct"]))
+    conn.commit()
+    row = conn.execute(
+        "SELECT * FROM erp_tax_nexus_thresholds WHERE id = ?",
+        (threshold_id,)).fetchone()
+    conn.close()
+    return jsonify(threshold=_erp_nexus_threshold_dict(row))
+
+
+@app.delete("/api/erp/accounting/tax/nexus-thresholds/<int:threshold_id>")
+def erp_tax_delete_nexus_threshold(threshold_id):
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    conn = db()
+    row = conn.execute(
+        "SELECT * FROM erp_tax_nexus_thresholds WHERE id = ?",
+        (threshold_id,)).fetchone()
+    if not row:
+        conn.close()
+        return jsonify(error="threshold not found"), 404
+    conn.execute("DELETE FROM erp_tax_nexus_thresholds WHERE id = ?",
+                 (threshold_id,))
+    _acct_audit(conn, actor, "tax.nexus_threshold.delete",
+                "tax_nexus_threshold", threshold_id,
+                "%s threshold deleted" % row["state"])
+    conn.commit()
+    conn.close()
+    return jsonify(deleted=True)
+
+
+@app.get("/api/erp/accounting/tax/nexus-monitor")
+def erp_tax_nexus_monitor():
+    actor, err = _erp_check_perm("tax.read")
+    if err:
+        return err
+    conn = db()
+    out = _erp_nexus_monitor(conn)
+    conn.close()
+    return jsonify(out)
+
+
 @app.get("/api/erp/accounting/tax/filings/<int:filing_id>/remittances")
 def erp_acct_tax_filing_remittances(filing_id):
     actor, err = _erp_check_perm("tax.read")
@@ -95393,6 +97280,672 @@ def erp_replenishment_suggestions():
                    count=sum(len(g["items"]) for g in out))
 
 
+
+# ---------- Tier 1 module 4: multi-location replenishment ----------
+# Location par levels + a replenishment plan + proportional
+# allocation when source stock is short + an explicit confirm that
+# posts real transfers. Advisory until confirm: reading the plan
+# writes nothing, and no transfer exists until a person with
+# inventory.transfer confirms selected lines.
+#
+# Split from the older par-like systems (documented in the UI and
+# SOP 2.28): erp_route_stop_pars counts bags on a customer's shelf
+# per wholesale account + flavor name -- shelf stock is not in the
+# stock ledger, so it does not generalise to locations/items and is
+# NOT migrated. erp_reorder_rules is the vendor-reorder rule behind
+# low-stock alerts and the draft-PO suggestions above. The pars here
+# (erp_loc_par_levels) are per ledger location + item and drive
+# transfers between locations only.
+#
+# Source pool: a location only gives up its SURPLUS -- on hand above
+# its own active par for the item, or its full on hand when it has
+# no active par. Gross on hand is shown beside the surplus so the
+# protection is never hidden. Warehouses (type 'warehouse') are
+# drawn first, then other locations by code. When total need for an
+# item exceeds the surplus pool, the allocation proposal splits the
+# pool proportionally to need (the one rule; quantities stay
+# editable in the confirm step, which is the manual override).
+#
+# Confirm semantics follow the existing immediate transfer
+# (POST /api/erp/transfer) exactly: stock moves at once as a
+# transfer_out / transfer_in ledger pair sharing a TR- reference at
+# the item's average cost, gated by inventory.transfer. It does not
+# create a store-transfer request/approve/ship/receive document --
+# that workflow is for store deliveries with in-transit tracking.
+# Like the manual transfer, no lot code is carried.
+
+def _erp_loc_par_dict(row):
+    d = dict(row)
+    d["par_qty"] = float(d["par_qty"])
+    d["safety_qty"] = float(d["safety_qty"] or 0)
+    d["reorder_point"] = (None if d.get("reorder_point") is None
+                          else float(d["reorder_point"]))
+    d["active"] = bool(d["active"])
+    return d
+
+
+def _erp_loc_par_row(conn, par_id):
+    return conn.execute(
+        "SELECT p.*, i.sku, i.name AS item_name, i.unit AS item_unit,"
+        " i.type AS item_type, l.code AS location_code,"
+        " l.name AS location_name, l.type AS location_type"
+        " FROM erp_loc_par_levels p"
+        " JOIN erp_items i ON i.id = p.item_id"
+        " JOIN erp_locations l ON l.id = p.location_id"
+        " WHERE p.id = ?", (par_id,)).fetchone()
+
+
+def _erp_parse_qty_field(value, label):
+    """(float, error) for a quantity field; bools and non-finite
+    numbers are rejected, never coerced silently."""
+    if isinstance(value, bool):
+        return None, "%s must be a number" % label
+    try:
+        qty = float(value)
+    except (TypeError, ValueError):
+        return None, "%s must be a number" % label
+    if qty != qty or qty in (float("inf"), float("-inf")):
+        return None, "%s must be a number" % label
+    return qty, None
+
+
+def _erp_parse_loc_par_body(data, existing=None):
+    """Validate a par-level create/update body. Returns (values,
+    error_or_None) with the full field set: provided fields
+    validated, absent fields from the existing row (update) or the
+    create defaults (safety 0, reorder unset, active, no notes --
+    labelled defaults, never an invented par). The chain
+    safety <= reorder <= par must hold when a reorder point is set,
+    and safety <= par always."""
+    base = dict(existing) if existing else {}
+    out = {}
+    if "par_qty" in data and data.get("par_qty") not in (None, ""):
+        qty, qerr = _erp_parse_qty_field(data.get("par_qty"), "par_qty")
+        if qerr:
+            return None, qerr
+        out["par_qty"] = qty
+    elif existing:
+        out["par_qty"] = float(base["par_qty"])
+    else:
+        return None, "par_qty is required"
+    if out["par_qty"] <= 0:
+        return None, "par_qty must be greater than zero"
+    if "safety_qty" in data:
+        if data.get("safety_qty") in (None, ""):
+            out["safety_qty"] = 0.0
+        else:
+            qty, qerr = _erp_parse_qty_field(
+                data.get("safety_qty"), "safety_qty")
+            if qerr:
+                return None, qerr
+            out["safety_qty"] = qty
+    else:
+        out["safety_qty"] = float(base.get("safety_qty") or 0)
+    if out["safety_qty"] < 0:
+        return None, "safety_qty cannot be negative"
+    if "reorder_point" in data:
+        if data.get("reorder_point") in (None, ""):
+            out["reorder_point"] = None
+        else:
+            qty, qerr = _erp_parse_qty_field(
+                data.get("reorder_point"), "reorder_point")
+            if qerr:
+                return None, qerr
+            out["reorder_point"] = qty
+    else:
+        out["reorder_point"] = base.get("reorder_point")
+    if out["reorder_point"] is not None:
+        out["reorder_point"] = float(out["reorder_point"])
+        if out["reorder_point"] < 0:
+            return None, "reorder_point cannot be negative"
+        if out["reorder_point"] > out["par_qty"]:
+            return None, "reorder_point cannot exceed par_qty"
+        if out["safety_qty"] > out["reorder_point"]:
+            return None, "safety_qty cannot exceed reorder_point"
+    if out["safety_qty"] > out["par_qty"]:
+        return None, "safety_qty cannot exceed par_qty"
+    if "active" in data:
+        value = data.get("active")
+        if isinstance(value, bool):
+            out["active"] = 1 if value else 0
+        elif value in (0, 1):
+            out["active"] = int(value)
+        else:
+            return None, "active must be true or false"
+    else:
+        out["active"] = int(base.get("active", 1))
+    if "notes" in data:
+        notes = data.get("notes")
+        if notes is None:
+            notes = ""
+        if not isinstance(notes, str):
+            return None, "notes must be text"
+        out["notes"] = notes.strip()[:500]
+    else:
+        out["notes"] = base.get("notes") or ""
+    return out, None
+
+
+@app.get("/api/erp/inventory/par-levels")
+def erp_list_loc_par_levels():
+    """Location par levels, active and inactive. Starts empty --
+    no par is seeded. Reads inventory.read; writes are admin."""
+    actor, err = _erp_check_perm("inventory.read")
+    if err:
+        return err
+    conn = db()
+    rows = conn.execute(
+        "SELECT p.*, i.sku, i.name AS item_name, i.unit AS item_unit,"
+        " i.type AS item_type, l.code AS location_code,"
+        " l.name AS location_name, l.type AS location_type"
+        " FROM erp_loc_par_levels p"
+        " JOIN erp_items i ON i.id = p.item_id"
+        " JOIN erp_locations l ON l.id = p.location_id"
+        " ORDER BY l.code, i.name, p.id").fetchall()
+    conn.close()
+    out = [_erp_loc_par_dict(r) for r in rows]
+    return jsonify(par_levels=out, count=len(out))
+
+
+@app.post("/api/erp/inventory/par-levels")
+def erp_create_loc_par_level():
+    """Create one location par level (201). One row per
+    (location, item): a duplicate is 409, never a silent overwrite."""
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    conn = db()
+    item = _erp_get_item(conn, data.get("item_id"))
+    loc = _erp_get_location(conn, data.get("location_id"))
+    if not item or not item["active"] or not loc or not loc["active"]:
+        conn.close()
+        return jsonify(
+            error="valid item_id and location_id are required"), 400
+    values, verr = _erp_parse_loc_par_body(data)
+    if verr:
+        conn.close()
+        return jsonify(error=verr), 400
+    dup = conn.execute(
+        "SELECT id FROM erp_loc_par_levels"
+        " WHERE location_id = ? AND item_id = ?",
+        (loc["id"], item["id"])).fetchone()
+    if dup:
+        conn.close()
+        return jsonify(
+            error="a par level already exists for this item at %s"
+                  % loc["code"]), 409
+    now = datetime.now(timezone.utc).isoformat()
+    cur = conn.execute(
+        "INSERT INTO erp_loc_par_levels (location_id, item_id, par_qty,"
+        " safety_qty, reorder_point, active, notes, created_by,"
+        " created_at, updated_by, updated_at)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (loc["id"], item["id"], values["par_qty"],
+         values["safety_qty"], values["reorder_point"],
+         values["active"], values["notes"], actor, now, actor, now))
+    par_id = cur.lastrowid
+    _erp_staff_audit(
+        conn, actor, "inventory.par_level_created", "loc_par_level",
+        par_id,
+        "par level for %s (%s) at %s: par %s, safety %s, reorder %s"
+        % (item["sku"], item["name"], loc["code"],
+           _erp_fmt_qty(values["par_qty"]),
+           _erp_fmt_qty(values["safety_qty"]),
+           "not set" if values["reorder_point"] is None
+           else _erp_fmt_qty(values["reorder_point"])))
+    conn.commit()
+    row = _erp_loc_par_row(conn, par_id)
+    conn.close()
+    return jsonify(par_level=_erp_loc_par_dict(row)), 201
+
+
+@app.post("/api/erp/inventory/par-levels/<int:par_id>/update")
+def erp_update_loc_par_level(par_id):
+    """Edit a par level -- only provided fields change. The
+    location and item are immutable (400 if different ones are
+    sent); delete and re-create to move a par."""
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    conn = db()
+    row = conn.execute(
+        "SELECT * FROM erp_loc_par_levels WHERE id = ?",
+        (par_id,)).fetchone()
+    if not row:
+        conn.close()
+        return jsonify(error="par level not found"), 404
+    for key in ("location_id", "item_id"):
+        if key in data and data.get(key) is not None:
+            try:
+                sent = int(data.get(key))
+            except (TypeError, ValueError):
+                sent = None
+            if sent != int(row[key]):
+                conn.close()
+                return jsonify(
+                    error="%s cannot be changed" % key), 400
+    values, verr = _erp_parse_loc_par_body(data, existing=row)
+    if verr:
+        conn.close()
+        return jsonify(error=verr), 400
+    changes = []
+    for key in ("par_qty", "safety_qty", "reorder_point", "active",
+                "notes"):
+        if values[key] != row[key]:
+            changes.append("%s: %s -> %s" % (key, row[key], values[key]))
+    now = datetime.now(timezone.utc).isoformat()
+    conn.execute(
+        "UPDATE erp_loc_par_levels SET par_qty = ?, safety_qty = ?,"
+        " reorder_point = ?, active = ?, notes = ?, updated_by = ?,"
+        " updated_at = ? WHERE id = ?",
+        (values["par_qty"], values["safety_qty"],
+         values["reorder_point"], values["active"], values["notes"],
+         actor, now, par_id))
+    if changes:
+        _erp_staff_audit(
+            conn, actor, "inventory.par_level_updated",
+            "loc_par_level", par_id, "; ".join(changes))
+    conn.commit()
+    fresh = _erp_loc_par_row(conn, par_id)
+    conn.close()
+    return jsonify(par_level=_erp_loc_par_dict(fresh))
+
+
+@app.delete("/api/erp/inventory/par-levels/<int:par_id>")
+def erp_delete_loc_par_level(par_id):
+    """Delete a par level. Permanent, two-tap in the UI, audited.
+    Stock itself is untouched -- only the planning row goes."""
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    conn = db()
+    row = _erp_loc_par_row(conn, par_id)
+    if not row:
+        conn.close()
+        return jsonify(error="par level not found"), 404
+    conn.execute("DELETE FROM erp_loc_par_levels WHERE id = ?",
+                 (par_id,))
+    _erp_staff_audit(
+        conn, actor, "inventory.par_level_deleted", "loc_par_level",
+        par_id, "deleted par level for %s at %s"
+        % (row["sku"], row["location_code"]))
+    conn.commit()
+    conn.close()
+    return jsonify(ok=True)
+
+
+def _erp_replenishment_plan(conn):
+    """The replenishment plan, computed from real ledger stock.
+
+    One row per ACTIVE par level (inactive pars and pars on inactive
+    items/locations are counted, not silently dropped). Status:
+    out (on hand <= 0), below_safety (under the safety floor),
+    below_reorder (at/below the reorder point, or below par when no
+    reorder point is set -- the basis says which), else ok.
+    Suggested qty is par - on hand when triggered, else 0.
+    Allocation per item splits the surplus source pool (see the
+    module comment) proportionally to need when short; it is a
+    proposal and writes nothing. Stock pairs with no active par are
+    listed separately so they are never hidden."""
+    locations = conn.execute(
+        "SELECT * FROM erp_locations WHERE active = 1"
+        " ORDER BY id").fetchall()
+    loc_by_id = {int(l["id"]): l for l in locations}
+    stock = {}
+    for r in conn.execute(
+            "SELECT item_id, location_id,"
+            " COALESCE(SUM(qty_change), 0) AS q"
+            " FROM erp_stock_ledger GROUP BY item_id, location_id"):
+        stock[(int(r["item_id"]), int(r["location_id"]))] = float(r["q"])
+    pars = conn.execute(
+        "SELECT p.*, i.sku, i.name AS item_name, i.unit AS item_unit,"
+        " i.type AS item_type, i.active AS item_active,"
+        " l.code AS location_code, l.name AS location_name,"
+        " l.type AS location_type, l.active AS location_active"
+        " FROM erp_loc_par_levels p"
+        " JOIN erp_items i ON i.id = p.item_id"
+        " JOIN erp_locations l ON l.id = p.location_id"
+        " ORDER BY i.name, l.code, p.id").fetchall()
+    active_par = {}
+    inactive_par_count = 0
+    skipped_inactive_count = 0
+    plan_rows = []
+    for p in pars:
+        if not p["active"]:
+            inactive_par_count += 1
+            continue
+        if not p["item_active"] or not p["location_active"]:
+            skipped_inactive_count += 1
+            continue
+        active_par[(int(p["location_id"]), int(p["item_id"]))] = p
+        on_hand = stock.get((int(p["item_id"]),
+                             int(p["location_id"])), 0.0)
+        par_qty = float(p["par_qty"])
+        safety_qty = float(p["safety_qty"] or 0)
+        reorder_point = (None if p["reorder_point"] is None
+                         else float(p["reorder_point"]))
+        if reorder_point is not None:
+            triggered = on_hand <= reorder_point
+            basis = "at or below reorder point"
+        else:
+            triggered = on_hand < par_qty
+            basis = "below par (no reorder point set)"
+        if on_hand <= 0:
+            status = "out"
+        elif safety_qty > 0 and on_hand < safety_qty:
+            status = "below_safety"
+        elif triggered:
+            status = "below_reorder"
+        else:
+            status = "ok"
+        suggested = (max(0.0, par_qty - on_hand) if triggered else 0.0)
+        plan_rows.append({
+            "par_level_id": int(p["id"]),
+            "location_id": int(p["location_id"]),
+            "location_code": p["location_code"],
+            "location_name": p["location_name"],
+            "location_type": p["location_type"],
+            "item_id": int(p["item_id"]),
+            "sku": p["sku"],
+            "item_name": p["item_name"],
+            "item_type": p["item_type"],
+            "unit": p["item_unit"],
+            "on_hand": round(on_hand, 4),
+            "par_qty": par_qty,
+            "safety_qty": safety_qty,
+            "reorder_point": reorder_point,
+            "status": status,
+            "suggested_qty": round(suggested, 4),
+            "basis": basis if suggested > 0 else "",
+            "notes": p["notes"] or "",
+        })
+    # Source pools + allocation, per item with need.
+    severity = {"out": 0, "below_safety": 1, "below_reorder": 2,
+                "ok": 3}
+    plan_rows.sort(key=lambda r: (severity[r["status"]],
+                                  r["item_name"].lower(),
+                                  r["location_code"]))
+    by_item = {}
+    for row in plan_rows:
+        by_item.setdefault(row["item_id"], []).append(row)
+    allocations = []
+    for item_id, rows in by_item.items():
+        needy = [r for r in rows if r["suggested_qty"] > 0]
+        sources = []
+        for loc in locations:
+            on_hand = stock.get((item_id, int(loc["id"])), 0.0)
+            if on_hand <= 0:
+                continue
+            par = active_par.get((int(loc["id"]), item_id))
+            par_qty = float(par["par_qty"]) if par else None
+            surplus = (max(0.0, on_hand - par_qty) if par
+                       else on_hand)
+            sources.append({
+                "location_id": int(loc["id"]),
+                "location_code": loc["code"],
+                "location_name": loc["name"],
+                "location_type": loc["type"],
+                "on_hand": round(on_hand, 4),
+                "par_qty": par_qty,
+                "surplus_qty": round(surplus, 4),
+            })
+        # Warehouse first, then by code -- the draw order.
+        sources.sort(key=lambda s: (s["location_type"] != "warehouse",
+                                    s["location_code"]))
+        pool = round(sum(s["surplus_qty"] for s in sources), 4)
+        total_need = round(sum(r["suggested_qty"] for r in needy), 4)
+        is_short = total_need > pool + 1e-9
+        # Remaining surplus per source, drawn warehouse-first as
+        # each destination's allocated qty is assigned.
+        remaining = {s["location_id"]: s["surplus_qty"]
+                     for s in sources}
+        alloc_lines = []
+        for row in needy:
+            need = row["suggested_qty"]
+            if is_short and total_need > 0:
+                raw = need * pool / total_need
+                allocated = int(raw * 10000) / 10000.0
+            else:
+                allocated = need
+            allocated = round(min(allocated, need), 4)
+            unmet = round(need - allocated, 4)
+            transfers = []
+            left = allocated
+            for src in sources:
+                if left <= 1e-9:
+                    break
+                if src["location_id"] == row["location_id"]:
+                    continue
+                take = round(min(left,
+                                 remaining[src["location_id"]]), 4)
+                if take <= 0:
+                    continue
+                remaining[src["location_id"]] = round(
+                    remaining[src["location_id"]] - take, 4)
+                left = round(left - take, 4)
+                transfers.append({
+                    "item_id": item_id,
+                    "from_location_id": src["location_id"],
+                    "from_location_code": src["location_code"],
+                    "to_location_id": row["location_id"],
+                    "to_location_code": row["location_code"],
+                    "qty": take,
+                })
+            row["allocated_qty"] = allocated
+            row["unmet_qty"] = unmet
+            row["suggested_transfers"] = transfers
+            alloc_lines.append({
+                "par_level_id": row["par_level_id"],
+                "location_id": row["location_id"],
+                "location_code": row["location_code"],
+                "location_name": row["location_name"],
+                "status": row["status"],
+                "need_qty": need,
+                "allocated_qty": allocated,
+                "unmet_qty": unmet,
+                "suggested_transfers": transfers,
+            })
+        for row in rows:
+            row["sources"] = [s for s in sources
+                              if s["location_id"] != row["location_id"]]
+            row["available_source_qty"] = pool
+            row["item_total_need"] = total_need
+            row.setdefault("allocated_qty", 0.0)
+            row.setdefault("unmet_qty", 0.0)
+            row.setdefault("suggested_transfers", [])
+            row["shortfall_qty"] = row["unmet_qty"]
+        if needy:
+            first = needy[0]
+            allocations.append({
+                "item_id": item_id,
+                "sku": first["sku"],
+                "item_name": first["item_name"],
+                "unit": first["unit"],
+                "rule": "proportional",
+                "proposal": True,
+                "is_short": is_short,
+                "total_need": total_need,
+                "available_source_qty": pool,
+                "shortfall_qty": round(max(0.0, total_need - pool), 4),
+                "sources": sources,
+                "lines": alloc_lines,
+            })
+    allocations.sort(key=lambda a: (not a["is_short"],
+                                    a["item_name"].lower()))
+    # Stock with no active par: honest list, never hidden. An
+    # inactive par still counts as no active par (flagged).
+    inactive_pairs = set()
+    for p in pars:
+        if not p["active"]:
+            inactive_pairs.add((int(p["location_id"]),
+                                int(p["item_id"])))
+    no_par = []
+    item_rows = {int(r["id"]): r for r in conn.execute(
+        "SELECT * FROM erp_items WHERE active = 1").fetchall()}
+    for (item_id, location_id), qty in sorted(stock.items()):
+        # Negative stock lists too -- it is real ledger state with
+        # no par, and hiding it would be dishonest. Only an exact
+        # zero (nothing held) is omitted.
+        if qty == 0 or location_id not in loc_by_id:
+            continue
+        if item_id not in item_rows:
+            continue
+        if (location_id, item_id) in active_par:
+            continue
+        item = item_rows[item_id]
+        loc = loc_by_id[location_id]
+        no_par.append({
+            "item_id": item_id,
+            "sku": item["sku"],
+            "item_name": item["name"],
+            "unit": item["unit"],
+            "location_id": location_id,
+            "location_code": loc["code"],
+            "location_name": loc["name"],
+            "on_hand": round(qty, 4),
+            "has_inactive_par": (location_id, item_id) in inactive_pairs,
+        })
+    no_par.sort(key=lambda r: (r["location_code"],
+                               r["item_name"].lower()))
+    return {
+        "rows": plan_rows,
+        "count": len(plan_rows),
+        "need_count": sum(1 for r in plan_rows
+                          if r["suggested_qty"] > 0),
+        "allocations": allocations,
+        "allocation_rule": "proportional",
+        "no_par": no_par,
+        "no_par_count": len(no_par),
+        "inactive_par_count": inactive_par_count,
+        "skipped_inactive_count": skipped_inactive_count,
+        "writes_nothing": True,
+    }
+
+
+@app.get("/api/erp/inventory/replenishment/plan")
+def erp_replenishment_plan():
+    """Multi-location replenishment plan (advisory, writes
+    nothing): per active par level the real on hand, status,
+    suggested qty and basis, source availability at other
+    locations (warehouse first), the proportional allocation
+    proposal when the surplus pool cannot cover total need, and
+    stock pairs with no active par set."""
+    actor, err = _erp_check_perm("inventory.read")
+    if err:
+        return err
+    conn = db()
+    plan = _erp_replenishment_plan(conn)
+    conn.close()
+    return jsonify(plan)
+
+
+@app.post("/api/erp/inventory/replenishment/confirm")
+def erp_replenishment_confirm():
+    """Confirm selected replenishment lines as real transfers.
+
+    Gated by inventory.transfer, exactly like POST /api/erp/transfer,
+    and posts the same immediate transfer_out / transfer_in ledger
+    pair per line (shared TR- reference, average cost). Each line is
+    validated against the source on hand at confirm time, including
+    earlier lines in the same request. Partial failure is reported
+    per line: successes commit, failures are listed with their
+    error, and the response never claims full success when a line
+    failed. A structurally invalid request (no lines) is 400."""
+    actor, err = _erp_check_perm("inventory.transfer")
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    lines = data.get("lines")
+    if not isinstance(lines, list) or not lines:
+        return jsonify(error="lines is required"), 400
+    if len(lines) > 100:
+        return jsonify(error="at most 100 lines per confirm"), 400
+    default_note = (data.get("note") or "").strip() \
+        if isinstance(data.get("note"), str) else ""
+    conn = db()
+    results = []
+    created = 0
+    for index, line in enumerate(lines):
+        result = {"index": index, "ok": False}
+        if not isinstance(line, dict):
+            result["error"] = "line must be an object"
+            results.append(result)
+            continue
+        item = _erp_get_item(conn, line.get("item_id"))
+        src = _erp_get_location(conn, line.get("from_location_id"))
+        dst = _erp_get_location(conn, line.get("to_location_id"))
+        result["item_id"] = item["id"] if item else line.get("item_id")
+        result["from_location_id"] = (src["id"] if src
+                                      else line.get("from_location_id"))
+        result["to_location_id"] = (dst["id"] if dst
+                                    else line.get("to_location_id"))
+        if not item or not item["active"]:
+            result["error"] = "valid item_id is required"
+            results.append(result)
+            continue
+        if not src or not src["active"] or not dst or not dst["active"]:
+            result["error"] = ("valid from_location_id and"
+                               " to_location_id are required")
+            results.append(result)
+            continue
+        result["sku"] = item["sku"]
+        result["from_location_code"] = src["code"]
+        result["to_location_code"] = dst["code"]
+        if src["id"] == dst["id"]:
+            result["error"] = "source and destination must differ"
+            results.append(result)
+            continue
+        qty, qerr = _erp_parse_qty_field(line.get("qty"), "qty")
+        if qerr or qty is None or qty <= 0:
+            result["error"] = qerr or "qty must be greater than zero"
+            results.append(result)
+            continue
+        result["qty"] = qty
+        available = _erp_on_hand(conn, item["id"], src["id"])
+        if available + 1e-9 < qty:
+            result["error"] = ("insufficient stock at %s (have %s,"
+                               " need %s)"
+                               % (src["code"],
+                                  _erp_fmt_qty(available),
+                                  _erp_fmt_qty(qty)))
+            results.append(result)
+            continue
+        group = "TR-" + secrets.token_hex(4).upper()
+        avg = int(item["avg_cost_cents"] or 0)
+        note = (line.get("note") or "").strip() \
+            if isinstance(line.get("note"), str) else ""
+        note = note or default_note or "Replenishment transfer"
+        _erp_post_movement(
+            conn, item["id"], src["id"], -qty, "transfer_out", actor,
+            ref_type="transfer", ref_id=group, unit_cost_cents=avg,
+            note=note)
+        _erp_post_movement(
+            conn, item["id"], dst["id"], qty, "transfer_in", actor,
+            ref_type="transfer", ref_id=group, unit_cost_cents=avg,
+            note=note)
+        _erp_staff_audit(
+            conn, actor, "inventory.replenishment_transfer_confirmed",
+            "item", item["id"],
+            "replenishment transfer %s: %s %s from %s to %s"
+            % (group, _erp_fmt_qty(qty), item["sku"], src["code"],
+               dst["code"]))
+        result["ok"] = True
+        result["transfer_ref"] = group
+        created += 1
+        results.append(result)
+    conn.commit()
+    conn.close()
+    failed = len(results) - created
+    return jsonify(
+        ok=failed == 0,
+        partial=created > 0 and failed > 0,
+        created_count=created,
+        failed_count=failed,
+        results=results)
+
+
 # ---------- Wave 3 Ops 1: demand planning depth (Depts 4 + 2) ----------
 # Design: hidden_files/gap-analysis-ops.md §2, enterprise-gaps-design.md
 # §3.2. Starts empty: no rows are seeded and no service level or seasonal
@@ -97658,6 +100211,13 @@ def erp_update_recipe(recipe_id):
                   "unit": l["unit"], "notes": l["notes"]} for l in old_lines]
     notes = data.get("notes")
     notes = recipe["notes"] if notes is None else (notes or "").strip()
+    # Tier 1 module 8: snapshot the old version's lines so the
+    # auto-logged change entry can say whether lines changed.
+    _old_line_key = sorted(
+        (l["item_id"], float(l["qty_per_batch"]), l["unit"],
+         l["notes"])
+        for l in _erp_recipe_lines(conn, recipe_id,
+                                   recipe["version"]))
     conn.execute(
         "UPDATE erp_recipes SET name = ?, batch_size_bags = ?, version = ?,"
         " notes = ?, label_approved = 0, label_approved_version = NULL,"
@@ -97669,6 +100229,31 @@ def erp_update_recipe(recipe_id):
             " qty_per_batch, unit, notes) VALUES (?, ?, ?, ?, ?, ?)",
             (recipe_id, new_version, ln["item_id"], ln["qty_per_batch"],
              ln["unit"], ln["notes"]))
+    # Tier 1 module 8 hook: log this edit as an effective recipe
+    # change (same transaction; response shape unchanged).
+    _changed = []
+    if name != recipe["name"]:
+        _changed.append("name")
+    if batch_size != float(recipe["batch_size_bags"]):
+        _changed.append("batch size")
+    if notes != recipe["notes"]:
+        _changed.append("notes")
+    _new_line_key = sorted(
+        (ln["item_id"], float(ln["qty_per_batch"]), ln["unit"],
+         ln["notes"]) for ln in clean)
+    if _new_line_key != _old_line_key:
+        _changed.append("ingredient lines")
+    _erp_log_recipe_change(
+        conn, recipe_id, "recipe",
+        "Recipe edited to v%d%s" % (
+            new_version,
+            (": " + ", ".join(_changed) + " changed")
+            if _changed else " (no field changes detected)"),
+        "Edited via the recipe form. The new version starts with "
+        "the nutritional label unapproved; health-department "
+        "approval is required again before the flavor can be "
+        "added to the website.",
+        actor, "auto_recipe_edit", recipe_version=new_version)
     conn.commit()
     _erp_apply_auto_serving_grams(conn, recipe_id)
     row = conn.execute("SELECT * FROM erp_recipes WHERE id = ?",
@@ -97777,6 +100362,25 @@ def erp_update_recipe_label_settings(recipe_id):
             " label_approved_version = NULL, label_approved_at = NULL,"
             " label_approved_by = NULL WHERE id = ?",
             (name, serving_size, serving_grams, servings_per_bag, recipe_id))
+        # Tier 1 module 8 hook: a printed-label change logs itself
+        # as an effective label change (same transaction).
+        _label_changed = []
+        if name != recipe["name"]:
+            _label_changed.append("name")
+        if serving_size != recipe["serving_size"]:
+            _label_changed.append("serving size")
+        if serving_grams != recipe["serving_grams"]:
+            _label_changed.append("serving weight")
+        if servings_per_bag != recipe["servings_per_bag"]:
+            _label_changed.append("servings per bag")
+        _erp_log_recipe_change(
+            conn, recipe_id, "label",
+            "Label settings changed: " + ", ".join(_label_changed),
+            "Changed via label settings. The health-department "
+            "label approval was cleared and must be granted again "
+            "before the flavor can be added to the website.",
+            actor, "auto_label_settings",
+            recipe_version=int(recipe["version"]))
     else:
         conn.execute(
             "UPDATE erp_recipes SET name = ?, serving_size = ?, serving_grams = ?,"
@@ -99736,6 +102340,1055 @@ def erp_batch_schedule(batch_id):
     return jsonify(batch=out)
 
 
+# ---------------- Tier 1 module 3: capacity-constrained
+# production scheduling ----------------
+# Finite scheduling beside the existing systems, not instead of them:
+# the production calendar still judges planned BATCHES against the
+# daily/per-machine caps, the production board still sums in-production
+# wholesale orders by flavor, and work orders still track execution.
+# This module adds the missing booking layer: admin-entered resources
+# (kettle/shift/line/other, batches_per_day NULL = capacity not set,
+# never invented; the register starts empty), schedule rows booked
+# against a resource/day, a per-day-per-resource capacity view with
+# overload flags, open-demand shown beside what is already scheduled,
+# and an advisory suggester. Advisory-first throughout: suggestions
+# write nothing; an explicit confirm creates schedule rows through the
+# normal create endpoint, and a schedule row never creates a batch,
+# work order, or order by itself.
+
+_ERP_PROD_RESOURCE_KINDS = ("kettle", "shift", "line", "other")
+_ERP_PROD_SCHEDULE_SOURCES = ("manual", "forecast", "order")
+_ERP_PROD_SCHEDULE_STATUSES = ("planned", "confirmed", "done",
+                               "cancelled")
+# planned -> confirmed -> done; cancel from planned/confirmed;
+# done/cancelled are terminal. Same-status is an idempotent no-op.
+_ERP_PROD_SCHEDULE_TRANSITIONS = {
+    "planned": ("planned", "confirmed", "cancelled"),
+    "confirmed": ("confirmed", "done", "cancelled"),
+    "done": ("done",),
+    "cancelled": ("cancelled",),
+}
+
+
+def _erp_prod_sched_int(value, field, minimum=None):
+    """Strict whole-number parse: (int, None) or (None, error)."""
+    if isinstance(value, bool):
+        return None, "%s must be a whole number" % field
+    try:
+        iv = int(value)
+    except (TypeError, ValueError):
+        return None, "%s must be a whole number" % field
+    if isinstance(value, float) and value != iv:
+        return None, "%s must be a whole number" % field
+    if isinstance(value, str) and value.strip() not in (
+            str(iv), "+%d" % iv):
+        return None, "%s must be a whole number" % field
+    if minimum is not None and iv < minimum:
+        return None, "%s must be at least %d" % (field, minimum)
+    return iv, None
+
+
+def _erp_prod_resource_dict(r):
+    return {
+        "id": r["id"], "name": r["name"], "kind": r["kind"],
+        "batches_per_day": (int(r["batches_per_day"])
+                            if r["batches_per_day"] is not None
+                            else None),
+        "capacity_set": r["batches_per_day"] is not None,
+        "active": bool(r["active"]), "notes": r["notes"] or "",
+        "created_by": r["created_by"] or "",
+        "created_at": r["created_at"] or "",
+        "updated_by": r["updated_by"] or "",
+        "updated_at": r["updated_at"] or "",
+    }
+
+
+def _erp_prod_schedule_dict(conn, r):
+    recipe = (_erp_get_recipe(conn, r["recipe_id"])
+              if r["recipe_id"] else None)
+    resource = None
+    if r["resource_id"]:
+        resource = conn.execute(
+            "SELECT * FROM erp_prod_resources WHERE id = ?",
+            (r["resource_id"],)).fetchone()
+    return {
+        "id": r["id"], "scheduled_date": r["scheduled_date"],
+        "resource_id": r["resource_id"],
+        "resource_name": resource["name"] if resource else None,
+        "recipe_id": r["recipe_id"],
+        "recipe_name": recipe["name"] if recipe else None,
+        "flavor": r["flavor"] or "",
+        "batches": int(r["batches"]),
+        "bags_planned": (float(r["bags_planned"])
+                         if r["bags_planned"] is not None else None),
+        "source": r["source"], "source_ref": r["source_ref"],
+        "status": r["status"], "sequence": int(r["sequence"] or 0),
+        "notes": r["notes"] or "",
+        "created_by": r["created_by"] or "",
+        "created_at": r["created_at"] or "",
+        "updated_by": r["updated_by"] or "",
+        "updated_at": r["updated_at"] or "",
+    }
+
+
+def _erp_prod_resource_fields(data, existing=None):
+    """Validate resource input. Returns (fields, error). On update,
+    absent keys keep the existing value; batches_per_day may be set
+    to null/'' to clear it back to 'capacity not set'."""
+    base = dict(existing) if existing else {}
+    out = {}
+    if "name" in data or not existing:
+        name = str(data.get("name") or "").strip()
+        if not name:
+            return None, "name is required"
+        out["name"] = name[:120]
+    else:
+        out["name"] = base["name"]
+    if "kind" in data or not existing:
+        kind = str(data.get("kind") or "other").strip().lower()
+        if kind not in _ERP_PROD_RESOURCE_KINDS:
+            return None, "kind must be one of %s" % (
+                ", ".join(_ERP_PROD_RESOURCE_KINDS))
+        out["kind"] = kind
+    else:
+        out["kind"] = base["kind"]
+    if "batches_per_day" in data:
+        raw = data.get("batches_per_day")
+        if raw is None or (isinstance(raw, str) and not raw.strip()):
+            out["batches_per_day"] = None
+        else:
+            iv, err = _erp_prod_sched_int(raw, "batches_per_day", 1)
+            if err:
+                return None, err
+            out["batches_per_day"] = iv
+    elif existing:
+        out["batches_per_day"] = base["batches_per_day"]
+    else:
+        out["batches_per_day"] = None
+    if "active" in data:
+        out["active"] = 1 if data.get("active") else 0
+    elif existing:
+        out["active"] = int(base["active"])
+    else:
+        out["active"] = 1
+    if "notes" in data or not existing:
+        out["notes"] = str(data.get("notes") or "").strip()[:500]
+    else:
+        out["notes"] = base["notes"] or ""
+    return out, None
+
+
+@app.get("/api/erp/production/resources")
+def erp_prod_resources_list():
+    """Scheduling resources (kettles/shifts/lines). Starts empty --
+    an admin adds the real ones; batches_per_day null = capacity
+    not set, shown as such, never as 0."""
+    actor, err = _erp_check_perm("batches.read")
+    if err:
+        return err
+    conn = db()
+    rows = conn.execute(
+        "SELECT * FROM erp_prod_resources"
+        " ORDER BY active DESC, kind, name, id").fetchall()
+    conn.close()
+    return jsonify(resources=[_erp_prod_resource_dict(r) for r in rows])
+
+
+@app.post("/api/erp/production/resources")
+def erp_prod_resources_create():
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    fields, ferr = _erp_prod_resource_fields(data)
+    if ferr:
+        return jsonify(error=ferr), 400
+    conn = db()
+    now = datetime.now(timezone.utc).isoformat()
+    cur = conn.execute(
+        "INSERT INTO erp_prod_resources (name, kind, batches_per_day,"
+        " active, notes, created_by, created_at, updated_by, updated_at)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (fields["name"], fields["kind"], fields["batches_per_day"],
+         fields["active"], fields["notes"], actor, now, actor, now))
+    rid = cur.lastrowid
+    _erp_staff_audit(
+        conn, actor, "production.resource_created", "prod_resource", rid,
+        "added scheduling resource %s (%s, capacity %s)"
+        % (fields["name"], fields["kind"],
+           ("%d batches/day" % fields["batches_per_day"])
+           if fields["batches_per_day"] is not None else "not set"))
+    conn.commit()
+    row = conn.execute("SELECT * FROM erp_prod_resources WHERE id = ?",
+                       (rid,)).fetchone()
+    conn.close()
+    return jsonify(resource=_erp_prod_resource_dict(row)), 201
+
+
+@app.post("/api/erp/production/resources/<int:resource_id>/update")
+def erp_prod_resources_update(resource_id):
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    conn = db()
+    existing = conn.execute(
+        "SELECT * FROM erp_prod_resources WHERE id = ?",
+        (resource_id,)).fetchone()
+    if not existing:
+        conn.close()
+        return jsonify(error="resource not found"), 404
+    fields, ferr = _erp_prod_resource_fields(data, existing)
+    if ferr:
+        conn.close()
+        return jsonify(error=ferr), 400
+    now = datetime.now(timezone.utc).isoformat()
+    conn.execute(
+        "UPDATE erp_prod_resources SET name = ?, kind = ?,"
+        " batches_per_day = ?, active = ?, notes = ?, updated_by = ?,"
+        " updated_at = ? WHERE id = ?",
+        (fields["name"], fields["kind"], fields["batches_per_day"],
+         fields["active"], fields["notes"], actor, now, resource_id))
+    _erp_staff_audit(
+        conn, actor, "production.resource_updated", "prod_resource",
+        resource_id,
+        "updated scheduling resource %s (%s, capacity %s, %s)"
+        % (fields["name"], fields["kind"],
+           ("%d batches/day" % fields["batches_per_day"])
+           if fields["batches_per_day"] is not None else "not set",
+           "active" if fields["active"] else "inactive"))
+    conn.commit()
+    row = conn.execute("SELECT * FROM erp_prod_resources WHERE id = ?",
+                       (resource_id,)).fetchone()
+    conn.close()
+    return jsonify(resource=_erp_prod_resource_dict(row))
+
+
+@app.delete("/api/erp/production/resources/<int:resource_id>")
+def erp_prod_resources_delete(resource_id):
+    """Admin delete, only while no schedule row references the
+    resource; otherwise deactivate it so history keeps its name."""
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    conn = db()
+    existing = conn.execute(
+        "SELECT * FROM erp_prod_resources WHERE id = ?",
+        (resource_id,)).fetchone()
+    if not existing:
+        conn.close()
+        return jsonify(error="resource not found"), 404
+    used = conn.execute(
+        "SELECT COUNT(*) AS n FROM erp_prod_schedule"
+        " WHERE resource_id = ?", (resource_id,)).fetchone()["n"]
+    if used:
+        conn.close()
+        return jsonify(
+            error="resource has %d schedule row(s); deactivate it"
+                  " instead of deleting" % used), 409
+    conn.execute("DELETE FROM erp_prod_resources WHERE id = ?",
+                 (resource_id,))
+    _erp_staff_audit(
+        conn, actor, "production.resource_deleted", "prod_resource",
+        resource_id,
+        "deleted scheduling resource %s" % existing["name"])
+    conn.commit()
+    conn.close()
+    return jsonify(ok=True, deleted_id=resource_id)
+
+
+def _erp_prod_schedule_fields(conn, data, existing=None):
+    """Validate schedule input against the DB. Returns (fields,
+    error, status_code). bags_planned is always computed server-side
+    from the recipe batch size when known, else null -- a client-sent
+    bags figure is never trusted."""
+    base = dict(existing) if existing else {}
+
+    def pick(key, default=None):
+        if key in data:
+            return data.get(key)
+        return base.get(key, default)
+
+    out = {}
+    raw_date = pick("scheduled_date")
+    sched = _erp_parse_sched_date(raw_date) if raw_date else None
+    if not sched:
+        return None, "scheduled_date must be YYYY-MM-DD", 400
+    out["scheduled_date"] = sched
+    raw_resource = pick("resource_id")
+    if raw_resource is None or raw_resource == "":
+        out["resource_id"] = None
+    else:
+        rid, ierr = _erp_prod_sched_int(raw_resource, "resource_id", 1)
+        if ierr:
+            return None, ierr, 400
+        resource = conn.execute(
+            "SELECT * FROM erp_prod_resources WHERE id = ?",
+            (rid,)).fetchone()
+        if not resource:
+            return None, "resource not found", 400
+        # Booking new work on an inactive resource is refused; an
+        # existing row keeping its (since-deactivated) resource is not.
+        if not resource["active"] and (
+                not existing or base.get("resource_id") != rid):
+            return None, "resource is inactive", 400
+        out["resource_id"] = rid
+    raw_recipe = pick("recipe_id")
+    recipe = None
+    if raw_recipe is None or raw_recipe == "":
+        out["recipe_id"] = None
+    else:
+        rec_id, ierr = _erp_prod_sched_int(raw_recipe, "recipe_id", 1)
+        if ierr:
+            return None, ierr, 400
+        recipe = _erp_get_recipe(conn, rec_id)
+        if not recipe:
+            return None, "recipe not found", 400
+        out["recipe_id"] = rec_id
+    flavor = str(pick("flavor", "") or "").strip()
+    if not flavor and recipe:
+        flavor = _erp_recipe_flavor_name(recipe["name"])
+    if not flavor:
+        return None, "flavor or recipe_id is required", 400
+    out["flavor"] = flavor[:120]
+    batches, ierr = _erp_prod_sched_int(pick("batches"), "batches", 1)
+    if ierr:
+        return None, ierr, 400
+    out["batches"] = batches
+    batch_size = float(recipe["batch_size_bags"] or 0) if recipe else 0.0
+    out["bags_planned"] = (round(batches * batch_size, 2)
+                           if batch_size > 0 else None)
+    source = str(pick("source", "manual") or "manual").strip().lower()
+    if source not in _ERP_PROD_SCHEDULE_SOURCES:
+        return None, "source must be one of %s" % (
+            ", ".join(_ERP_PROD_SCHEDULE_SOURCES)), 400
+    out["source"] = source
+    raw_ref = pick("source_ref")
+    source_ref = (str(raw_ref).strip()[:120]
+                  if raw_ref is not None and str(raw_ref).strip()
+                  else None)
+    if source == "order" and source_ref:
+        oid, ierr = _erp_prod_sched_int(source_ref, "source_ref", 1)
+        if ierr:
+            return None, "source_ref must be a wholesale order id", 400
+        order = conn.execute(
+            "SELECT id FROM erp_wholesale_orders WHERE id = ?",
+            (oid,)).fetchone()
+        if not order:
+            return None, "wholesale order not found", 400
+        source_ref = str(oid)
+    out["source_ref"] = source_ref
+    status = str(pick("status", "planned") or "planned").strip().lower()
+    if status not in _ERP_PROD_SCHEDULE_STATUSES:
+        return None, "status must be one of %s" % (
+            ", ".join(_ERP_PROD_SCHEDULE_STATUSES)), 400
+    if existing:
+        allowed = _ERP_PROD_SCHEDULE_TRANSITIONS[base["status"]]
+        if status not in allowed:
+            return None, ("cannot move a %s schedule row to %s"
+                          % (base["status"], status)), 400
+        # Terminal rows are history: fields freeze with the status.
+        if base["status"] in ("done", "cancelled") and any(
+                key in data for key in (
+                    "scheduled_date", "resource_id", "recipe_id",
+                    "flavor", "batches", "source", "source_ref",
+                    "sequence", "notes")):
+            return None, ("%s schedule rows cannot be edited"
+                          % base["status"]), 400
+    elif status not in ("planned", "confirmed"):
+        return None, ("a new schedule row starts planned or confirmed,"
+                      " not %s" % status), 400
+    out["status"] = status
+    if "sequence" in data and data.get("sequence") is not None:
+        seq, ierr = _erp_prod_sched_int(data.get("sequence"),
+                                        "sequence", 0)
+        if ierr:
+            return None, ierr, 400
+        out["sequence"] = seq
+    elif existing:
+        out["sequence"] = int(base.get("sequence") or 0)
+    else:
+        row = conn.execute(
+            "SELECT COALESCE(MAX(sequence), 0) AS m"
+            " FROM erp_prod_schedule WHERE scheduled_date = ?"
+            " AND resource_id IS ?",
+            (out["scheduled_date"], out["resource_id"])).fetchone()
+        out["sequence"] = int(row["m"] or 0) + 1
+    out["notes"] = str(pick("notes", "") or "").strip()[:500]
+    return out, None, None
+
+
+@app.get("/api/erp/production/schedule")
+def erp_prod_schedule_list():
+    """Schedule rows, optionally ?from=&to=&status=. Default window
+    is today..today+13 (same as the production calendar)."""
+    actor, err = _erp_check_perm("batches.read")
+    if err:
+        return err
+    today = datetime.now(timezone.utc).date()
+    from_s = (request.args.get("from") or "").strip() or today.isoformat()
+    to_s = (request.args.get("to") or "").strip() or (
+        today + timedelta(days=13)).isoformat()
+    try:
+        from_d = datetime.strptime(from_s, "%Y-%m-%d").date()
+        to_d = datetime.strptime(to_s, "%Y-%m-%d").date()
+    except (TypeError, ValueError):
+        return jsonify(error="from/to must be YYYY-MM-DD"), 400
+    if to_d < from_d:
+        return jsonify(error="to must not be before from"), 400
+    status = (request.args.get("status") or "").strip().lower()
+    if status and status not in _ERP_PROD_SCHEDULE_STATUSES:
+        return jsonify(error="unknown status"), 400
+    conn = db()
+    sql = ("SELECT * FROM erp_prod_schedule"
+           " WHERE scheduled_date >= ? AND scheduled_date <= ?")
+    params = [from_s, to_s]
+    if status:
+        sql += " AND status = ?"
+        params.append(status)
+    sql += " ORDER BY scheduled_date, resource_id, sequence, id"
+    rows = conn.execute(sql, params).fetchall()
+    out = [_erp_prod_schedule_dict(conn, r) for r in rows]
+    conn.close()
+    return jsonify({"from": from_s, "to": to_s, "schedule": out})
+
+
+@app.post("/api/erp/production/schedule")
+def erp_prod_schedule_create():
+    """Book schedule rows (batches.write, same gate as batches).
+    This is also the explicit confirm path for suggester proposals:
+    the UI posts each accepted proposal here with status confirmed.
+    Creating a row creates no batch or work order."""
+    actor, err = _erp_check_perm("batches.write")
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    conn = db()
+    fields, ferr, code = _erp_prod_schedule_fields(conn, data)
+    if ferr:
+        conn.close()
+        return jsonify(error=ferr), code
+    now = datetime.now(timezone.utc).isoformat()
+    cur = conn.execute(
+        "INSERT INTO erp_prod_schedule (scheduled_date, resource_id,"
+        " recipe_id, flavor, batches, bags_planned, source, source_ref,"
+        " status, sequence, notes, created_by, created_at, updated_by,"
+        " updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (fields["scheduled_date"], fields["resource_id"],
+         fields["recipe_id"], fields["flavor"], fields["batches"],
+         fields["bags_planned"], fields["source"], fields["source_ref"],
+         fields["status"], fields["sequence"], fields["notes"],
+         actor, now, actor, now))
+    sid = cur.lastrowid
+    _erp_staff_audit(
+        conn, actor, "production.schedule_created", "prod_schedule", sid,
+        "scheduled %d batch(es) of %s on %s (%s, %s)"
+        % (fields["batches"], fields["flavor"],
+           fields["scheduled_date"], fields["source"],
+           fields["status"]))
+    conn.commit()
+    row = conn.execute("SELECT * FROM erp_prod_schedule WHERE id = ?",
+                       (sid,)).fetchone()
+    out = _erp_prod_schedule_dict(conn, row)
+    conn.close()
+    return jsonify(schedule=out), 201
+
+
+@app.post("/api/erp/production/schedule/<int:schedule_id>/update")
+def erp_prod_schedule_update(schedule_id):
+    actor, err = _erp_check_perm("batches.write")
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    conn = db()
+    existing = conn.execute(
+        "SELECT * FROM erp_prod_schedule WHERE id = ?",
+        (schedule_id,)).fetchone()
+    if not existing:
+        conn.close()
+        return jsonify(error="schedule row not found"), 404
+    fields, ferr, code = _erp_prod_schedule_fields(conn, data, existing)
+    if ferr:
+        conn.close()
+        return jsonify(error=ferr), code
+    now = datetime.now(timezone.utc).isoformat()
+    conn.execute(
+        "UPDATE erp_prod_schedule SET scheduled_date = ?,"
+        " resource_id = ?, recipe_id = ?, flavor = ?, batches = ?,"
+        " bags_planned = ?, source = ?, source_ref = ?, status = ?,"
+        " sequence = ?, notes = ?, updated_by = ?, updated_at = ?"
+        " WHERE id = ?",
+        (fields["scheduled_date"], fields["resource_id"],
+         fields["recipe_id"], fields["flavor"], fields["batches"],
+         fields["bags_planned"], fields["source"], fields["source_ref"],
+         fields["status"], fields["sequence"], fields["notes"],
+         actor, now, schedule_id))
+    action = ("production.schedule_status"
+              if fields["status"] != existing["status"]
+              else "production.schedule_updated")
+    _erp_staff_audit(
+        conn, actor, action, "prod_schedule", schedule_id,
+        "schedule row %d: %d batch(es) of %s on %s, %s -> %s"
+        % (schedule_id, fields["batches"], fields["flavor"],
+           fields["scheduled_date"], existing["status"],
+           fields["status"]))
+    conn.commit()
+    row = conn.execute("SELECT * FROM erp_prod_schedule WHERE id = ?",
+                       (schedule_id,)).fetchone()
+    out = _erp_prod_schedule_dict(conn, row)
+    conn.close()
+    return jsonify(schedule=out)
+
+
+@app.post("/api/erp/production/schedule/<int:schedule_id>/status")
+def erp_prod_schedule_status(schedule_id):
+    """Status transition only (planned->confirmed->done, cancel from
+    planned/confirmed; done/cancelled terminal)."""
+    actor, err = _erp_check_perm("batches.write")
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    if "status" not in data:
+        return jsonify(error="status is required"), 400
+    conn = db()
+    existing = conn.execute(
+        "SELECT * FROM erp_prod_schedule WHERE id = ?",
+        (schedule_id,)).fetchone()
+    if not existing:
+        conn.close()
+        return jsonify(error="schedule row not found"), 404
+    fields, ferr, code = _erp_prod_schedule_fields(
+        conn, {"status": data.get("status")}, existing)
+    if ferr:
+        conn.close()
+        return jsonify(error=ferr), code
+    now = datetime.now(timezone.utc).isoformat()
+    conn.execute(
+        "UPDATE erp_prod_schedule SET status = ?, updated_by = ?,"
+        " updated_at = ? WHERE id = ?",
+        (fields["status"], actor, now, schedule_id))
+    _erp_staff_audit(
+        conn, actor, "production.schedule_status", "prod_schedule",
+        schedule_id,
+        "schedule row %d (%s on %s): %s -> %s"
+        % (schedule_id, existing["flavor"], existing["scheduled_date"],
+           existing["status"], fields["status"]))
+    conn.commit()
+    row = conn.execute("SELECT * FROM erp_prod_schedule WHERE id = ?",
+                       (schedule_id,)).fetchone()
+    out = _erp_prod_schedule_dict(conn, row)
+    conn.close()
+    return jsonify(schedule=out)
+
+
+def _erp_prod_open_demand(conn):
+    """Open wholesale demand needing production, grouped by flavor +
+    due date. Orders not yet in production count their unshipped
+    order-line bags; in-production orders count their not-yet-done
+    production-checklist bags (the production board's own figures),
+    falling back to unshipped lines when no checklist exists.
+    Ready/shipped/picked-up/cancelled orders need no production.
+    Finished stock and already-scheduled bags are reported BESIDE the
+    demand, never netted into a coverage claim here: stock and
+    schedule rows are not allocated to specific orders, so claiming
+    an order is 'covered' would be a guess."""
+    orders = conn.execute(
+        "SELECT w.*, COALESCE(f.status, w.status, 'new') AS fstatus,"
+        " a.name AS customer_name FROM erp_wholesale_orders w"
+        " LEFT JOIN erp_order_fulfillment f"
+        " ON f.order_source = 'wholesale' AND f.order_id = w.id"
+        " LEFT JOIN erp_wholesale_accounts a ON a.id = w.account_id"
+        " WHERE COALESCE(f.status, w.status, 'new') IN"
+        " ('new', 'submitted', 'accepted', 'in_production',"
+        "  'partially_shipped')"
+        " ORDER BY w.id").fetchall()
+    groups = {}
+    for o in orders:
+        lines = []
+        if o["fstatus"] == "in_production":
+            prod = conn.execute(
+                "SELECT * FROM erp_order_production_lines"
+                " WHERE order_id = ? AND done = 0 ORDER BY id",
+                (o["id"],)).fetchall()
+            if prod:
+                lines = [(l["flavor_name"], float(l["qty_bags"] or 0))
+                         for l in prod]
+        if not lines:
+            lines = [(l["flavor_name"],
+                      float(l["qty_bags"] or 0)
+                      - float(l["qty_shipped"] or 0))
+                     for l in conn.execute(
+                         "SELECT * FROM erp_wholesale_order_lines"
+                         " WHERE order_id = ? ORDER BY id",
+                         (o["id"],)).fetchall()]
+        for flavor, qty in lines:
+            if qty <= 0 or not (flavor or "").strip():
+                continue
+            due = (o["due_date"] or "").strip()
+            key = (_erp_flavor_key(flavor), due)
+            g = groups.get(key)
+            if not g:
+                g = {"flavor": flavor.strip(), "due_date": due or None,
+                     "demand_bags": 0.0, "order_ids": [],
+                     "orders": []}
+                groups[key] = g
+            g["demand_bags"] += qty
+            if o["id"] not in g["order_ids"]:
+                g["order_ids"].append(o["id"])
+                g["orders"].append({
+                    "order_id": o["id"],
+                    "order_number": o["order_number"],
+                    "customer": o["customer_name"] or "",
+                    "status": o["fstatus"], "due_date": due or None})
+    # Per-flavor context: recipe/batch size, finished stock (null
+    # when the flavor has no finished-goods item -- unknown, not 0),
+    # and planned/confirmed scheduled bags (null-bags rows counted
+    # separately, never treated as 0 bags of coverage).
+    recipes = conn.execute(
+        "SELECT * FROM erp_recipes WHERE active = 1 ORDER BY name"
+    ).fetchall()
+    scheduled = {}
+    for r in conn.execute(
+            "SELECT * FROM erp_prod_schedule"
+            " WHERE status IN ('planned', 'confirmed')").fetchall():
+        slot = scheduled.setdefault(
+            _erp_flavor_key(r["flavor"]),
+            {"planned_bags": 0.0, "confirmed_bags": 0.0,
+             "planned_batches": 0, "confirmed_batches": 0,
+             "unknown_bags_rows": 0})
+        slot[r["status"] + "_batches"] += int(r["batches"])
+        if r["bags_planned"] is None:
+            slot["unknown_bags_rows"] += 1
+        else:
+            slot[r["status"] + "_bags"] += float(r["bags_planned"])
+    out = []
+    for g in groups.values():
+        key = _erp_flavor_key(g["flavor"])
+        recipe = None
+        for r in recipes:
+            if _erp_flavor_key(_erp_recipe_flavor_name(r["name"])) == key:
+                recipe = r
+                break
+        fg = _erp_recipe_finished_item(conn, recipe) if recipe else None
+        slot = scheduled.get(key) or {
+            "planned_bags": 0.0, "confirmed_bags": 0.0,
+            "planned_batches": 0, "confirmed_batches": 0,
+            "unknown_bags_rows": 0}
+        g["demand_bags"] = round(g["demand_bags"], 2)
+        g["recipe_id"] = recipe["id"] if recipe else None
+        g["batch_size_bags"] = (float(recipe["batch_size_bags"] or 0)
+                                if recipe else None)
+        if g["batch_size_bags"] == 0:
+            g["batch_size_bags"] = None
+        g["finished_stock_bags"] = (
+            round(_erp_on_hand(conn, fg["id"]), 2) if fg else None)
+        g["planned_scheduled_bags"] = round(slot["planned_bags"], 2)
+        g["confirmed_scheduled_bags"] = round(slot["confirmed_bags"], 2)
+        g["planned_scheduled_batches"] = slot["planned_batches"]
+        g["confirmed_scheduled_batches"] = slot["confirmed_batches"]
+        g["scheduled_unknown_bags_rows"] = slot["unknown_bags_rows"]
+        out.append(g)
+    out.sort(key=lambda g: (g["due_date"] is None, g["due_date"] or "",
+                            g["flavor"].lower()))
+    return out
+
+
+@app.get("/api/erp/production/schedule/capacity")
+def erp_prod_schedule_capacity():
+    """Per day per resource: capacity (null = not set), planned +
+    confirmed batches, utilization % (null when capacity is unset --
+    never invented), overload (true/false when capacity is set, null
+    when it is not: unknown, not 'fine'), and the rows. Plus open
+    wholesale demand beside finished stock and already-scheduled
+    bags, with no coverage claim (see _erp_prod_open_demand)."""
+    actor, err = _erp_check_perm("batches.read")
+    if err:
+        return err
+    today = datetime.now(timezone.utc).date()
+    from_s = (request.args.get("from") or "").strip() or today.isoformat()
+    to_s = (request.args.get("to") or "").strip() or (
+        today + timedelta(days=13)).isoformat()
+    try:
+        from_d = datetime.strptime(from_s, "%Y-%m-%d").date()
+        to_d = datetime.strptime(to_s, "%Y-%m-%d").date()
+    except (TypeError, ValueError):
+        return jsonify(error="from/to must be YYYY-MM-DD"), 400
+    if to_d < from_d:
+        return jsonify(error="to must not be before from"), 400
+    if (to_d - from_d).days > 61:
+        return jsonify(error="range must be 62 days or less"), 400
+    conn = db()
+    resources = conn.execute(
+        "SELECT * FROM erp_prod_resources ORDER BY kind, name, id"
+    ).fetchall()
+    rows = conn.execute(
+        "SELECT * FROM erp_prod_schedule"
+        " WHERE scheduled_date >= ? AND scheduled_date <= ?"
+        " ORDER BY scheduled_date, resource_id, sequence, id",
+        (from_s, to_s)).fetchall()
+    by_day_resource = {}
+    for r in rows:
+        by_day_resource.setdefault(
+            (r["scheduled_date"], r["resource_id"]), []).append(r)
+    days = []
+    cur = from_d
+    while cur <= to_d:
+        ds = cur.isoformat()
+        entries = []
+        # Active resources show every day (empty days are the point
+        # of a capacity view); inactive ones only when they still
+        # carry rows that day; unassigned rows get their own bucket.
+        shown = [r for r in resources
+                 if r["active"] or (ds, r["id"]) in by_day_resource]
+        buckets = [(r["id"], r) for r in shown]
+        if (ds, None) in by_day_resource:
+            buckets.append((None, None))
+        for rid, resource in buckets:
+            day_rows = by_day_resource.get((ds, rid), [])
+            planned = sum(int(r["batches"]) for r in day_rows
+                          if r["status"] == "planned")
+            confirmed = sum(int(r["batches"]) for r in day_rows
+                            if r["status"] == "confirmed")
+            total = planned + confirmed
+            capacity = (int(resource["batches_per_day"])
+                        if resource is not None
+                        and resource["batches_per_day"] is not None
+                        else None)
+            entries.append({
+                "resource_id": rid,
+                "resource_name": (resource["name"]
+                                  if resource else "Unassigned"),
+                "kind": resource["kind"] if resource else None,
+                "active": (bool(resource["active"])
+                           if resource else None),
+                "capacity_batches": capacity,
+                "capacity_set": capacity is not None,
+                "planned_batches": planned,
+                "confirmed_batches": confirmed,
+                "total_batches": total,
+                "utilization_pct": (round(100.0 * total / capacity, 1)
+                                    if capacity else None),
+                "overload": (total > capacity
+                             if capacity is not None else None),
+                "rows": [_erp_prod_schedule_dict(conn, r)
+                         for r in day_rows],
+            })
+        days.append({"date": ds, "resources": entries})
+        cur += timedelta(days=1)
+    demand = _erp_prod_open_demand(conn)
+    conn.close()
+    return jsonify({
+        "from": from_s, "to": to_s,
+        "resources": [_erp_prod_resource_dict(r) for r in resources],
+        "days": days,
+        "unassigned_demand": demand,
+        "note": ("Utilization and overload are null where capacity is"
+                 " not set -- set batches/day on the resource to judge"
+                 " the day. Demand is shown beside finished stock and"
+                 " already-scheduled bags without a coverage claim:"
+                 " stock and schedule rows are not allocated to"
+                 " specific orders."),
+    })
+
+
+@app.post("/api/erp/production/schedule/suggest")
+def erp_prod_schedule_suggest():
+    """Admin advisory suggester: proposes day/resource/batch
+    assignments for open wholesale demand (earliest due first; a
+    resource/day already running the flavor is preferred to cut
+    changeovers), optionally plus the first statistical-forecast week
+    per flavor. Respects set capacity (existing planned+confirmed
+    rows consume it first); what cannot fit is listed unscheduled,
+    and proposals on a capacity-unset resource are flagged as such.
+    Writes NOTHING -- confirming a proposal is a separate explicit
+    POST to /api/erp/production/schedule with status confirmed."""
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    today = datetime.now(timezone.utc).date()
+    from_s = str(data.get("from") or "").strip() or today.isoformat()
+    try:
+        from_d = datetime.strptime(from_s, "%Y-%m-%d").date()
+    except (TypeError, ValueError):
+        return jsonify(error="from must be YYYY-MM-DD"), 400
+    days_n, ierr = _erp_prod_sched_int(data.get("days", 14), "days", 1)
+    if ierr or days_n > 31:
+        return jsonify(error="days must be a whole number from 1 to 31"), 400
+    include_forecast = bool(data.get("include_forecast"))
+    to_d = from_d + timedelta(days=days_n - 1)
+    conn = db()
+    resources = [r for r in conn.execute(
+        "SELECT * FROM erp_prod_resources WHERE active = 1"
+        " ORDER BY kind, name, id").fetchall()]
+    # Existing load + sequence counters + flavors already running
+    # per day/resource (changeover preference).
+    load = {}
+    seq_next = {}
+    running = {}
+    for r in conn.execute(
+            "SELECT * FROM erp_prod_schedule"
+            " WHERE scheduled_date >= ? AND scheduled_date <= ?"
+            " AND status IN ('planned', 'confirmed')",
+            (from_s, to_d.isoformat())).fetchall():
+        key = (r["scheduled_date"], r["resource_id"])
+        load[key] = load.get(key, 0) + int(r["batches"])
+        seq_next[key] = max(seq_next.get(key, 0), int(r["sequence"] or 0))
+        running.setdefault(key, set()).add(_erp_flavor_key(r["flavor"]))
+    demand = _erp_prod_open_demand(conn)
+    # Demand items in earliest-due order. Netting is per flavor and
+    # labelled: finished stock (when known) and already-scheduled
+    # known bags reduce what still needs suggesting, order demand
+    # first, forecast after. Unknown stock/bags never net.
+    items = []
+    for g in demand:
+        items.append({
+            "flavor": g["flavor"], "recipe_id": g["recipe_id"],
+            "batch_size_bags": g["batch_size_bags"],
+            "demand_bags": g["demand_bags"],
+            "finished_stock_bags": g["finished_stock_bags"],
+            "already_scheduled_bags": round(
+                g["planned_scheduled_bags"]
+                + g["confirmed_scheduled_bags"], 2),
+            "scheduled_unknown_bags_rows":
+                g["scheduled_unknown_bags_rows"],
+            "due_date": g["due_date"], "source": "order",
+            "order_ids": g["order_ids"],
+            "source_ref": (str(g["order_ids"][0])
+                           if len(g["order_ids"]) == 1 else None),
+        })
+    forecast_note = ""
+    if include_forecast:
+        fc = _erp_statistical_forecast(conn)
+        by_flavor = {}
+        for row in fc["forecasts"]:
+            if not row["forecast"]:
+                continue
+            slot = by_flavor.setdefault(
+                _erp_flavor_key(row["flavor"]),
+                {"flavor": row["flavor"], "qty": 0.0,
+                 "week_start": row["forecast"][0]["week_start"]})
+            slot["qty"] += float(row["forecast"][0]["qty"] or 0)
+        recipes = conn.execute(
+            "SELECT * FROM erp_recipes WHERE active = 1 ORDER BY name"
+        ).fetchall()
+        sched_bags = {}
+        for r in conn.execute(
+                "SELECT flavor, COALESCE(SUM(bags_planned), 0) AS b"
+                " FROM erp_prod_schedule"
+                " WHERE status IN ('planned', 'confirmed')"
+                " AND bags_planned IS NOT NULL GROUP BY flavor").fetchall():
+            k = _erp_flavor_key(r["flavor"])
+            sched_bags[k] = sched_bags.get(k, 0.0) + float(r["b"] or 0)
+        fc_items = []
+        for key, slot in by_flavor.items():
+            if slot["qty"] <= 0:
+                continue
+            recipe = None
+            for r in recipes:
+                if _erp_flavor_key(
+                        _erp_recipe_flavor_name(r["name"])) == key:
+                    recipe = r
+                    break
+            fg = (_erp_recipe_finished_item(conn, recipe)
+                  if recipe else None)
+            batch_size = (float(recipe["batch_size_bags"] or 0)
+                          if recipe else 0.0)
+            fc_items.append({
+                "flavor": slot["flavor"],
+                "recipe_id": recipe["id"] if recipe else None,
+                "batch_size_bags": batch_size or None,
+                "demand_bags": round(slot["qty"], 2),
+                "finished_stock_bags": (
+                    round(_erp_on_hand(conn, fg["id"]), 2)
+                    if fg else None),
+                "already_scheduled_bags": round(
+                    sched_bags.get(key, 0.0), 2),
+                "scheduled_unknown_bags_rows": 0,
+                "due_date": slot["week_start"], "source": "forecast",
+                "order_ids": [], "source_ref": slot["week_start"],
+            })
+        fc_items.sort(key=lambda i: (i["due_date"], i["flavor"].lower()))
+        items.extend(fc_items)
+        forecast_note = (
+            " Forecast demand is the first statistical-forecast week"
+            " per flavor (base bags, all channels summed; flavors"
+            " without enough data contribute nothing).")
+    # Per-flavor netting pools, consumed in item order.
+    pools = {}
+    for it in items:
+        key = _erp_flavor_key(it["flavor"])
+        if key not in pools:
+            pools[key] = {
+                "stock": it["finished_stock_bags"],
+                "scheduled": it["already_scheduled_bags"],
+            }
+    suggestions = []
+    unscheduled = []
+    demand_summary = []
+    horizon = [from_d + timedelta(days=i) for i in range(days_n)]
+    for it in items:
+        key = _erp_flavor_key(it["flavor"])
+        pool = pools[key]
+        net = float(it["demand_bags"])
+        stock_used = 0.0
+        if pool["stock"] is not None and pool["stock"] > 0 and net > 0:
+            stock_used = min(pool["stock"], net)
+            pool["stock"] -= stock_used
+            net -= stock_used
+        sched_used = 0.0
+        if pool["scheduled"] > 0 and net > 0:
+            sched_used = min(pool["scheduled"], net)
+            pool["scheduled"] -= sched_used
+            net -= sched_used
+        summary = dict(it)
+        summary["stock_netted_bags"] = round(stock_used, 2)
+        summary["scheduled_netted_bags"] = round(sched_used, 2)
+        summary["net_bags"] = round(max(0.0, net), 2)
+        demand_summary.append(summary)
+        if net <= 0:
+            continue
+        if not it["batch_size_bags"]:
+            unscheduled.append({
+                "flavor": it["flavor"], "source": it["source"],
+                "due_date": it["due_date"],
+                "order_ids": it["order_ids"],
+                "net_bags": round(net, 2), "batches": None,
+                "reason": ("no recipe with a batch size for this"
+                           " flavor -- bags cannot be converted to"
+                           " batches honestly")})
+            continue
+        batches_left = int(net // it["batch_size_bags"])
+        if net - batches_left * it["batch_size_bags"] > 1e-9:
+            batches_left += 1
+        if not resources:
+            unscheduled.append({
+                "flavor": it["flavor"], "source": it["source"],
+                "due_date": it["due_date"],
+                "order_ids": it["order_ids"],
+                "net_bags": round(net, 2), "batches": batches_left,
+                "reason": ("no scheduling resources yet -- add your"
+                           " kettles/shifts first")})
+            continue
+        due_d = None
+        if it["due_date"]:
+            try:
+                due_d = datetime.strptime(
+                    it["due_date"], "%Y-%m-%d").date()
+            except (TypeError, ValueError):
+                due_d = None
+        # Earliest day first; within a day prefer a resource already
+        # running this flavor (fewer changeovers), then the one with
+        # the most set capacity left. Capacity-unset resources are
+        # only used when no set-capacity slot fits, and flagged.
+        while batches_left > 0:
+            placed = False
+            for day in horizon:
+                ds = day.isoformat()
+                capped = []
+                for r in resources:
+                    if r["batches_per_day"] is None:
+                        continue
+                    remaining = (int(r["batches_per_day"])
+                                 - load.get((ds, r["id"]), 0))
+                    if remaining > 0:
+                        capped.append((
+                            0 if key in running.get((ds, r["id"]), set())
+                            else 1,
+                            -remaining, r["id"], r, remaining))
+                if not capped:
+                    continue
+                capped.sort(key=lambda c: (c[0], c[1], c[2]))
+                _pref, _neg, _rid, resource, remaining = capped[0]
+                take = min(remaining, batches_left)
+                load_key = (ds, resource["id"])
+                load[load_key] = load.get(load_key, 0) + take
+                seq_next[load_key] = seq_next.get(load_key, 0) + 1
+                same_flavor = key in running.get(load_key, set())
+                running.setdefault(load_key, set()).add(key)
+                flags = []
+                if due_d and day > due_d:
+                    flags.append("after_due_date")
+                if due_d and due_d < from_d:
+                    flags.append("overdue_demand")
+                suggestions.append({
+                    "scheduled_date": ds,
+                    "resource_id": resource["id"],
+                    "resource_name": resource["name"],
+                    "recipe_id": it["recipe_id"],
+                    "flavor": it["flavor"], "batches": take,
+                    "bags_planned": round(
+                        take * it["batch_size_bags"], 2),
+                    "source": it["source"],
+                    "source_ref": it["source_ref"],
+                    "order_ids": it["order_ids"],
+                    "due_date": it["due_date"],
+                    "sequence": seq_next[load_key],
+                    "capacity_set": True, "flags": flags,
+                    "note": ("same flavor already running here --"
+                             " grouped to cut changeovers"
+                             if same_flavor else ""),
+                })
+                batches_left -= take
+                placed = True
+                break
+            if placed:
+                continue
+            uncapped = [r for r in resources
+                        if r["batches_per_day"] is None]
+            if uncapped:
+                resource = uncapped[0]
+                ds = from_s
+                load_key = (ds, resource["id"])
+                seq_next[load_key] = seq_next.get(load_key, 0) + 1
+                flags = ["capacity_not_set"]
+                if due_d and from_d > due_d:
+                    flags.append("overdue_demand")
+                suggestions.append({
+                    "scheduled_date": ds,
+                    "resource_id": resource["id"],
+                    "resource_name": resource["name"],
+                    "recipe_id": it["recipe_id"],
+                    "flavor": it["flavor"], "batches": batches_left,
+                    "bags_planned": round(
+                        batches_left * it["batch_size_bags"], 2),
+                    "source": it["source"],
+                    "source_ref": it["source_ref"],
+                    "order_ids": it["order_ids"],
+                    "due_date": it["due_date"],
+                    "sequence": seq_next[load_key],
+                    "capacity_set": False, "flags": flags,
+                    "note": ("capacity not set on this resource --"
+                             " fit cannot be verified"),
+                })
+                batches_left = 0
+                break
+            unscheduled.append({
+                "flavor": it["flavor"], "source": it["source"],
+                "due_date": it["due_date"],
+                "order_ids": it["order_ids"],
+                "net_bags": round(net, 2), "batches": batches_left,
+                "reason": ("set capacity in the %d-day window is"
+                           " full" % days_n)})
+            batches_left = 0
+    conn.close()
+    return jsonify({
+        "from": from_s, "to": to_d.isoformat(), "days": days_n,
+        "include_forecast": include_forecast,
+        "suggestions": suggestions, "unscheduled": unscheduled,
+        "demand": demand_summary, "writes_nothing": True,
+        "note": ("Advisory only -- nothing was written. Confirming a"
+                 " proposal creates a confirmed schedule row through"
+                 " the normal create endpoint; it creates no batch or"
+                 " work order. Net bags = demand minus finished stock"
+                 " (where known) minus already-scheduled known bags,"
+                 " per flavor; unknown stock or unknown-bags schedule"
+                 " rows never net. Earliest due first; a resource/day"
+                 " already running the flavor is preferred to cut"
+                 " changeovers." + forecast_note),
+    })
+
+
 # ---------------- ERP Phase 3: Order hub + wholesale CRM ----------------
 
 _ERP_FULFILLMENT_STATUSES = ("new", "submitted", "accepted", "in_production", "ready", "shipped",
@@ -101173,6 +104826,800 @@ def erp_delivery_route_delete_stop(route_id, stop_id):
     out = _erp_route_dict(conn, row)
     conn.close()
     return jsonify(route=out)
+
+
+# ---------- Tier 1 module 10: transportation management ----------
+# Freight cost tracking + delivery stop sequencing. Existing systems
+# this extends, not duplicates: Shippo label purchase
+# (_create_shippo_label_detailed -- it already knew the purchased
+# rate's cost/carrier/service and threw them away; it now records a
+# freight row on success), delivery routes + stops above (sequence
+# numbers already exist; this adds an advisory ZIP-order suggestion
+# and an explicit admin apply), wholesale shipping_cents and PO
+# freight_cents (left exactly as they are -- the freight register is
+# the carrier-bill record, it rewrites neither order totals nor PO
+# landed cost). Gating: reads orders.read (the Order hub gate, same
+# as delivery routes; freight margin is order-hub data, and
+# accounting.read would hide it from the staff who ship); writes
+# admin-only, like other master registers. Money is integer cents.
+# charged_cents NULL means "what the customer paid is unknown" --
+# margin is then null, never a fake zero.
+_ERP_FREIGHT_DIRECTIONS = ("outbound", "inbound")
+_ERP_FREIGHT_REF_TYPES = ("online_order", "wholesale_order", "po",
+                          "manual")
+_ERP_FREIGHT_NOTE = (
+    "Cost is what the carrier charged us; charged is what the "
+    "customer paid for shipping. Charged blank means unknown -- "
+    "margin shows as unknown for those rows, never zero. Shippo "
+    "label purchases record a row automatically with the rate "
+    "Shippo returned; fill in charged (and the order link if it is "
+    "missing) by editing the row. Inbound rows record carrier bills "
+    "for purchase orders; they do not change PO landed cost.")
+_ERP_SEQUENCE_NOTE = (
+    "ZIP-order heuristic only: stops sorted by destination ZIP "
+    "(same ZIP grouped together, current order kept inside a ZIP), "
+    "stops with no ZIP last. This is NOT route optimization -- it "
+    "knows nothing about streets, distance, traffic, or drive time. "
+    "Real route optimization is a bought mapping service, not this. "
+    "Viewing the suggestion writes nothing; applying it is an "
+    "explicit admin confirm.")
+
+
+def _erp_freight_record_shippo(address_to, total_qty, order_ref,
+                               carrier, service, tracking_number,
+                               cost_cents, weight_oz):
+    """Auto-capture one purchased Shippo label as a freight row.
+
+    Called by _create_shippo_label_detailed on SUCCESS only, with
+    the purchased rate's amount -- the only cost Shippo returns.
+    No cost returned means no row: a freight cost is never
+    invented. Dedupes on tracking number (a re-recorded label is
+    the same shipment). Charged stays NULL (unknown) until a caller
+    that knows it links the row, or an admin edits it. NEVER
+    raises: freight bookkeeping must not break order completion,
+    exactly like the label itself.
+    """
+    try:
+        if cost_cents is None:
+            return
+        cost_cents = int(cost_cents)
+        if cost_cents < 0:
+            return
+        tracking = (tracking_number or "").strip() or None
+        addr = address_to or {}
+        state = (addr.get("state") or "").strip().upper()
+        if not re.fullmatch(r"[A-Z]{2}", state):
+            state = None
+        zip_code = (addr.get("zip") or "").strip()[:12] or None
+        try:
+            bags = float(total_qty) if total_qty else None
+        except (TypeError, ValueError):
+            bags = None
+        if bags is not None and bags <= 0:
+            bags = None
+        notes = "Auto-captured from Shippo label purchase"
+        if order_ref:
+            notes += " (order ref %s)" % str(order_ref)[:80]
+        conn = db()
+        try:
+            if tracking and conn.execute(
+                    "SELECT 1 FROM erp_freight_shipments"
+                    " WHERE tracking_number = ?",
+                    (tracking,)).fetchone():
+                return
+            now = datetime.now(timezone.utc).isoformat()
+            conn.execute(
+                "INSERT INTO erp_freight_shipments (ship_date, carrier,"
+                " service, tracking_number, direction, order_ref_type,"
+                " order_ref_id, dest_state, dest_zip, weight_oz, bags,"
+                " cost_cents, charged_cents, notes, created_by,"
+                " created_at) VALUES (?, ?, ?, ?, 'outbound',"
+                " 'manual', NULL, ?, ?, ?, ?, ?, NULL, ?,"
+                " 'shippo-auto', ?)",
+                (datetime.now(timezone.utc).date().isoformat(),
+                 (carrier or "").strip()[:80] or "Shippo",
+                 (service or "").strip()[:80] or None,
+                 tracking, state, zip_code,
+                 float(weight_oz) if weight_oz else None, bags,
+                 cost_cents, notes, now))
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception as e:
+        print("[freight] Shippo auto-capture failed: %s" % (e,),
+              flush=True)
+
+
+def _erp_freight_link_shippo(conn, tracking_number, ref_type, ref_id,
+                             charged_cents=None):
+    """Link an auto-captured Shippo freight row to its order.
+
+    Matches by tracking number and only touches a row still
+    unlinked ('manual') or already linked to the same order, so a
+    manual correction is never overwritten. charged_cents is set
+    only when the caller actually knows it and the row does not
+    have one yet. No row (label mocked, cost not returned, tracking
+    blank) is a silent no-op. NEVER raises into the order flow.
+    """
+    try:
+        tracking = (tracking_number or "").strip()
+        if not tracking:
+            return
+        if ref_type not in _ERP_FREIGHT_REF_TYPES:
+            return
+        if ref_type == "manual":
+            ref_id = None
+        conn.execute(
+            "UPDATE erp_freight_shipments SET order_ref_type = ?,"
+            " order_ref_id = ?,"
+            " charged_cents = CASE WHEN charged_cents IS NULL"
+            "   AND ? IS NOT NULL THEN ? ELSE charged_cents END,"
+            " updated_by = 'shippo-auto', updated_at = ?"
+            " WHERE tracking_number = ?"
+            " AND (order_ref_type = 'manual'"
+            "      OR (order_ref_type = ? AND order_ref_id IS ?))",
+            (ref_type, ref_id, charged_cents, charged_cents,
+             datetime.now(timezone.utc).isoformat(), tracking,
+             ref_type, ref_id))
+    except Exception as e:
+        print("[freight] Shippo link failed: %s" % (e,), flush=True)
+
+
+def _erp_freight_bags_known(conn, row):
+    """Bag count for cost-per-bag, or None when unknown.
+
+    The row's own bags first (entered, or the Shippo label's bag
+    count); otherwise derived from a linked order (online
+    total_qty, wholesale line bags). PO/manual rows without bags
+    stay unknown -- PO line quantities are units, not bags.
+    """
+    if row["bags"] is not None and float(row["bags"]) > 0:
+        return float(row["bags"])
+    ref_type, ref_id = row["order_ref_type"], row["order_ref_id"]
+    if not ref_id:
+        return None
+    if ref_type == "online_order":
+        o = conn.execute("SELECT total_qty FROM orders WHERE id = ?",
+                         (ref_id,)).fetchone()
+        if o and (o["total_qty"] or 0) > 0:
+            return float(o["total_qty"])
+    elif ref_type == "wholesale_order":
+        w = conn.execute(
+            "SELECT COALESCE(SUM(qty_bags), 0) AS bags"
+            " FROM erp_wholesale_order_lines WHERE order_id = ?",
+            (ref_id,)).fetchone()
+        if w and float(w["bags"] or 0) > 0:
+            return float(w["bags"])
+    return None
+
+
+def _erp_freight_dict(conn, row, duplicate_tracking=None):
+    d = dict(row)
+    charged = row["charged_cents"]
+    d["margin_cents"] = (int(charged) - int(row["cost_cents"])
+                         if charged is not None else None)
+    d["bags_known"] = _erp_freight_bags_known(conn, row)
+    flags = []
+    if charged is not None and int(row["cost_cents"]) > int(charged):
+        flags.append("loss")
+    if not (row["tracking_number"] or "").strip():
+        flags.append("missing_tracking")
+    if duplicate_tracking and \
+            (row["tracking_number"] or "").strip() in duplicate_tracking:
+        flags.append("duplicate_tracking")
+    d["flags"] = flags
+    return d
+
+
+def _erp_freight_validate(conn, data, existing=None):
+    """Validate a freight payload. Returns (values, error).
+
+    PUT is a partial update: fields absent from the payload keep
+    their existing values. Explicit null clears a nullable field.
+    """
+    def pick(key, default=None):
+        if key in data:
+            return data[key]
+        if existing is not None:
+            return existing[key]
+        return default
+
+    def as_cents(key, required):
+        val = pick(key)
+        if val is None or val == "":
+            if required:
+                return None, "%s is required" % key
+            return None, None
+        if isinstance(val, bool):
+            return None, "%s must be a whole number of cents" % key
+        try:
+            cents = int(val)
+        except (TypeError, ValueError):
+            return None, "%s must be a whole number of cents" % key
+        if isinstance(val, float) and val != cents:
+            return None, "%s must be a whole number of cents" % key
+        if cents < 0:
+            return None, "%s cannot be negative" % key
+        return cents, None
+
+    def as_positive_number(key, maximum):
+        val = pick(key)
+        if val is None or val == "":
+            return None, None
+        if isinstance(val, bool):
+            return None, "%s must be a number" % key
+        try:
+            num = float(val)
+        except (TypeError, ValueError):
+            return None, "%s must be a number" % key
+        if num <= 0 or num > maximum:
+            return None, "%s must be above 0 and at most %s" % (
+                key, maximum)
+        return num, None
+
+    def as_text(key, maximum, required=False):
+        val = pick(key)
+        if val is None:
+            val = ""
+        if not isinstance(val, str):
+            val = str(val)
+        val = val.strip()
+        if required and not val:
+            return None, "%s is required" % key
+        if len(val) > maximum:
+            return None, "%s is too long (max %d characters)" % (
+                key, maximum)
+        return (val or None) if not required else val, None
+
+    ship_date = pick("ship_date")
+    if not isinstance(ship_date, str) or not ship_date.strip():
+        return None, "ship_date is required (YYYY-MM-DD)"
+    ship_date = ship_date.strip()
+    try:
+        parsed = datetime.strptime(ship_date, "%Y-%m-%d").date()
+    except ValueError:
+        return None, "ship_date must be a real date (YYYY-MM-DD)"
+    if parsed.isoformat() != ship_date:
+        return None, "ship_date must be YYYY-MM-DD"
+
+    carrier, err = as_text("carrier", 80, required=True)
+    if err:
+        return None, err
+    service, err = as_text("service", 80)
+    if err:
+        return None, err
+    tracking, err = as_text("tracking_number", 120)
+    if err:
+        return None, err
+    notes_val = pick("notes", "")
+    if notes_val is None:
+        notes_val = ""
+    notes = str(notes_val).strip()
+    if len(notes) > 500:
+        return None, "notes is too long (max 500 characters)"
+
+    direction = pick("direction", "outbound") or "outbound"
+    if direction not in _ERP_FREIGHT_DIRECTIONS:
+        return None, "direction must be outbound or inbound"
+    ref_type = pick("order_ref_type", "manual") or "manual"
+    if ref_type not in _ERP_FREIGHT_REF_TYPES:
+        return None, ("order_ref_type must be online_order, "
+                      "wholesale_order, po, or manual")
+    ref_id = pick("order_ref_id")
+    if ref_id in ("", 0):
+        ref_id = None
+    if ref_id is not None:
+        if isinstance(ref_id, bool):
+            return None, "order_ref_id must be a number"
+        try:
+            ref_id = int(ref_id)
+        except (TypeError, ValueError):
+            return None, "order_ref_id must be a number"
+        if ref_id <= 0:
+            return None, "order_ref_id must be above 0"
+    if ref_type == "manual":
+        if ref_id is not None:
+            return None, ("a manual shipment has no order link -- "
+                          "pick an order type or clear order_ref_id")
+    elif ref_id is not None:
+        table = {"online_order": "orders",
+                 "wholesale_order": "erp_wholesale_orders",
+                 "po": "erp_purchase_orders"}[ref_type]
+        if not conn.execute(
+                "SELECT 1 FROM %s WHERE id = ?" % table,
+                (ref_id,)).fetchone():
+            return None, "no %s with id %d" % (ref_type, ref_id)
+
+    dest_state, err = as_text("dest_state", 2)
+    if err:
+        return None, err
+    if dest_state is not None:
+        dest_state = dest_state.upper()
+        if not re.fullmatch(r"[A-Z]{2}", dest_state):
+            return None, "dest_state must be a 2-letter state code"
+    dest_zip, err = as_text("dest_zip", 10)
+    if err:
+        return None, err
+    if dest_zip is not None and not re.fullmatch(
+            r"\d{5}(-\d{4})?", dest_zip):
+        return None, "dest_zip must be a 5-digit ZIP (or ZIP+4)"
+
+    weight_oz, err = as_positive_number("weight_oz", 100000)
+    if err:
+        return None, err
+    bags, err = as_positive_number("bags", 100000)
+    if err:
+        return None, err
+    cost_cents, err = as_cents("cost_cents", required=True)
+    if err:
+        return None, err
+    charged_cents, err = as_cents("charged_cents", required=False)
+    if err:
+        return None, err
+
+    return {
+        "ship_date": ship_date, "carrier": carrier,
+        "service": service, "tracking_number": tracking,
+        "direction": direction, "order_ref_type": ref_type,
+        "order_ref_id": ref_id, "dest_state": dest_state,
+        "dest_zip": dest_zip, "weight_oz": weight_oz, "bags": bags,
+        "cost_cents": cost_cents, "charged_cents": charged_cents,
+        "notes": notes,
+    }, None
+
+
+def _erp_freight_filter_args():
+    """Shared from/to/direction/carrier filters. (clauses, params,
+    error) -- error is a ready (resp, code) tuple or None."""
+    clauses, params = [], []
+    for arg, op in (("from", ">="), ("to", "<=")):
+        val = (request.args.get(arg) or "").strip()
+        if val:
+            try:
+                parsed = datetime.strptime(val, "%Y-%m-%d").date()
+            except ValueError:
+                return None, None, (jsonify(
+                    error="%s must be YYYY-MM-DD" % arg), 400)
+            if parsed.isoformat() != val:
+                return None, None, (jsonify(
+                    error="%s must be YYYY-MM-DD" % arg), 400)
+            clauses.append("ship_date %s ?" % op)
+            params.append(val)
+    direction = (request.args.get("direction") or "").strip()
+    if direction:
+        if direction not in _ERP_FREIGHT_DIRECTIONS:
+            return None, None, (jsonify(
+                error="direction must be outbound or inbound"), 400)
+        clauses.append("direction = ?")
+        params.append(direction)
+    carrier = (request.args.get("carrier") or "").strip()
+    if carrier:
+        clauses.append("carrier = ?")
+        params.append(carrier)
+    return clauses, params, None
+
+
+def _erp_freight_duplicate_tracking(conn):
+    return {r["tracking_number"] for r in conn.execute(
+        "SELECT tracking_number FROM erp_freight_shipments"
+        " WHERE tracking_number IS NOT NULL"
+        " AND TRIM(tracking_number) != ''"
+        " GROUP BY tracking_number HAVING COUNT(*) > 1").fetchall()}
+
+
+@app.get("/api/erp/freight-shipments")
+def erp_freight_shipments_list():
+    actor, err = _erp_check_perm("orders.read")
+    if err:
+        return err
+    clauses, params, ferr = _erp_freight_filter_args()
+    if ferr:
+        return ferr
+    query = (request.args.get("q") or "").strip()
+    if query:
+        like = "%" + query + "%"
+        clauses.append("(carrier LIKE ? OR service LIKE ?"
+                       " OR tracking_number LIKE ? OR notes LIKE ?"
+                       " OR dest_zip LIKE ? OR dest_state LIKE ?)")
+        params.extend([like] * 6)
+    conn = db()
+    sql = "SELECT * FROM erp_freight_shipments"
+    if clauses:
+        sql += " WHERE " + " AND ".join(clauses)
+    sql += " ORDER BY ship_date DESC, id DESC"
+    rows = conn.execute(sql, params).fetchall()
+    dupes = _erp_freight_duplicate_tracking(conn)
+    out = [_erp_freight_dict(conn, r, dupes) for r in rows]
+    conn.close()
+    return jsonify(shipments=out, note=_ERP_FREIGHT_NOTE)
+
+
+@app.post("/api/erp/freight-shipments")
+def erp_freight_shipment_create():
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    data = request.get_json(force=True, silent=True) or {}
+    conn = db()
+    values, verr = _erp_freight_validate(conn, data)
+    if verr:
+        conn.close()
+        return jsonify(error=verr), 400
+    now = datetime.now(timezone.utc).isoformat()
+    cur = conn.execute(
+        "INSERT INTO erp_freight_shipments (ship_date, carrier,"
+        " service, tracking_number, direction, order_ref_type,"
+        " order_ref_id, dest_state, dest_zip, weight_oz, bags,"
+        " cost_cents, charged_cents, notes, created_by, created_at)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (values["ship_date"], values["carrier"], values["service"],
+         values["tracking_number"], values["direction"],
+         values["order_ref_type"], values["order_ref_id"],
+         values["dest_state"], values["dest_zip"],
+         values["weight_oz"], values["bags"], values["cost_cents"],
+         values["charged_cents"], values["notes"], actor, now))
+    _erp_staff_audit(
+        conn, actor, "orders.freight_created", "freight_shipment",
+        cur.lastrowid,
+        "%s %s freight %s cost %dc%s" % (
+            values["direction"], values["carrier"],
+            values["tracking_number"] or "(no tracking)",
+            values["cost_cents"],
+            "" if values["charged_cents"] is None
+            else " charged %dc" % values["charged_cents"]))
+    row = conn.execute("SELECT * FROM erp_freight_shipments"
+                       " WHERE id = ?", (cur.lastrowid,)).fetchone()
+    dupes = _erp_freight_duplicate_tracking(conn)
+    out = _erp_freight_dict(conn, row, dupes)
+    conn.commit()
+    conn.close()
+    return jsonify(shipment=out), 201
+
+
+@app.put("/api/erp/freight-shipments/<int:shipment_id>")
+def erp_freight_shipment_update(shipment_id):
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    data = request.get_json(force=True, silent=True) or {}
+    conn = db()
+    existing = conn.execute(
+        "SELECT * FROM erp_freight_shipments WHERE id = ?",
+        (shipment_id,)).fetchone()
+    if not existing:
+        conn.close()
+        return jsonify(error="freight shipment not found"), 404
+    values, verr = _erp_freight_validate(conn, data, existing)
+    if verr:
+        conn.close()
+        return jsonify(error=verr), 400
+    now = datetime.now(timezone.utc).isoformat()
+    conn.execute(
+        "UPDATE erp_freight_shipments SET ship_date = ?, carrier = ?,"
+        " service = ?, tracking_number = ?, direction = ?,"
+        " order_ref_type = ?, order_ref_id = ?, dest_state = ?,"
+        " dest_zip = ?, weight_oz = ?, bags = ?, cost_cents = ?,"
+        " charged_cents = ?, notes = ?, updated_by = ?,"
+        " updated_at = ? WHERE id = ?",
+        (values["ship_date"], values["carrier"], values["service"],
+         values["tracking_number"], values["direction"],
+         values["order_ref_type"], values["order_ref_id"],
+         values["dest_state"], values["dest_zip"],
+         values["weight_oz"], values["bags"], values["cost_cents"],
+         values["charged_cents"], values["notes"], actor, now,
+         shipment_id))
+    _erp_staff_audit(
+        conn, actor, "orders.freight_updated", "freight_shipment",
+        shipment_id,
+        "%s %s freight %s cost %dc%s" % (
+            values["direction"], values["carrier"],
+            values["tracking_number"] or "(no tracking)",
+            values["cost_cents"],
+            "" if values["charged_cents"] is None
+            else " charged %dc" % values["charged_cents"]))
+    row = conn.execute("SELECT * FROM erp_freight_shipments"
+                       " WHERE id = ?", (shipment_id,)).fetchone()
+    dupes = _erp_freight_duplicate_tracking(conn)
+    out = _erp_freight_dict(conn, row, dupes)
+    conn.commit()
+    conn.close()
+    return jsonify(shipment=out)
+
+
+@app.delete("/api/erp/freight-shipments/<int:shipment_id>")
+def erp_freight_shipment_delete(shipment_id):
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    conn = db()
+    row = conn.execute("SELECT * FROM erp_freight_shipments"
+                       " WHERE id = ?", (shipment_id,)).fetchone()
+    if not row:
+        conn.close()
+        return jsonify(error="freight shipment not found"), 404
+    _erp_staff_audit(
+        conn, actor, "orders.freight_deleted", "freight_shipment",
+        shipment_id,
+        "%s %s freight %s cost %dc deleted" % (
+            row["direction"], row["carrier"],
+            row["tracking_number"] or "(no tracking)",
+            row["cost_cents"]))
+    conn.execute("DELETE FROM erp_freight_shipments WHERE id = ?",
+                 (shipment_id,))
+    conn.commit()
+    conn.close()
+    return jsonify(ok=True)
+
+
+def _erp_freight_group_stats(rows):
+    """Cost/charged/margin for one group of freight rows.
+
+    Margin covers only rows whose charged amount is known, and is
+    None when no row in the group knows it -- unknown is never
+    averaged in as zero. missing_charged_count says how many rows
+    the margin does NOT cover.
+    """
+    count = len(rows)
+    total_cost = sum(int(r["cost_cents"]) for r in rows)
+    known = [r for r in rows if r["charged_cents"] is not None]
+    total_charged = (sum(int(r["charged_cents"]) for r in known)
+                     if known else None)
+    margin = (total_charged - sum(int(r["cost_cents"]) for r in known)
+              if known else None)
+    return {
+        "shipment_count": count,
+        "total_cost_cents": total_cost,
+        "total_charged_cents": total_charged,
+        "margin_cents": margin,
+        "charged_known_count": len(known),
+        "missing_charged_count": count - len(known),
+        "avg_cost_cents": (round(total_cost / count)
+                           if count else None),
+    }
+
+
+@app.get("/api/erp/freight-summary")
+def erp_freight_summary():
+    actor, err = _erp_check_perm("orders.read")
+    if err:
+        return err
+    clauses, params, ferr = _erp_freight_filter_args()
+    if ferr:
+        return ferr
+    conn = db()
+    sql = "SELECT * FROM erp_freight_shipments"
+    if clauses:
+        sql += " WHERE " + " AND ".join(clauses)
+    sql += " ORDER BY ship_date, id"
+    rows = conn.execute(sql, params).fetchall()
+
+    def grouped(key_fn):
+        groups = {}
+        for r in rows:
+            groups.setdefault(key_fn(r), []).append(r)
+        out = []
+        for key in sorted(groups):
+            stats = _erp_freight_group_stats(groups[key])
+            stats["key"] = key
+            out.append(stats)
+        return out
+
+    by_carrier = grouped(lambda r: r["carrier"])
+    for g in by_carrier:
+        g["carrier"] = g.pop("key")
+    by_month = grouped(lambda r: (r["ship_date"] or "")[:7])
+    for g in by_month:
+        g["month"] = g.pop("key")
+    by_direction = grouped(lambda r: r["direction"])
+    for g in by_direction:
+        g["direction"] = g.pop("key")
+
+    totals = _erp_freight_group_stats(rows)
+    # Cost per bag over rows whose bag count is actually known.
+    bag_rows = []
+    for r in rows:
+        bags = _erp_freight_bags_known(conn, r)
+        if bags:
+            bag_rows.append((int(r["cost_cents"]), bags))
+    total_bags = sum(b for _c, b in bag_rows)
+    totals["cost_per_bag_cents"] = (
+        round(sum(c for c, _b in bag_rows) / total_bags, 2)
+        if bag_rows and total_bags else None)
+    totals["bags_known_count"] = len(bag_rows)
+    totals["total_bags_known"] = total_bags if bag_rows else None
+
+    # Freight audit: loss shipments, missing tracking, duplicates.
+    dupes = _erp_freight_duplicate_tracking(conn)
+    loss = []
+    missing_tracking = []
+    for r in rows:
+        d = _erp_freight_dict(conn, r, dupes)
+        if "loss" in d["flags"]:
+            d["loss_cents"] = (int(r["cost_cents"])
+                               - int(r["charged_cents"]))
+            loss.append(d)
+        if "missing_tracking" in d["flags"]:
+            missing_tracking.append(d)
+    loss.sort(key=lambda d: -d["loss_cents"])
+    duplicate_tracking = []
+    for tracking in sorted(dupes):
+        ids = [r["id"] for r in rows
+               if (r["tracking_number"] or "").strip() == tracking]
+        # A duplicate pair can straddle the filter window; report
+        # the tracking number with the ids inside this view and the
+        # true register-wide count.
+        total = conn.execute(
+            "SELECT COUNT(*) AS c FROM erp_freight_shipments"
+            " WHERE tracking_number = ?", (tracking,)).fetchone()["c"]
+        if ids:
+            duplicate_tracking.append({
+                "tracking_number": tracking, "count": total,
+                "shipment_ids": ids})
+    conn.close()
+    return jsonify(
+        totals=totals, by_carrier=by_carrier, by_month=by_month,
+        by_direction=by_direction,
+        audit={"loss": loss, "missing_tracking": missing_tracking,
+               "duplicate_tracking": duplicate_tracking},
+        note=_ERP_FREIGHT_NOTE)
+
+
+def _erp_sequence_suggestion(conn, route_row):
+    """Advisory ZIP-order stop sequence for one delivery route.
+
+    Sorts stops by destination ZIP (from the wholesale order's own
+    address record, never re-typed), same ZIP grouped with the
+    current order kept inside the group; stops with no ZIP go last
+    in current order. Writes nothing.
+    """
+    stops = conn.execute(
+        "SELECT * FROM erp_delivery_route_stops WHERE route_id = ?"
+        " ORDER BY sequence, id", (route_row["id"],)).fetchall()
+    entries = []
+    for s in stops:
+        addr, missing = _erp_route_stop_address(conn, s["order_id"])
+        zip_code = ""
+        w = conn.execute(
+            "SELECT address_id FROM erp_wholesale_orders WHERE id = ?",
+            (s["order_id"],)).fetchone()
+        if w and w["address_id"]:
+            a = conn.execute(
+                "SELECT zip FROM erp_wholesale_addresses WHERE id = ?",
+                (w["address_id"],)).fetchone()
+            if a:
+                zip_code = (a["zip"] or "").strip()
+        zip5 = zip_code[:5] if re.fullmatch(
+            r"\d{5}(-\d{4})?", zip_code) else ""
+        brief = _erp_order_brief(conn, "wholesale", s["order_id"])
+        entries.append({
+            "stop_id": s["id"], "order_id": s["order_id"],
+            "order": brief, "order_missing": brief is None,
+            "status": s["status"],
+            "current_sequence": s["sequence"],
+            "delivery_address": addr, "address_missing": missing,
+            "dest_zip": zip5 or None, "zip_missing": not zip5,
+        })
+    suggested = sorted(
+        entries,
+        key=lambda e: (1 if e["zip_missing"] else 0,
+                       e["dest_zip"] or "",
+                       e["current_sequence"], e["stop_id"]))
+    for i, e in enumerate(suggested, 1):
+        e["suggested_sequence"] = i
+        e["changed"] = e["suggested_sequence"] != e["current_sequence"]
+    finished = [e for e in entries
+                if e["status"] in ("delivered", "failed", "skipped")]
+    apply_blocked = None
+    if route_row["status"] not in ("planned", "in_progress"):
+        apply_blocked = ("route is %s -- only a planned or "
+                         "in-progress route can be re-sequenced"
+                         % route_row["status"])
+    elif finished:
+        apply_blocked = ("route already has delivered/failed stops "
+                         "-- finished stops are history and cannot "
+                         "be re-sequenced; move pending stops by "
+                         "hand instead")
+    elif not entries:
+        apply_blocked = "route has no stops"
+    return {
+        "route_id": route_row["id"],
+        "route_date": route_row["route_date"],
+        "route_status": route_row["status"],
+        "method": "zip_order_heuristic",
+        "note": _ERP_SEQUENCE_NOTE,
+        "stops": suggested,
+        "changed_count": sum(1 for e in suggested if e["changed"]),
+        "zip_missing_count": sum(1 for e in suggested
+                                 if e["zip_missing"]),
+        "apply_allowed": apply_blocked is None,
+        "apply_blocked_reason": apply_blocked,
+    }
+
+
+@app.get("/api/erp/routes/sequence-suggestion")
+def erp_route_sequence_suggestion():
+    actor, err = _erp_check_perm("orders.read")
+    if err:
+        return err
+    raw = (request.args.get("route_id") or "").strip()
+    if not raw:
+        return jsonify(error="route_id is required"), 400
+    try:
+        route_id = int(raw)
+    except ValueError:
+        return jsonify(error="route_id must be a number"), 400
+    conn = db()
+    # Same visibility as delivery routes: staff see only routes
+    # they drive.
+    row = _erp_route_row_for(conn, route_id, _erp_route_staff_row())
+    if not row:
+        conn.close()
+        return jsonify(error="route not found"), 404
+    out = _erp_sequence_suggestion(conn, row)
+    conn.close()
+    return jsonify(suggestion=out)
+
+
+@app.post("/api/erp/routes/sequence-suggestion/apply")
+def erp_route_sequence_apply():
+    """Explicit admin confirm: write a stop sequence to a route.
+
+    The suggestion endpoint writes nothing; this is the only write
+    that follows from it, and it takes the exact stop order the
+    admin confirmed. Refuses finished routes and routes with
+    delivered/failed stops (history), and any stop list that is
+    not exactly this route's stops.
+    """
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    data = request.get_json(force=True, silent=True) or {}
+    try:
+        route_id = int(data.get("route_id"))
+    except (TypeError, ValueError):
+        return jsonify(error="route_id is required"), 400
+    stop_ids = data.get("stop_ids")
+    if not isinstance(stop_ids, list) or not stop_ids:
+        return jsonify(error="stop_ids must be a non-empty list"), 400
+    try:
+        stop_ids = [int(s) for s in stop_ids]
+    except (TypeError, ValueError):
+        return jsonify(error="stop_ids must be stop ids"), 400
+    if len(set(stop_ids)) != len(stop_ids):
+        return jsonify(error="stop_ids contains duplicates"), 400
+    conn = db()
+    row = conn.execute("SELECT * FROM erp_delivery_routes WHERE id = ?",
+                       (route_id,)).fetchone()
+    if not row:
+        conn.close()
+        return jsonify(error="route not found"), 404
+    suggestion = _erp_sequence_suggestion(conn, row)
+    if not suggestion["apply_allowed"]:
+        conn.close()
+        return jsonify(error=suggestion["apply_blocked_reason"]), 409
+    current_ids = {e["stop_id"] for e in suggestion["stops"]}
+    if set(stop_ids) != current_ids:
+        conn.close()
+        return jsonify(
+            error="stop_ids must be exactly this route's stops"), 400
+    now = datetime.now(timezone.utc).isoformat()
+    for i, stop_id in enumerate(stop_ids, 1):
+        conn.execute(
+            "UPDATE erp_delivery_route_stops SET sequence = ?,"
+            " updated_by = ?, updated_at = ? WHERE id = ?"
+            " AND route_id = ?",
+            (i, actor, now, stop_id, route_id))
+    _erp_staff_audit(
+        conn, actor, "orders.route_sequence_applied",
+        "delivery_route", route_id,
+        "ZIP-order sequence applied to route #%d (%d stops)"
+        % (route_id, len(stop_ids)))
+    row = conn.execute("SELECT * FROM erp_delivery_routes WHERE id = ?",
+                       (route_id,)).fetchone()
+    out = _erp_route_dict(conn, row)
+    conn.commit()
+    conn.close()
+    return jsonify(route=out, note=_ERP_SEQUENCE_NOTE)
 
 
 # ---------------- route sales (direct store delivery, Dec 1, 2026) ----------------
@@ -104600,17 +109047,21 @@ POPPY_EXCLUDED = {
     'erp_acct_tax_rates': 'config reference data',
     'erp_acct_tax_remittances': 'no list endpoint; child rows of a tax filing',
     'erp_approval_steps': 'step rows of an approval template',
+    'erp_atp_holds': 'allocation hold rows; shown in Order hub Availability (ATP), not a findable record',
     'erp_audit_changes': 'audit/log rows, not a findable record',
     'erp_batch_ingredients': 'line rows of a production batch',
     'erp_batch_orders': 'link rows between a batch and an order; the batch is searchable',
     'erp_company_profile': 'singleton profile, not searchable',
+    'erp_deductions': 'deduction register rows; shown in Order hub Trade promos & deductions, not a findable record',
     'erp_deleted_keys': 'tombstone rows; deleted records never surface',
     'erp_delivery_route_stops': 'stop rows of a delivery route',
+    'erp_demand_forecasts': 'forecast snapshot rows; planning data shown in Reports, not a findable record',
     'erp_document_versions': 'version rows',
     'erp_drop_ship_shipments': 'no list endpoint; shown on purchase-order detail only',
     'erp_edi_as2_messages': 'message rows of an EDI partner',
     'erp_edi_changes': 'change log rows of an EDI document',
     'erp_edi_ssccs': 'label rows of an EDI document',
+    'erp_employee_availability': 'per-person availability windows; shown in HR Workforce scheduling, never searchable',
     'erp_faire_import_log': 'sync log rows',
     'erp_faire_oauth': 'secret/token rows',
     'erp_faire_orders': 'sync rows; the wholesale order is searchable',
@@ -104618,6 +109069,7 @@ POPPY_EXCLUDED = {
     'erp_flavor_categories': 'tiny config rows',
     'erp_fleet_fuel': 'fuel log rows of a vehicle',
     'erp_fleet_maintenance': 'maintenance rows of a vehicle',
+    'erp_freight_shipments': 'freight register rows; shown in Order hub Freight & delivery, not a findable record',
     'erp_fulfillment_history': 'history rows of an order',
     'erp_hr_benefit_eligibility': 'eligibility rows of a benefit plan',
     'erp_hr_benefits': 'per-employee enrollment rows',
@@ -104649,11 +109101,13 @@ POPPY_EXCLUDED = {
     'erp_inv_demand_settings': 'config rows',
     'erp_inventory_count_lines': 'line rows of a count',
     'erp_it_problem_incidents': 'link rows of an IT problem',
+    'erp_item_bins': 'slot assignment rows of an item; shown in Warehouse',
     'erp_item_locations': 'location rows of an item',
     'erp_kit_assemblies': 'no list endpoint; assemblies shown on kit detail only',
     'erp_kit_components': 'component rows of a kit',
     'erp_legal_agreement_items': 'item rows of a legal agreement',
     'erp_legal_compliance': 'no list endpoint; compliance rows',
+    'erp_loc_par_levels': 'config rows; location par levels shown in Inventory Replenishment, not a findable record',
     'erp_login_codes': 'token/secret rows',
     'erp_loyalty_tier_rule_runs': 'rule-run log rows',
     'erp_loyalty_tier_rules': 'config/rule rows',
@@ -104678,14 +109132,20 @@ POPPY_EXCLUDED = {
     'erp_mkt_ticket_replies': 'reply rows of a ticket',
     'erp_mkt_winback_sends': 'send log rows',
     'erp_notification_prefs': 'per-person preference rows',
+    'erp_npi_items': 'planning rows; NPI pipeline shown in Production Recipe changes & NPI, not a findable record',
     'erp_order_fulfillment': 'child rows of an order',
     'erp_order_pickup': 'child rows of an order',
     'erp_order_production_lines': 'line rows of an order',
     'erp_pick_list_lines': 'line rows of a pick list',
+    'erp_pick_wave_lines': 'line rows of a pick wave',
+    'erp_pick_waves': 'picking plan rows; shown in Warehouse, not a findable record',
     'erp_po_lines': 'line rows of a purchase order',
     'erp_price_list_assignments': 'assignment rows of a price list',
     'erp_price_list_lines': 'line rows of a price list',
     'erp_price_list_versions': 'version rows',
+    'erp_prod_resources': 'config rows; scheduling resources shown in Production, not a findable record',
+    'erp_published_shifts': 'confirmed schedule-plan rows; shown in HR Workforce scheduling, not a findable record',
+    'erp_prod_schedule': 'planning rows; production schedule shown in Production, not a findable record',
     'erp_production_settings': 'config rows',
     'erp_qb_config': 'config/sync rows',
     'erp_qb_links': 'sync rows',
@@ -104700,6 +109160,7 @@ POPPY_EXCLUDED = {
     'erp_quality_recall_plan': 'singleton plan, not searchable',
     'erp_quality_spc_measurements': 'measurement rows of an SPC limit',
     'erp_quality_supplier_audit_findings': 'finding rows of a supplier audit',
+    'erp_recipe_changes': 'change-log rows; shown in Production Recipe changes & NPI, not a findable record',
     'erp_recipe_lines': 'line rows of a recipe',
     'erp_reports_esg_values': 'value rows of an ESG metric',
     'erp_retention_policies': 'config rows',
@@ -104719,13 +109180,18 @@ POPPY_EXCLUDED = {
     'erp_security_check_runs': 'audit/log rows, not a findable record',
     'erp_settings_audit': 'audit/log rows, not a findable record',
     'erp_sms_config': 'config rows',
+    'erp_sop_plan_lines': 'line rows of an S&OP plan; planning data shown in Reports, not a findable record',
+    'erp_sop_plans': 'planning rows; S&OP monthly plans shown in Reports, not a findable record',
     'erp_staff_audit': 'audit/log rows, not a findable record',
+    'erp_staffing_config': 'singleton staffing-target config; shown in HR Workforce scheduling, not searchable',
     'erp_staff_perms': 'per-staff permission rows',
     'erp_stripe_webhook_deliveries': 'inbound Stripe webhook delivery log rows, not a findable record',
     'erp_stock_ledger': 'ledger rows',
     'erp_store_delivery_lines': 'line rows of a store delivery',
     'erp_store_settings': 'config rows',
+    'erp_tax_nexus_thresholds': 'config rows; admin-entered nexus thresholds shown in Sales Tax',
     'erp_token_denylist': 'token/secret rows',
+    'erp_trade_promos': 'planning rows; trade promos shown in Order hub Trade promos & deductions, not a findable record',
     'erp_vendor_approval_history': 'history rows of a vendor',
     'erp_vendor_onboarding': 'onboarding rows of a vendor',
     'erp_vendor_portal_tokens': 'secret/token rows',
@@ -106794,22 +111260,43 @@ _ERP_RESET_TABLES = [
     # orders they point at.
     "erp_delivery_routes",
     "erp_delivery_route_stops",
+    # Tier 1 module 10: freight rows point at orders/POs a wipe
+    # removes, so they wipe too, like the routes above.
+    "erp_freight_shipments",
     "erp_kit_assemblies",
     "erp_kit_components",
     "erp_kit_definitions",
     "erp_work_order_steps",
     "erp_work_orders",
+    # Tier 1 module 6: allocation holds reserve against stock and
+    # may point at a wholesale order, both wiped below, so holds
+    # wipe too (children first, before the orders they reference).
+    "erp_atp_holds",
     "erp_wholesale_order_lines",
     "erp_wholesale_orders",
     "erp_wholesale_addresses",
     "erp_wholesale_users",
     "erp_wholesale_accounts",
+    # Tier 1 module 3: schedule rows point at recipes/orders a wipe
+    # removes, so they wipe too; erp_prod_resources survives like the
+    # equipment register (asserted below).
+    "erp_prod_schedule",
     "erp_production_batches",
+    # Tier 1 module 8: recipe changes point at recipes wiped
+    # below, so the log wipes too; erp_npi_items survives as
+    # planning history (asserted below).
+    "erp_recipe_changes",
     "erp_recipe_lines",
     "erp_recipes",
     "erp_barcode_pool",
     "erp_inventory_count_lines",
     "erp_inventory_counts",
+    # Tier 1 module 9: wave lines/waves and slot assignments point
+    # at orders/items/bins a wipe removes, so they wipe too
+    # (children first, before the bins they reference).
+    "erp_pick_wave_lines",
+    "erp_pick_waves",
+    "erp_item_bins",
     "erp_pick_list_lines",
     "erp_pick_lists",
     "erp_cycle_counts",
@@ -106819,6 +111306,9 @@ _ERP_RESET_TABLES = [
     "erp_vendor_portal_submissions",
     "erp_purchase_orders",
     "erp_reorder_rules",
+    # Tier 1 module 4: location pars point at items/locations a wipe
+    # removes, so they wipe too, like the reorder rules above.
+    "erp_loc_par_levels",
     "erp_item_locations",
     "erp_stock_ledger",
     "erp_lots",
@@ -106831,6 +111321,11 @@ _ERP_RESET_TABLES = [
     "erp_store_zreports",
     "erp_store_shifts",
     "erp_store_timeclock",
+    # Tier 1 module 11: confirmed non-store shifts are schedule
+    # plans like the rota below and may point at a store a wipe
+    # removes, so they wipe too; staffing config + availability
+    # survive like the other HR records (asserted below).
+    "erp_published_shifts",
     "erp_store_rota_shifts",
     "erp_store_rota_requests",
     "erp_store_maintenance",
@@ -106874,6 +111369,14 @@ assert "erp_hr_employees" not in _ERP_RESET_TABLES, \
     "erp_hr_employees must survive the reset (HR records)"
 assert "erp_hr_onboarding" not in _ERP_RESET_TABLES, \
     "erp_hr_onboarding must survive the reset (onboarding items)"
+# Tier 1 module 11: staffing config + employee availability are
+# admin/people records like the HR tables above -- a wipe must
+# never erase them. Confirmed published shifts DO wipe (schedule
+# plans, like the rota).
+assert "erp_staffing_config" not in _ERP_RESET_TABLES, \
+    "erp_staffing_config must survive the reset (staffing config)"
+assert "erp_employee_availability" not in _ERP_RESET_TABLES, \
+    "erp_employee_availability must survive the reset (availability)"
 # HR Additions 7: hiring applicants and job roles are people records
 # like the Wave A tables -- a wipe must never erase them.
 assert "erp_hr_applicants" not in _ERP_RESET_TABLES, \
@@ -107147,6 +111650,23 @@ assert "erp_prod_equipment" not in _ERP_RESET_TABLES, \
 # clears transactions, never the caps an admin entered.
 assert "erp_production_settings" not in _ERP_RESET_TABLES, \
     "erp_production_settings must survive the reset (capacity settings)"
+# Tier 1 module 3: scheduling resources are admin-entered capacity
+# config like the equipment register -- they survive a wipe (their
+# schedule rows do not; see _ERP_RESET_TABLES).
+assert "erp_prod_resources" not in _ERP_RESET_TABLES, \
+    "erp_prod_resources must survive the reset (scheduling resources)"
+# Tier 1 module 7: trade promos are planning history and deductions
+# are the accounting-adjacent register explaining short-paid
+# invoices (which themselves survive a wipe) -- neither is wiped.
+# A wipe may orphan account_id; reads show the name as unknown.
+assert "erp_trade_promos" not in _ERP_RESET_TABLES, \
+    "erp_trade_promos must survive the reset (trade promo history)"
+assert "erp_deductions" not in _ERP_RESET_TABLES, \
+    "erp_deductions must survive the reset (deduction register)"
+# Tier 1 module 8: NPI items are planning history like S&OP plans;
+# a wipe may orphan recipe_id and reads show the recipe as removed.
+assert "erp_npi_items" not in _ERP_RESET_TABLES, \
+    "erp_npi_items must survive the reset (NPI pipeline history)"
 # Referral program (Dept 8, SOP 8.25): referral rows are an audit trail
 # and the reward amount is an admin setting -- a wipe clears
 # transactions, never either.
@@ -110733,6 +115253,12 @@ def erp_wholesale_order_shipping_label(order_id):
         "UPDATE erp_wholesale_orders SET shippo_label_url = ?, shippo_tracking_number = ?,"
         " shippo_label_created_at = ?, shipping_cents = ? WHERE id = ?",
         (label_url, tracking or "", now, int(rate_cents or 0), order_id))
+    # Tier 1 module 10: link the auto-captured Shippo freight row.
+    # Charged stays unknown: shipping_cents above is overwritten with
+    # the label cost itself, so it cannot prove what the customer
+    # was charged -- margin would be a fake zero.
+    _erp_freight_link_shippo(conn, tracking, "wholesale_order",
+                             order_id)
     conn.commit()
     conn.close()
     return jsonify(label_url=label_url, tracking_number=tracking or "",
@@ -114687,6 +119213,5237 @@ def erp_report_forecast():
              [f["total_bags_8w"], f["velocity_4w"], f["projection_4w"],
               "yes" if f["has_recent_sales"] else "no"] for f in data["flavors"]])
     return jsonify(data)
+
+
+# ---------- Tier 1 module 1: statistical demand forecasting ----------
+#
+# Channel-split statistical forecast beside the simple-average
+# forecast above. The existing _erp_forecast_flavors computation and
+# the /api/erp/reports/forecast response shape are untouched --
+# Production MRP and the stores labor forecast keep consuming them.
+# This section only ADDS endpoints.
+#
+# Channels are the ones with a real flavor-level sales source:
+#   online    -- _erp_online_sales_rows (orders excluding
+#                paypal-sourced copies UNION ALL captured
+#                paypal_orders, the same de-duplication as
+#                _erp_forecast_flavors), flavors parsed from
+#                items_summary.
+#   wholesale -- erp_wholesale_order_lines joined to their order,
+#                dated by the order's created_at, exactly as
+#                _erp_forecast_flavors reads them.
+#   route     -- completed route visits (erp_route_visit_lines
+#                sold_qty, dated by visited_at). Route sales bill
+#                through an AR invoice, never a wholesale order, so
+#                they do not double-count against wholesale lines.
+# There is no events flavor-sales source in the ERP, so there is no
+# events channel -- omitted rather than faked. Store POS sales
+# (erp_store_sales) exist but are out of scope for this module.
+#
+# History is up to 26 rolling 7-day buckets ending today, the same
+# bucket shape as the 8-week forecast. Leading zero weeks (before a
+# flavor-channel's first sale in the window) are trimmed so a new
+# flavor is not dragged by weeks before it existed; zero weeks
+# after the first sale stay in the series. Method is chosen by
+# weeks WITH sales: Holt linear trend at >= 8, simple exponential
+# smoothing at 4-7, and an explicit insufficient_data state
+# (forecast null, never 0) below 4. The smoothing constants are
+# fixed defaults, labelled in the API note, the UI, and the SOP --
+# they are not fitted per flavor. A seasonal index from the
+# finished-goods item's demand setting is shown only as a labelled
+# adjustment next to the base forecast, never baked into it.
+# Advisory only: nothing here creates orders, POs, or batches.
+
+_ERP_STAT_FORECAST_CHANNELS = ("online", "wholesale", "route")
+_ERP_STAT_HISTORY_WEEKS = 26
+_ERP_STAT_HORIZON_WEEKS = 4
+_ERP_HOLT_ALPHA = 0.4
+_ERP_HOLT_BETA = 0.2
+_ERP_SES_ALPHA = 0.4
+
+
+def _erp_channel_sales_events(conn, start_iso, end_iso):
+    """(channel, flavor_name, qty_bags, date_str) for every flavor
+    sale in [start_iso, end_iso] across the three channels, from the
+    same sources / de-duplication as _erp_forecast_flavors plus
+    completed route visits. Shared by the statistical history and
+    the accuracy actuals so the two can never disagree on what a
+    sale is."""
+    events = []
+    for r in _erp_online_sales_rows(conn, start_iso, end_iso):
+        for qty, name in _erp_parse_summary_flavors(r["items_summary"]):
+            events.append(("online", name, float(qty or 0),
+                           r["created_at"]))
+    for r in conn.execute(
+            "SELECT o.created_at, l.flavor_name, l.qty_bags"
+            " FROM erp_wholesale_order_lines l"
+            " JOIN erp_wholesale_orders o ON o.id = l.order_id"
+            " WHERE substr(o.created_at, 1, 10) >= ?"
+            " AND substr(o.created_at, 1, 10) <= ?",
+            (start_iso, end_iso)).fetchall():
+        events.append(("wholesale", r["flavor_name"],
+                       float(r["qty_bags"] or 0), r["created_at"]))
+    for r in conn.execute(
+            "SELECT v.visited_at, l.flavor_name, l.sold_qty"
+            " FROM erp_route_visit_lines l"
+            " JOIN erp_route_visits v ON v.id = l.visit_id"
+            " WHERE v.status = 'completed' AND l.sold_qty > 0"
+            " AND substr(v.visited_at, 1, 10) >= ?"
+            " AND substr(v.visited_at, 1, 10) <= ?",
+            (start_iso, end_iso)).fetchall():
+        events.append(("route", r["flavor_name"],
+                       float(r["sold_qty"] or 0), r["visited_at"]))
+    return events
+
+
+def _erp_holt_forecast(series, horizon=_ERP_STAT_HORIZON_WEEKS,
+                       alpha=_ERP_HOLT_ALPHA, beta=_ERP_HOLT_BETA):
+    """Holt linear-trend exponential smoothing. Level starts at the
+    first observation, trend at the first step. Returns `horizon`
+    weekly quantities, clamped at 0 (demand cannot be negative)."""
+    if not series:
+        return [0.0] * horizon
+    level = float(series[0])
+    trend = float(series[1]) - float(series[0]) if len(series) > 1 else 0.0
+    for y in series[1:]:
+        prev_level = level
+        level = alpha * float(y) + (1 - alpha) * (level + trend)
+        trend = beta * (level - prev_level) + (1 - beta) * trend
+    return [max(0.0, level + (h + 1) * trend) for h in range(horizon)]
+
+
+def _erp_ses_forecast(series, horizon=_ERP_STAT_HORIZON_WEEKS,
+                      alpha=_ERP_SES_ALPHA):
+    """Simple exponential smoothing (no trend): one level, flat
+    forecast. Returns `horizon` identical weekly quantities,
+    clamped at 0."""
+    if not series:
+        return [0.0] * horizon
+    level = float(series[0])
+    for y in series[1:]:
+        level = alpha * float(y) + (1 - alpha) * level
+    return [max(0.0, level)] * horizon
+
+
+def _erp_flavor_seasonal_indexes(conn):
+    """{flavor_key: {month_str: multiplier}} from each flavor's
+    finished-goods item demand setting, via its active recipe --
+    the same flavor -> recipe -> finished item -> setting chain the
+    forecast report uses. Flavors with no setting (or an empty
+    index) are absent: no seasonal adjustment is ever invented."""
+    out = {}
+    for recipe in conn.execute(
+            "SELECT * FROM erp_recipes WHERE active = 1").fetchall():
+        key = _erp_flavor_key(_erp_recipe_flavor_name(recipe["name"]))
+        if not key or key in out:
+            continue
+        fg = _erp_recipe_finished_item(conn, recipe)
+        if not fg:
+            continue
+        row = conn.execute(
+            "SELECT seasonal_index_json FROM erp_inv_demand_settings"
+            " WHERE item_id = ?", (fg["id"],)).fetchone()
+        if not row:
+            continue
+        seasonal, _err = _erp_parse_seasonal_index(
+            row["seasonal_index_json"])
+        if seasonal:
+            out[key] = seasonal
+    return out
+
+
+def _erp_statistical_forecast(conn, today=None):
+    """Current statistical forecast: one row per flavor x channel.
+
+    Each row carries the trimmed weekly history, weeks with sales
+    (data_weeks, the method-selection count), history weeks used,
+    the method, and either the next 4 weekly quantities (bags, 1
+    decimal, base unadjusted, with any seasonal adjustment labelled
+    beside each week) or forecast=None in the insufficient_data
+    state. Catalog flavors appear on every channel even with no
+    sales; non-catalog names that sold (variety packs, merch)
+    appear as their own rows, mirroring _erp_forecast_flavors."""
+    today = today or datetime.now(timezone.utc).date()
+    weeks = _ERP_STAT_HISTORY_WEEKS
+    buckets = []
+    for i in range(weeks - 1, -1, -1):
+        end = today - timedelta(days=7 * i)
+        start = end - timedelta(days=6)
+        buckets.append({"start": start.isoformat(),
+                        "end": end.isoformat()})
+    window_start = buckets[0]["start"]
+    window_end = buckets[-1]["end"]
+    sales = {}
+    for channel, name, qty, date_str in _erp_channel_sales_events(
+            conn, window_start, window_end):
+        key = _erp_flavor_key(name)
+        if not key:
+            continue
+        try:
+            d = datetime.strptime((date_str or "")[:10],
+                                  "%Y-%m-%d").date()
+        except ValueError:
+            continue
+        delta = (today - d).days
+        if delta < 0 or delta >= 7 * weeks:
+            continue
+        b = weeks - 1 - (delta // 7)
+        entry = sales.setdefault(
+            (key, channel),
+            {"display": _erp_flavor_display(name),
+             "weekly": [0.0] * weeks})
+        entry["weekly"][b] += float(qty or 0)
+    seasonal_by_flavor = _erp_flavor_seasonal_indexes(conn)
+    week_starts = [today + timedelta(days=1 + 7 * h)
+                   for h in range(_ERP_STAT_HORIZON_WEEKS)]
+
+    def _row(flavor, category, channel, weekly):
+        first = None
+        for i, q in enumerate(weekly):
+            if q > 0:
+                first = i
+                break
+        series = weekly[first:] if first is not None else []
+        weeks_with_sales = sum(1 for q in series if q > 0)
+        if weeks_with_sales >= 8:
+            method = "holt"
+            raw = _erp_holt_forecast(series)
+        elif weeks_with_sales >= 4:
+            method = "ses"
+            raw = _erp_ses_forecast(series)
+        else:
+            method = "insufficient_data"
+            raw = None
+        seasonal = seasonal_by_flavor.get(_erp_flavor_key(flavor)) or {}
+        forecast = None
+        if raw is not None:
+            forecast = []
+            for h, ws in enumerate(week_starts):
+                qty = round(raw[h], 1)
+                mult = seasonal.get(str(ws.month))
+                forecast.append({
+                    "week_start": ws.isoformat(),
+                    "qty": qty,
+                    "seasonal_multiplier": mult,
+                    "seasonal_note": (_erp_seasonal_note(mult, ws.month)
+                                      if mult is not None else ""),
+                    "adjusted_qty": (round(qty * mult, 1)
+                                     if mult is not None else None),
+                })
+        return {
+            "flavor": flavor,
+            "category": category,
+            "channel": channel,
+            "method": method,
+            "status": ("insufficient_data"
+                       if method == "insufficient_data" else "ok"),
+            "data_weeks": weeks_with_sales,
+            "weeks_with_sales": weeks_with_sales,
+            "history_weeks": len(series),
+            "history_start": (buckets[first]["start"]
+                              if first is not None else None),
+            "weekly_bags": [round(q, 1) for q in series],
+            "forecast": forecast,
+            "forecast_total_4w": (round(sum(f["qty"] for f in forecast), 1)
+                                  if forecast else None),
+        }
+
+    rows = []
+    catalog_keys = set()
+    for cat in conn.execute(
+            "SELECT flavor_name, category FROM erp_flavor_categories"
+            " ORDER BY flavor_name").fetchall():
+        key = _erp_flavor_key(cat["flavor_name"])
+        catalog_keys.add(key)
+        for channel in _ERP_STAT_FORECAST_CHANNELS:
+            entry = sales.get((key, channel))
+            rows.append(_row(cat["flavor_name"], cat["category"],
+                             channel,
+                             entry["weekly"] if entry
+                             else [0.0] * weeks))
+    extra_keys = sorted({key for (key, _ch) in sales
+                         if key not in catalog_keys})
+    for key in extra_keys:
+        display = None
+        for channel in _ERP_STAT_FORECAST_CHANNELS:
+            entry = sales.get((key, channel))
+            if entry and display is None:
+                display = entry["display"]
+        for channel in _ERP_STAT_FORECAST_CHANNELS:
+            entry = sales.get((key, channel))
+            rows.append(_row(display or key, "", channel,
+                             entry["weekly"] if entry
+                             else [0.0] * weeks))
+    note = (
+        "Statistical forecast by channel from up to %d weeks of "
+        "weekly bags (online + wholesale + completed route visits; "
+        "no events channel -- the ERP has no events flavor-sales "
+        "source). Holt linear trend (alpha %s, beta %s -- fixed "
+        "defaults, not fitted per flavor) at 8+ weeks with sales; "
+        "simple exponential smoothing (alpha %s) at 4-7; below 4 "
+        "weeks with sales there is not enough data and no forecast "
+        "is shown. Quantities are base bags per week; an admin-set "
+        "seasonal index, when one exists, is shown as a labelled "
+        "adjustment beside the base, never baked in. Advisory "
+        "only -- nothing is ordered or produced from this table."
+        % (weeks, _ERP_HOLT_ALPHA, _ERP_HOLT_BETA, _ERP_SES_ALPHA))
+    return {
+        "generated_on": today.isoformat(),
+        "history_window": {"start": window_start, "end": window_end,
+                           "weeks": weeks},
+        "horizon_weeks": _ERP_STAT_HORIZON_WEEKS,
+        "forecast_week_starts": [ws.isoformat() for ws in week_starts],
+        "channels": list(_ERP_STAT_FORECAST_CHANNELS),
+        "forecasts": rows,
+        "note": note,
+    }
+
+
+def _erp_forecast_accuracy(conn, today=None):
+    """Forecast-vs-actual for snapshot weeks that have fully passed
+    (week_start + 6 days before today). The judged forecast is the
+    base quantity times the seasonal multiplier recorded at
+    snapshot time -- the adjusted figure the admin saw. MAPE
+    excludes zero-actual weeks (a percentage against zero is
+    meaningless); those weeks are counted and reported, never
+    silently dropped. Bias is mean (forecast - actual) in bags per
+    week, plus total error as a percent of total actual. With no
+    matured snapshots the figures are null and the note says so --
+    never 0."""
+    today = today or datetime.now(timezone.utc).date()
+    total_rows = conn.execute(
+        "SELECT COUNT(*) AS n FROM erp_demand_forecasts").fetchone()["n"]
+    matured = conn.execute(
+        "SELECT * FROM erp_demand_forecasts"
+        " WHERE forecast_qty IS NOT NULL"
+        " AND date(week_start, '+6 days') < ?"
+        " ORDER BY week_start, flavor, channel, run_at, id",
+        (today.isoformat(),)).fetchall()
+    pending = total_rows - len(matured)
+    if not matured:
+        return {
+            "generated_on": today.isoformat(),
+            "matured_rows": 0,
+            "pending_rows": pending,
+            "snapshot_rows_total": total_rows,
+            "overall": None,
+            "by_flavor_channel": [],
+            "rows": [],
+            "note": ("No matured snapshots yet -- save a forecast "
+                     "snapshot, and once a forecast week has fully "
+                     "passed its forecast is judged against actual "
+                     "bags here."),
+        }
+    range_start = min(r["week_start"] for r in matured)
+    range_end = max(
+        (datetime.strptime(r["week_start"], "%Y-%m-%d").date()
+         + timedelta(days=6)).isoformat() for r in matured)
+    # Actuals per (flavor_key, channel, week_start): one pass over
+    # the sales events in the judged range, bucketed into each
+    # snapshot week the event falls in.
+    week_starts = sorted({r["week_start"] for r in matured})
+    actual = {}
+    for channel, name, qty, date_str in _erp_channel_sales_events(
+            conn, range_start, range_end):
+        key = _erp_flavor_key(name)
+        if not key:
+            continue
+        d = (date_str or "")[:10]
+        for ws in week_starts:
+            ws_end = (datetime.strptime(ws, "%Y-%m-%d").date()
+                      + timedelta(days=6)).isoformat()
+            if ws <= d <= ws_end:
+                akey = (key, channel, ws)
+                actual[akey] = actual.get(akey, 0.0) + float(qty or 0)
+    detail = []
+    for r in matured:
+        mult = r["seasonal_multiplier"]
+        judged = float(r["forecast_qty"]) * (float(mult)
+                                             if mult is not None
+                                             else 1.0)
+        act = actual.get((_erp_flavor_key(r["flavor"]), r["channel"],
+                          r["week_start"]), 0.0)
+        detail.append({
+            "flavor": r["flavor"],
+            "channel": r["channel"],
+            "week_start": r["week_start"],
+            "run_at": r["run_at"],
+            "method": r["method"],
+            "data_weeks": r["data_weeks"],
+            "forecast_qty": round(float(r["forecast_qty"]), 1),
+            "seasonal_multiplier": mult,
+            "judged_qty": round(judged, 1),
+            "actual_qty": round(act, 1),
+            "error_bags": round(judged - act, 1),
+            "_judged_raw": judged,
+            "_actual_raw": act,
+        })
+
+    def _summarize(items):
+        n = len(items)
+        pcts = [abs(i["_judged_raw"] - i["_actual_raw"])
+                / i["_actual_raw"]
+                for i in items if i["_actual_raw"] > 0]
+        total_actual = sum(i["_actual_raw"] for i in items)
+        total_error = sum(i["_judged_raw"] - i["_actual_raw"]
+                          for i in items)
+        return {
+            "weeks_judged": n,
+            "mape_pct": (round(100.0 * sum(pcts) / len(pcts), 1)
+                         if pcts else None),
+            "mape_weeks": len(pcts),
+            "zero_actual_weeks": n - len(pcts),
+            "bias_bags": round(total_error / n, 2) if n else None,
+            "bias_pct": (round(100.0 * total_error / total_actual, 1)
+                         if total_actual > 0 else None),
+            "forecast_bags": round(sum(i["_judged_raw"]
+                                       for i in items), 1),
+            "actual_bags": round(total_actual, 1),
+        }
+
+    groups = {}
+    for item in detail:
+        groups.setdefault((item["flavor"], item["channel"]),
+                          []).append(item)
+    by_fc = []
+    for (flavor, channel) in sorted(
+            groups,
+            key=lambda fc: (fc[0].lower(),
+                            _ERP_STAT_FORECAST_CHANNELS.index(fc[1])
+                            if fc[1] in _ERP_STAT_FORECAST_CHANNELS
+                            else 99)):
+        entry = {"flavor": flavor, "channel": channel}
+        entry.update(_summarize(groups[(flavor, channel)]))
+        by_fc.append(entry)
+    overall = _summarize(detail)
+    for item in detail:
+        del item["_judged_raw"]
+        del item["_actual_raw"]
+    return {
+        "generated_on": today.isoformat(),
+        "matured_rows": len(detail),
+        "pending_rows": pending,
+        "snapshot_rows_total": total_rows,
+        "overall": overall,
+        "by_flavor_channel": by_fc,
+        "rows": detail,
+        "note": ("Each matured snapshot week is judged once per "
+                 "saved run: judged forecast (base x the seasonal "
+                 "multiplier recorded at snapshot time) against "
+                 "actual bags from the same sales sources. MAPE "
+                 "excludes zero-actual weeks (counted separately); "
+                 "bias is mean forecast minus actual, so positive "
+                 "means over-forecasting."),
+    }
+
+
+@app.get("/api/erp/reports/forecast/statistical")
+def erp_report_forecast_statistical():
+    """Statistical demand forecast by flavor x channel (Tier 1
+    module 1). Additive: the simple-average forecast endpoint and
+    its consumers are unchanged."""
+    actor, err = _erp_check_perm("reports.read")
+    if err:
+        return err
+    conn = db()
+    data = _erp_statistical_forecast(conn)
+    conn.close()
+    return jsonify(data)
+
+
+@app.get("/api/erp/reports/forecast/accuracy")
+def erp_report_forecast_accuracy():
+    """Snapshot accuracy (MAPE / bias) for forecast weeks that have
+    fully passed, or the honest no-matured-snapshots state."""
+    actor, err = _erp_check_perm("reports.read")
+    if err:
+        return err
+    conn = db()
+    data = _erp_forecast_accuracy(conn)
+    conn.close()
+    return jsonify(data)
+
+
+@app.post("/api/erp/reports/forecast/snapshot")
+def erp_report_forecast_snapshot():
+    """Admin: store the current 4-week statistical forecast as a
+    snapshot run (one row per flavor x channel x forecast week,
+    only where a forecast exists). Saving twice stores two runs;
+    each run is judged separately in the accuracy report. Advisory
+    only -- a snapshot orders and produces nothing."""
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    conn = db()
+    data = _erp_statistical_forecast(conn)
+    run_at = datetime.now(timezone.utc).isoformat()
+    stored = 0
+    skipped = 0
+    for row in data["forecasts"]:
+        if not row["forecast"]:
+            skipped += 1
+            continue
+        for week in row["forecast"]:
+            conn.execute(
+                "INSERT INTO erp_demand_forecasts"
+                " (run_at, flavor, channel, week_start, forecast_qty,"
+                " seasonal_multiplier, method, data_weeks, created_by)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (run_at, row["flavor"], row["channel"],
+                 week["week_start"], week["qty"],
+                 week["seasonal_multiplier"], row["method"],
+                 row["data_weeks"], actor))
+            stored += 1
+    if not stored:
+        conn.close()
+        return jsonify(
+            error="no flavor-channel has enough data to forecast "
+                  "yet (4+ weeks with sales needed); nothing saved"), 400
+    _erp_staff_audit(
+        conn, actor, "reports.forecast_snapshot", "demand_forecast", 0,
+        "saved statistical forecast snapshot: %d row(s) for weeks %s"
+        " (%d flavor-channel(s) skipped, not enough data)"
+        % (stored, ", ".join(data["forecast_week_starts"]), skipped))
+    conn.commit()
+    conn.close()
+    return jsonify(run_at=run_at, stored_rows=stored,
+                   skipped_insufficient=skipped,
+                   forecast_week_starts=data["forecast_week_starts"]), 201
+
+
+
+# ---------- Tier 1 module 11: workforce scheduling ----------
+#
+# Demand-based staffing targets, availability, conflict-checked
+# suggested schedules, and an admin-only labor-cost estimate. This
+# CONSUMES the module 1 statistical forecast (_erp_statistical_
+# forecast: weekly bags per flavor x channel, 4-week horizon) and
+# shows module 3 production-schedule batches beside it; it does
+# not replace the Stores workforce view (scheduled vs clocked,
+# Nevada OT alerts) or the rota. Semantics, honestly:
+#   * The forecast is WEEKLY. A day's forecast bags are that
+#     forecast week's total spread evenly over 7 days, labelled
+#     as such -- the ERP has no day-of-week demand split, so none
+#     is invented. Days outside the 4-week horizon (or before it
+#     starts) have forecast null with a reason, never 0.
+#   * Flavor-channels with insufficient data are excluded from
+#     the sum and counted (rows + distinct flavors), so a target
+#     built on partial coverage says so.
+#   * Required hours need an admin-set productivity figure
+#     (bags per labor hour, or sales cents per labor hour using
+#     the $8 bag price). Unset = required hours null with the
+#     reason, never a guessed rate. When both are set both
+#     estimates are shown; the bags basis is primary.
+#   * Already-scheduled hours are dated shifts (rota, any
+#     non-cancelled status, plus confirmed published shifts)
+#     plus weekly shift-template hours for an employee-day with
+#     no dated shift -- a dated shift supersedes that day's
+#     template, so generating a rota from templates never
+#     double-counts. Template hours are also reported separately.
+#   * Suggestions write NOTHING. Only the explicit admin confirm
+#     writes, into erp_store_rota_shifts (status published) when
+#     a store is known, else erp_published_shifts (the rota
+#     requires a store_id; warehouse/corporate shifts have none).
+#   * Approved PTO is a hard block in suggest AND confirm;
+#     overlapping an existing shift is a hard block; the weekly
+#     overtime threshold caps a suggestion (trimmed + flagged)
+#     and is never silently exceeded. Availability is required:
+#     an employee with no availability window that weekday is
+#     never assumed available.
+#   * Labor cost is admin-only (every endpoint here is
+#     _require_erp_admin except my-availability, which returns
+#     only the caller's own windows and no pay data). Cost uses
+#     erp_hr_employees.hourly_rate_cents only; a missing rate
+#     means cost null for that person, counted separately. An
+#     overtime premium applies only when an admin configured a
+#     multiplier; otherwise the estimate is straight-time and
+#     labelled as such. Pay data is never Poppy-searchable (all
+#     three tables are in POPPY_EXCLUDED).
+
+_SCHED_OT_DEFAULT_HOURS = 40.0
+
+
+def _sched_config(conn):
+    """Staffing config with honest defaults. configured=False when
+    no row exists yet; overtime_weekly_hours then reads the 40h
+    default and overtime_is_default says so."""
+    row = conn.execute(
+        "SELECT * FROM erp_staffing_config WHERE id = 1").fetchone()
+    if not row:
+        return {"configured": False,
+                "bags_per_labor_hour": None,
+                "sales_cents_per_labor_hour": None,
+                "min_staff_per_shift": None,
+                "overtime_weekly_hours": _SCHED_OT_DEFAULT_HOURS,
+                "overtime_is_default": True,
+                "overtime_multiplier": None,
+                "notes": "", "updated_by": "", "updated_at": ""}
+    return {"configured": True,
+            "bags_per_labor_hour": row["bags_per_labor_hour"],
+            "sales_cents_per_labor_hour":
+                row["sales_cents_per_labor_hour"],
+            "min_staff_per_shift": row["min_staff_per_shift"],
+            "overtime_weekly_hours":
+                float(row["overtime_weekly_hours"]
+                      or _SCHED_OT_DEFAULT_HOURS),
+            "overtime_is_default": False,
+            "overtime_multiplier": row["overtime_multiplier"],
+            "notes": row["notes"] or "",
+            "updated_by": row["updated_by"] or "",
+            "updated_at": row["updated_at"] or ""}
+
+
+def _sched_hhmm(minutes):
+    minutes = int(round(minutes))
+    return "%02d:%02d" % (minutes // 60, minutes % 60)
+
+
+def _sched_parse_range(data, max_days=62):
+    """(from_date, to_date, error_response). Defaults to tomorrow
+    through tomorrow+6 -- the first forecast week."""
+    data = data or {}
+    raw_from = str(data.get("from") or data.get("from_date")
+                   or "").strip()
+    raw_to = str(data.get("to") or data.get("to_date") or "").strip()
+    if not raw_from and not raw_to:
+        start = datetime.now(timezone.utc).date() + timedelta(days=1)
+        return start, start + timedelta(days=6), None
+    if not raw_from:
+        raw_from = raw_to
+    if not raw_to:
+        raw_to = raw_from
+    if not _legal_valid_date(raw_from) \
+            or not _legal_valid_date(raw_to):
+        return None, None, (jsonify(
+            error="from and to must be YYYY-MM-DD"), 400)
+    dfrom = datetime.strptime(raw_from, "%Y-%m-%d").date()
+    dto = datetime.strptime(raw_to, "%Y-%m-%d").date()
+    if dto < dfrom:
+        return None, None, (jsonify(
+            error="to must not be before from"), 400)
+    if (dto - dfrom).days + 1 > max_days:
+        return None, None, (jsonify(
+            error="range must be %d days or fewer" % max_days), 400)
+    return dfrom, dto, None
+
+
+def _sched_commitments(conn, dfrom, dto):
+    """Existing scheduled commitments in [dfrom, dto]: dated rota
+    shifts (non-cancelled, assigned) + published shifts, plus
+    weekly template shifts expanded onto dates where that employee
+    has no dated shift (a dated shift supersedes the template
+    that day). Each: employee_id, date, start/end minutes, hours,
+    source (rota / published / template)."""
+    out = []
+    dated_emp_days = set()
+    for r in conn.execute(
+            "SELECT employee_id, shift_date, start_time, end_time,"
+            " status FROM erp_store_rota_shifts"
+            " WHERE shift_date >= ? AND shift_date <= ?"
+            " AND status != 'cancelled' AND employee_id IS NOT NULL",
+            (dfrom.isoformat(), dto.isoformat())).fetchall():
+        start = _stores_time_minutes(r["start_time"])
+        end = _stores_time_minutes(r["end_time"])
+        if start is None or end is None or end <= start:
+            continue
+        dated_emp_days.add((int(r["employee_id"]), r["shift_date"]))
+        out.append({"employee_id": int(r["employee_id"]),
+                    "date": r["shift_date"], "start": start,
+                    "end": end, "hours": round((end - start) / 60.0, 2),
+                    "source": "rota"})
+    for r in conn.execute(
+            "SELECT employee_id, shift_date, start_time, end_time"
+            " FROM erp_published_shifts"
+            " WHERE shift_date >= ? AND shift_date <= ?"
+            " AND status = 'published'",
+            (dfrom.isoformat(), dto.isoformat())).fetchall():
+        start = _stores_time_minutes(r["start_time"])
+        end = _stores_time_minutes(r["end_time"])
+        if start is None or end is None or end <= start:
+            continue
+        dated_emp_days.add((int(r["employee_id"]), r["shift_date"]))
+        out.append({"employee_id": int(r["employee_id"]),
+                    "date": r["shift_date"], "start": start,
+                    "end": end, "hours": round((end - start) / 60.0, 2),
+                    "source": "published"})
+    templates = conn.execute(
+        "SELECT employee_id, weekday, start_time, end_time"
+        " FROM erp_store_shifts").fetchall()
+    if templates:
+        day = dfrom
+        while day <= dto:
+            for t in templates:
+                if int(t["weekday"]) != day.weekday():
+                    continue
+                if (int(t["employee_id"]), day.isoformat()) \
+                        in dated_emp_days:
+                    continue
+                start = _stores_time_minutes(t["start_time"])
+                end = _stores_time_minutes(t["end_time"])
+                if start is None or end is None or end <= start:
+                    continue
+                out.append({"employee_id": int(t["employee_id"]),
+                            "date": day.isoformat(), "start": start,
+                            "end": end,
+                            "hours": round((end - start) / 60.0, 2),
+                            "source": "template"})
+            day += timedelta(days=1)
+    return out
+
+
+def _sched_week_monday(day):
+    return day - timedelta(days=day.weekday())
+
+
+def _sched_labor_cost(conn, shifts, config, baseline=None):
+    """Admin-only labor-cost estimate for a shift list
+    [{employee_id, date, hours}]. baseline maps
+    (employee_id, monday_iso) -> already-scheduled hours that week
+    (for the overtime split); without it the split is judged on
+    the listed shifts only and the note says so. Missing hourly
+    rate = cost null for that employee, counted, never invented.
+    Premium only with a configured multiplier."""
+    baseline = baseline or {}
+    threshold = float(config["overtime_weekly_hours"])
+    multiplier = config.get("overtime_multiplier")
+    rates = {}
+    names = {}
+    for s in shifts:
+        eid = int(s["employee_id"])
+        if eid not in rates:
+            row = conn.execute(
+                "SELECT name, hourly_rate_cents FROM erp_hr_employees"
+                " WHERE id = ?", (eid,)).fetchone()
+            rates[eid] = (row["hourly_rate_cents"] if row else None)
+            names[eid] = (row["name"] if row else
+                          "Employee #%d" % eid)
+    ordered = sorted(shifts, key=lambda s: (s["date"],
+                                            int(s["employee_id"])))
+    cumulative = dict(baseline)
+    per_emp = {}
+    for s in ordered:
+        eid = int(s["employee_id"])
+        day = datetime.strptime(s["date"], "%Y-%m-%d").date()
+        key = (eid, _sched_week_monday(day).isoformat())
+        before = cumulative.get(key, 0.0)
+        hours = float(s["hours"])
+        ot = max(0.0, before + hours - threshold) \
+            if before + hours > threshold else 0.0
+        ot = min(ot, hours)
+        cumulative[key] = before + hours
+        entry = per_emp.setdefault(eid, {
+            "employee_id": eid, "employee_name": names[eid],
+            "hours": 0.0, "overtime_hours": 0.0,
+            "hourly_rate_cents": rates[eid], "cost_cents": None})
+        entry["hours"] = round(entry["hours"] + hours, 2)
+        entry["overtime_hours"] = round(
+            entry["overtime_hours"] + ot, 2)
+    total_known = 0
+    unknown_employees = 0
+    unknown_hours = 0.0
+    for entry in per_emp.values():
+        rate = entry["hourly_rate_cents"]
+        if rate is None or int(rate) <= 0:
+            entry["hourly_rate_cents"] = None
+            unknown_employees += 1
+            unknown_hours = round(unknown_hours + entry["hours"], 2)
+            continue
+        regular = entry["hours"] - entry["overtime_hours"]
+        if multiplier:
+            cost = regular * int(rate) \
+                + entry["overtime_hours"] * int(rate) \
+                * float(multiplier)
+        else:
+            cost = entry["hours"] * int(rate)
+        entry["cost_cents"] = int(round(cost))
+        total_known += entry["cost_cents"]
+    employees = sorted(per_emp.values(),
+                       key=lambda e: e["employee_name"].lower())
+    return {
+        "total_cost_cents_known": total_known if employees else None,
+        "total_hours": round(sum(e["hours"] for e in employees), 2),
+        "overtime_hours": round(
+            sum(e["overtime_hours"] for e in employees), 2),
+        "overtime_threshold_hours": threshold,
+        "overtime_multiplier": multiplier,
+        "premium_applied": bool(multiplier),
+        "unknown_rate_employees": unknown_employees,
+        "unknown_rate_hours": unknown_hours,
+        "employees": employees,
+        "note": ("Estimate from each employee's recorded hourly "
+                 "rate. Employees with no recorded rate are "
+                 "counted separately and their cost is unknown "
+                 "(never invented). "
+                 + ("Overtime hours past %.1f h/week are costed "
+                    "at %.2fx." % (threshold, float(multiplier))
+                    if multiplier else
+                    "No overtime premium is configured, so this "
+                    "is a straight-time estimate; overtime hours "
+                    "past %.1f h/week are flagged, not "
+                    "premium-costed." % threshold)
+                 + (" The overtime split counts already-scheduled "
+                    "hours that week." if baseline else
+                    " The overtime split is judged on the listed "
+                    "shifts only.")),
+    }
+
+
+def _sched_num(value, field, minimum, maximum, integer=False):
+    """(value_or_None, error). None/'' clears to None."""
+    if value is None or (isinstance(value, str)
+                         and not value.strip()):
+        return None, None
+    if isinstance(value, bool):
+        return None, "%s must be a number" % field
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None, "%s must be a number" % field
+    if integer:
+        if num != int(num):
+            return None, "%s must be a whole number" % field
+        num = int(num)
+    if num < minimum or num > maximum:
+        return None, "%s must be between %s and %s" % (
+            field, minimum, maximum)
+    return num, None
+
+
+@app.get("/api/erp/hr/scheduling/config")
+def hr_scheduling_config_get():
+    """Staffing-target config (admin-only). Unset productivity
+    figures read null -- targets stay unavailable until set."""
+    _, err = _require_erp_admin()
+    if err:
+        return err
+    conn = db()
+    config = _sched_config(conn)
+    conn.close()
+    return jsonify(config=config)
+
+
+@app.post("/api/erp/hr/scheduling/config")
+def hr_scheduling_config_set():
+    """Upsert the single staffing config row (admin-only). Absent
+    keys keep their value; null/'' clears a nullable figure back
+    to unset. Clearing overtime_weekly_hours restores the 40h
+    default (labelled). Nothing is seeded or invented."""
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    conn = db()
+    current = _sched_config(conn)
+    fields = {}
+    specs = (("bags_per_labor_hour", 0.01, 100000, False),
+             ("sales_cents_per_labor_hour", 1, 100000000, True),
+             ("min_staff_per_shift", 0, 100, True),
+             ("overtime_multiplier", 1, 3, False))
+    for key, lo, hi, integer in specs:
+        if key in data:
+            value, verr = _sched_num(data.get(key), key, lo, hi,
+                                     integer)
+            if verr:
+                conn.close()
+                return jsonify(error=verr), 400
+            fields[key] = value
+        else:
+            fields[key] = current[key]
+    if "overtime_weekly_hours" in data:
+        value, verr = _sched_num(data.get("overtime_weekly_hours"),
+                                 "overtime_weekly_hours", 1, 168)
+        if verr:
+            conn.close()
+            return jsonify(error=verr), 400
+        fields["overtime_weekly_hours"] = (
+            value if value is not None else _SCHED_OT_DEFAULT_HOURS)
+    else:
+        fields["overtime_weekly_hours"] = \
+            current["overtime_weekly_hours"]
+    fields["notes"] = (str(data.get("notes") or "").strip()[:500]
+                       if "notes" in data else current["notes"])
+    now = datetime.now(timezone.utc).isoformat()
+    conn.execute(
+        "INSERT INTO erp_staffing_config (id, bags_per_labor_hour,"
+        " sales_cents_per_labor_hour, min_staff_per_shift,"
+        " overtime_weekly_hours, overtime_multiplier, notes,"
+        " created_by, created_at, updated_by, updated_at)"
+        " VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        " ON CONFLICT(id) DO UPDATE SET"
+        " bags_per_labor_hour = excluded.bags_per_labor_hour,"
+        " sales_cents_per_labor_hour ="
+        " excluded.sales_cents_per_labor_hour,"
+        " min_staff_per_shift = excluded.min_staff_per_shift,"
+        " overtime_weekly_hours = excluded.overtime_weekly_hours,"
+        " overtime_multiplier = excluded.overtime_multiplier,"
+        " notes = excluded.notes,"
+        " updated_by = excluded.updated_by,"
+        " updated_at = excluded.updated_at",
+        (fields["bags_per_labor_hour"],
+         fields["sales_cents_per_labor_hour"],
+         fields["min_staff_per_shift"],
+         fields["overtime_weekly_hours"],
+         fields["overtime_multiplier"], fields["notes"],
+         actor, now, actor, now))
+    _erp_staff_audit(
+        conn, actor, "hr.staffing_config_updated", "staffing_config",
+        1, "staffing config: bags/hr %s, sales cents/hr %s, min "
+        "staff %s, overtime past %s h/week, multiplier %s" % (
+            fields["bags_per_labor_hour"],
+            fields["sales_cents_per_labor_hour"],
+            fields["min_staff_per_shift"],
+            fields["overtime_weekly_hours"],
+            fields["overtime_multiplier"]))
+    conn.commit()
+    config = _sched_config(conn)
+    conn.close()
+    return jsonify(config=config)
+
+
+def _sched_availability_dict(row):
+    return {"id": row["id"], "employee_id": row["employee_id"],
+            "employee_name": row["employee_name"] or "",
+            "weekday": int(row["weekday"]),
+            "weekday_label": _STORE_WEEKDAYS[int(row["weekday"])],
+            "start_time": row["start_time"],
+            "end_time": row["end_time"],
+            "available": bool(row["available"]),
+            "notes": row["notes"] or "",
+            "created_by": row["created_by"] or "",
+            "created_at": row["created_at"],
+            "updated_by": row["updated_by"] or "",
+            "updated_at": row["updated_at"] or ""}
+
+
+def _sched_availability_fields(conn, data, existing=None):
+    """Validate an availability window. Returns (fields, error,
+    status)."""
+    base = dict(existing) if existing else {}
+    merged = dict(base)
+    for key in ("employee_id", "weekday", "start_time", "end_time",
+                "available", "notes"):
+        if key in data:
+            merged[key] = data[key]
+    try:
+        employee_id = int(merged.get("employee_id"))
+    except (TypeError, ValueError):
+        return None, "employee_id is required", 400
+    emp = conn.execute(
+        "SELECT id FROM erp_hr_employees WHERE id = ?",
+        (employee_id,)).fetchone()
+    if not emp:
+        return None, "employee not found", 404
+    weekday, verr = _sched_num(merged.get("weekday"), "weekday",
+                               0, 6, integer=True)
+    if verr or weekday is None:
+        return None, "weekday must be 0 (Monday) to 6 (Sunday)", 400
+    start = _stores_time_minutes(merged.get("start_time"))
+    end = _stores_time_minutes(merged.get("end_time"))
+    if start is None or end is None:
+        return None, "start_time and end_time must be HH:MM", 400
+    if end <= start:
+        return None, "end_time must be after start_time", 400
+    return {"employee_id": employee_id, "weekday": weekday,
+            "start_time": _sched_hhmm(start),
+            "end_time": _sched_hhmm(end),
+            "available": 1 if merged.get("available", True) else 0,
+            "notes": str(merged.get("notes") or "").strip()[:500]}, \
+        None, None
+
+
+@app.get("/api/erp/hr/scheduling/availability")
+def hr_scheduling_availability_list():
+    """Availability windows (admin-only), optionally
+    ?employee_id=. No pay data."""
+    _, err = _require_erp_admin()
+    if err:
+        return err
+    employee_id = (request.args.get("employee_id") or "").strip()
+    conn = db()
+    sql = ("SELECT a.*, e.name AS employee_name"
+           " FROM erp_employee_availability a"
+           " LEFT JOIN erp_hr_employees e ON e.id = a.employee_id")
+    params = []
+    if employee_id:
+        try:
+            params.append(int(employee_id))
+        except ValueError:
+            conn.close()
+            return jsonify(error="employee_id must be a number"), 400
+        sql += " WHERE a.employee_id = ?"
+    sql += " ORDER BY e.name, a.weekday, a.start_time, a.id"
+    rows = conn.execute(sql, params).fetchall()
+    conn.close()
+    return jsonify(availability=[
+        _sched_availability_dict(r) for r in rows])
+
+
+@app.post("/api/erp/hr/scheduling/availability")
+def hr_scheduling_availability_create():
+    """Add an availability window (admin-only). One window per
+    employee + weekday + start time; a duplicate is a 409."""
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    conn = db()
+    fields, ferr, code = _sched_availability_fields(conn, data)
+    if ferr:
+        conn.close()
+        return jsonify(error=ferr), code
+    now = datetime.now(timezone.utc).isoformat()
+    try:
+        cur = conn.execute(
+            "INSERT INTO erp_employee_availability (employee_id,"
+            " weekday, start_time, end_time, available, notes,"
+            " created_by, created_at, updated_by, updated_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (fields["employee_id"], fields["weekday"],
+             fields["start_time"], fields["end_time"],
+             fields["available"], fields["notes"],
+             actor, now, actor, now))
+    except sqlite3.IntegrityError:
+        conn.close()
+        return jsonify(
+            error="that employee already has a window starting "
+                  "then that weekday"), 409
+    _erp_staff_audit(
+        conn, actor, "hr.availability_created", "hr_employee",
+        fields["employee_id"],
+        "availability %s %s-%s (%s)" % (
+            _STORE_WEEKDAYS[fields["weekday"]],
+            fields["start_time"], fields["end_time"],
+            "available" if fields["available"] else "unavailable"))
+    conn.commit()
+    row = conn.execute(
+        "SELECT a.*, e.name AS employee_name"
+        " FROM erp_employee_availability a"
+        " LEFT JOIN erp_hr_employees e ON e.id = a.employee_id"
+        " WHERE a.id = ?", (cur.lastrowid,)).fetchone()
+    conn.close()
+    return jsonify(availability=_sched_availability_dict(row)), 201
+
+
+@app.post("/api/erp/hr/scheduling/availability/<int:avail_id>/update")
+def hr_scheduling_availability_update(avail_id):
+    """Edit an availability window (admin-only)."""
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    conn = db()
+    existing = conn.execute(
+        "SELECT * FROM erp_employee_availability WHERE id = ?",
+        (avail_id,)).fetchone()
+    if not existing:
+        conn.close()
+        return jsonify(error="availability window not found"), 404
+    fields, ferr, code = _sched_availability_fields(
+        conn, data, existing)
+    if ferr:
+        conn.close()
+        return jsonify(error=ferr), code
+    now = datetime.now(timezone.utc).isoformat()
+    try:
+        conn.execute(
+            "UPDATE erp_employee_availability SET employee_id = ?,"
+            " weekday = ?, start_time = ?, end_time = ?,"
+            " available = ?, notes = ?, updated_by = ?,"
+            " updated_at = ? WHERE id = ?",
+            (fields["employee_id"], fields["weekday"],
+             fields["start_time"], fields["end_time"],
+             fields["available"], fields["notes"], actor, now,
+             avail_id))
+    except sqlite3.IntegrityError:
+        conn.close()
+        return jsonify(
+            error="that employee already has a window starting "
+                  "then that weekday"), 409
+    _erp_staff_audit(
+        conn, actor, "hr.availability_updated", "hr_employee",
+        fields["employee_id"],
+        "availability #%d now %s %s-%s (%s)" % (
+            avail_id, _STORE_WEEKDAYS[fields["weekday"]],
+            fields["start_time"], fields["end_time"],
+            "available" if fields["available"] else "unavailable"))
+    conn.commit()
+    row = conn.execute(
+        "SELECT a.*, e.name AS employee_name"
+        " FROM erp_employee_availability a"
+        " LEFT JOIN erp_hr_employees e ON e.id = a.employee_id"
+        " WHERE a.id = ?", (avail_id,)).fetchone()
+    conn.close()
+    return jsonify(availability=_sched_availability_dict(row))
+
+
+@app.post("/api/erp/hr/scheduling/availability/<int:avail_id>/delete")
+def hr_scheduling_availability_delete(avail_id):
+    """Delete an availability window (admin-only). Deleting a
+    window never deletes a published shift."""
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    conn = db()
+    existing = conn.execute(
+        "SELECT * FROM erp_employee_availability WHERE id = ?",
+        (avail_id,)).fetchone()
+    if not existing:
+        conn.close()
+        return jsonify(error="availability window not found"), 404
+    conn.execute(
+        "DELETE FROM erp_employee_availability WHERE id = ?",
+        (avail_id,))
+    _erp_staff_audit(
+        conn, actor, "hr.availability_deleted", "hr_employee",
+        existing["employee_id"],
+        "availability #%d deleted (%s %s-%s)" % (
+            avail_id, _STORE_WEEKDAYS[int(existing["weekday"])],
+            existing["start_time"], existing["end_time"]))
+    conn.commit()
+    conn.close()
+    return jsonify(ok=True, deleted_id=avail_id)
+
+
+@app.get("/api/erp/hr/scheduling/my-availability")
+def hr_scheduling_my_availability():
+    """The caller's own availability windows only (My HR pattern:
+    resolved server-side via _hr_me_resolve, no id trusted, no
+    pay data, nobody else's windows)."""
+    _, err = _require_erp()
+    if err:
+        return err
+    conn = db()
+    emp, err_resp = _hr_me_resolve(conn)
+    if err_resp:
+        conn.close()
+        return err_resp
+    rows = conn.execute(
+        "SELECT a.*, e.name AS employee_name"
+        " FROM erp_employee_availability a"
+        " LEFT JOIN erp_hr_employees e ON e.id = a.employee_id"
+        " WHERE a.employee_id = ?"
+        " ORDER BY a.weekday, a.start_time, a.id",
+        (emp["id"],)).fetchall()
+    conn.close()
+    return jsonify(employee_id=emp["id"],
+                   availability=[_sched_availability_dict(r)
+                                 for r in rows])
+
+
+def _sched_targets(conn, dfrom, dto):
+    """Per-day staffing targets for [dfrom, dto] from the module 1
+    forecast + config, beside module 3 scheduled batches and the
+    already-scheduled hours. Required hours / gap are null with a
+    reason when the config or forecast cannot support them."""
+    config = _sched_config(conn)
+    forecast = _erp_statistical_forecast(conn)
+    week_starts = [datetime.strptime(w, "%Y-%m-%d").date()
+                   for w in forecast["forecast_week_starts"]]
+    weekly_bags = [0.0] * len(week_starts)
+    insufficient_rows = 0
+    insufficient_flavors = set()
+    forecasted_rows = 0
+    for row in forecast["forecasts"]:
+        if not row["forecast"]:
+            insufficient_rows += 1
+            insufficient_flavors.add(row["flavor"])
+            continue
+        forecasted_rows += 1
+        for i, week in enumerate(row["forecast"]):
+            weekly_bags[i] += float(week["qty"] or 0)
+    forecast_available = forecasted_rows > 0
+    commitments = _sched_commitments(conn, dfrom, dto)
+    sched_by_day = {}
+    for c in commitments:
+        entry = sched_by_day.setdefault(c["date"], {
+            "hours": 0.0, "template_hours": 0.0, "employees": set()})
+        entry["hours"] = round(entry["hours"] + c["hours"], 2)
+        if c["source"] == "template":
+            entry["template_hours"] = round(
+                entry["template_hours"] + c["hours"], 2)
+        entry["employees"].add(c["employee_id"])
+    prod_by_day = {}
+    for r in conn.execute(
+            "SELECT scheduled_date, SUM(batches) AS batches,"
+            " SUM(bags_planned) AS bags, COUNT(*) AS rows_n,"
+            " SUM(CASE WHEN bags_planned IS NULL THEN 1 ELSE 0 END)"
+            " AS bags_unknown"
+            " FROM erp_prod_schedule"
+            " WHERE scheduled_date >= ? AND scheduled_date <= ?"
+            " AND status != 'cancelled'"
+            " GROUP BY scheduled_date",
+            (dfrom.isoformat(), dto.isoformat())).fetchall():
+        prod_by_day[r["scheduled_date"]] = {
+            "batches": int(r["batches"] or 0),
+            "bags_planned": (round(float(r["bags"]), 1)
+                             if r["bags"] is not None else None),
+            "bags_unknown_rows": int(r["bags_unknown"] or 0)}
+    days = []
+    day = dfrom
+    while day <= dto:
+        ds = day.isoformat()
+        week_idx = None
+        for i, ws in enumerate(week_starts):
+            if ws <= day <= ws + timedelta(days=6):
+                week_idx = i
+                break
+        forecast_bags = None
+        forecast_reason = ""
+        if not forecast_available:
+            forecast_reason = (
+                "not enough sales history to forecast yet "
+                "(4+ weeks with sales per flavor-channel needed)")
+        elif week_idx is None:
+            forecast_reason = (
+                "outside the 4-week forecast horizon (%s to %s)"
+                % (week_starts[0].isoformat(),
+                   (week_starts[-1] + timedelta(days=6)).isoformat()))
+        else:
+            forecast_bags = round(weekly_bags[week_idx] / 7.0, 2)
+        bags_basis = None
+        sales_basis = None
+        if forecast_bags is not None \
+                and config["bags_per_labor_hour"]:
+            bags_basis = round(
+                forecast_bags
+                / float(config["bags_per_labor_hour"]), 2)
+        if forecast_bags is not None \
+                and config["sales_cents_per_labor_hour"]:
+            sales_basis = round(
+                forecast_bags * BAG_PRICE_CENTS
+                / float(config["sales_cents_per_labor_hour"]), 2)
+        required = bags_basis if bags_basis is not None \
+            else sales_basis
+        required_reason = ""
+        if required is None:
+            if forecast_bags is None:
+                required_reason = forecast_reason
+            else:
+                required_reason = (
+                    "set bags per labor hour (or sales per labor "
+                    "hour) in the staffing config to compute "
+                    "targets -- no productivity figure is assumed")
+        sched = sched_by_day.get(ds, {"hours": 0.0,
+                                      "template_hours": 0.0,
+                                      "employees": set()})
+        min_staff = config["min_staff_per_shift"]
+        prod = prod_by_day.get(ds, {"batches": 0,
+                                    "bags_planned": None,
+                                    "bags_unknown_rows": 0})
+        days.append({
+            "date": ds, "weekday": day.weekday(),
+            "weekday_label": _STORE_WEEKDAYS[day.weekday()],
+            "forecast_bags": forecast_bags,
+            "forecast_week_bags": (
+                round(weekly_bags[week_idx], 1)
+                if week_idx is not None and forecast_available
+                else None),
+            "forecast_reason": forecast_reason,
+            "production_batches": prod["batches"],
+            "production_bags_planned": prod["bags_planned"],
+            "production_bags_unknown_rows":
+                prod["bags_unknown_rows"],
+            "required_hours": required,
+            "required_hours_bags_basis": bags_basis,
+            "required_hours_sales_basis": sales_basis,
+            "required_reason": required_reason,
+            "scheduled_hours": sched["hours"],
+            "scheduled_template_hours": sched["template_hours"],
+            "scheduled_headcount": len(sched["employees"]),
+            "min_staff_per_shift": min_staff,
+            "meets_min_staff": (
+                len(sched["employees"]) >= min_staff
+                if min_staff is not None else None),
+            "gap_hours": (round(required - sched["hours"], 2)
+                          if required is not None else None),
+        })
+        day += timedelta(days=1)
+    return {
+        "from": dfrom.isoformat(), "to": dto.isoformat(),
+        "config": config,
+        "forecast_available": forecast_available,
+        "forecast_generated_on": forecast["generated_on"],
+        "forecast_week_starts": forecast["forecast_week_starts"],
+        "insufficient_data_rows": insufficient_rows,
+        "insufficient_data_flavors": len(insufficient_flavors),
+        "forecasted_rows": forecasted_rows,
+        "days": days,
+        "note": ("Forecast bags per day are the module 1 weekly "
+                 "forecast (online + wholesale + route, summed "
+                 "across flavors) spread evenly over 7 days -- "
+                 "there is no day-of-week split, so none is "
+                 "invented. Flavor-channels with insufficient "
+                 "data are excluded and counted above. Required "
+                 "hours use the bags basis when set, else the "
+                 "sales basis at the $8 bag price. Scheduled "
+                 "hours are dated rota/published shifts plus "
+                 "weekly-template hours where no dated shift "
+                 "supersedes them. Advisory only -- nothing is "
+                 "scheduled from this table."),
+    }
+
+
+@app.get("/api/erp/hr/scheduling/targets")
+def hr_scheduling_targets():
+    """Demand-based staffing targets by day (admin-only):
+    ?from=&to=, default the first forecast week."""
+    _, err = _require_erp_admin()
+    if err:
+        return err
+    dfrom, dto, rerr = _sched_parse_range(request.args)
+    if rerr:
+        return rerr
+    conn = db()
+    out = _sched_targets(conn, dfrom, dto)
+    conn.close()
+    return jsonify(out)
+
+
+@app.post("/api/erp/hr/scheduling/suggest")
+def hr_scheduling_suggest():
+    """Propose shifts filling the target gap (admin-only, writes
+    NOTHING). Respects availability windows (required -- unknown
+    availability is never assumed), approved PTO (hard block),
+    existing commitments (no double-book), and the weekly
+    overtime threshold (a proposal is trimmed to it and flagged,
+    never silently past it). Optional store_id pins every
+    proposal to that store; otherwise a store-scoped employee's
+    proposal carries their store. Returns proposals, per-day
+    unfilled hours, conflicts, and the admin-only labor-cost
+    estimate. Confirming is a separate explicit action."""
+    _, err = _require_erp_admin()
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    dfrom, dto, rerr = _sched_parse_range(data, max_days=31)
+    if rerr:
+        return rerr
+    conn = db()
+    store_id = data.get("store_id")
+    store_name = ""
+    if store_id not in (None, ""):
+        try:
+            store_id = int(store_id)
+        except (TypeError, ValueError):
+            conn.close()
+            return jsonify(error="store_id must be a number"), 400
+        store = conn.execute(
+            "SELECT id, name FROM erp_stores WHERE id = ?",
+            (store_id,)).fetchone()
+        if not store:
+            conn.close()
+            return jsonify(error="store not found"), 404
+        store_name = store["name"] or ""
+    else:
+        store_id = None
+    role_override = str(data.get("role") or "").strip()[:100]
+    location_override = str(data.get("location") or "").strip()[:100]
+    targets = _sched_targets(conn, dfrom, dto)
+    config = targets["config"]
+    threshold = float(config["overtime_weekly_hours"])
+    employees = conn.execute(
+        "SELECT id, name, role, department, scope_type,"
+        " scope_store_id, work_site, hourly_rate_cents"
+        " FROM erp_hr_employees WHERE active = 1"
+        " ORDER BY name, id").fetchall()
+    emp_by_id = {int(e["id"]): e for e in employees}
+    availability = {}
+    for r in conn.execute(
+            "SELECT * FROM erp_employee_availability").fetchall():
+        availability.setdefault(
+            (int(r["employee_id"]), int(r["weekday"])),
+            []).append(r)
+    # Commitments across the full Mon-Sun weeks touching the
+    # range, so weekly overtime baselines are honest at the edges.
+    wide_from = _sched_week_monday(dfrom)
+    wide_to = _sched_week_monday(dto) + timedelta(days=6)
+    commitments = _sched_commitments(conn, wide_from, wide_to)
+    weekly_hours = {}
+    busy = {}
+    for c in commitments:
+        day = datetime.strptime(c["date"], "%Y-%m-%d").date()
+        key = (c["employee_id"],
+               _sched_week_monday(day).isoformat())
+        weekly_hours[key] = round(weekly_hours.get(key, 0.0)
+                                  + c["hours"], 2)
+        busy.setdefault((c["employee_id"], c["date"]),
+                        []).append(c)
+    baseline = dict(weekly_hours)
+    proposals = []
+    conflicts = []
+    unfilled = []
+    without_availability = set()
+    for day_row in targets["days"]:
+        ds = day_row["date"]
+        day = datetime.strptime(ds, "%Y-%m-%d").date()
+        monday = _sched_week_monday(day).isoformat()
+        if day_row["required_hours"] is None:
+            conflicts.append({
+                "date": ds, "type": "target_unavailable",
+                "employee_id": None, "employee_name": "",
+                "detail": day_row["required_reason"]})
+            unfilled.append({"date": ds, "unfilled_hours": None,
+                             "reason": day_row["required_reason"]})
+            continue
+        need = max(0.0, day_row["gap_hours"] or 0.0)
+        min_staff = day_row["min_staff_per_shift"]
+        headcount = day_row["scheduled_headcount"]
+        proposed_today = set()
+        # Candidates: available windows that weekday, least-loaded
+        # this week first so hours spread instead of piling up.
+        candidates = []
+        for emp in employees:
+            eid = int(emp["id"])
+            windows = availability.get((eid, day.weekday()), [])
+            open_windows = [w for w in windows if w["available"]]
+            if not open_windows:
+                if not windows:
+                    without_availability.add(eid)
+                continue
+            for w in open_windows:
+                candidates.append((eid, w))
+        candidates.sort(key=lambda ew: (
+            weekly_hours.get((ew[0], monday), 0.0),
+            (emp_by_id[ew[0]]["name"] or "").lower(),
+            ew[1]["start_time"]))
+        for eid, window in candidates:
+            headcount_needed = (
+                min_staff is not None
+                and headcount + len(proposed_today) < min_staff)
+            if need <= 0 and not headcount_needed:
+                break
+            if eid in proposed_today:
+                continue
+            emp = emp_by_id[eid]
+            pto = _rota_pto_conflicts(conn, eid, ds)
+            if pto:
+                conflicts.append({
+                    "date": ds, "type": "pto",
+                    "employee_id": eid,
+                    "employee_name": emp["name"] or "",
+                    "detail": "approved time off (%s, %s to %s) "
+                              "-- not proposed" % (
+                                  pto[0]["type_name"] or "PTO",
+                                  pto[0]["start_date"],
+                                  pto[0]["end_date"])})
+                continue
+            start = _stores_time_minutes(window["start_time"])
+            end = _stores_time_minutes(window["end_time"])
+            if start is None or end is None or end <= start:
+                continue
+            # An unavailable window overlapping the available one
+            # blocks the overlap; the proposal is clipped to the
+            # part before it, or skipped when nothing is left.
+            for w in availability.get((eid, day.weekday()), []):
+                if w["available"]:
+                    continue
+                u_start = _stores_time_minutes(w["start_time"])
+                u_end = _stores_time_minutes(w["end_time"])
+                if u_start is None or u_end is None:
+                    continue
+                if start < u_end and u_start < end:
+                    if u_start > start:
+                        end = u_start
+                    else:
+                        start = u_end
+            if end <= start:
+                conflicts.append({
+                    "date": ds, "type": "unavailable",
+                    "employee_id": eid,
+                    "employee_name": emp["name"] or "",
+                    "detail": "marked unavailable over this "
+                              "window -- not proposed"})
+                continue
+            overlap = None
+            for c in busy.get((eid, ds), []):
+                if start < c["end"] and c["start"] < end:
+                    overlap = c
+                    break
+            if overlap:
+                conflicts.append({
+                    "date": ds, "type": "double_booked",
+                    "employee_id": eid,
+                    "employee_name": emp["name"] or "",
+                    "detail": "already scheduled %s-%s (%s) -- "
+                              "not proposed over it" % (
+                                  _sched_hhmm(overlap["start"]),
+                                  _sched_hhmm(overlap["end"]),
+                                  overlap["source"])})
+                continue
+            window_hours = (end - start) / 60.0
+            desired = need if need > 0 else window_hours
+            ot_room = threshold - weekly_hours.get(
+                (eid, monday), 0.0)
+            if ot_room <= 0:
+                conflicts.append({
+                    "date": ds, "type": "overtime",
+                    "employee_id": eid,
+                    "employee_name": emp["name"] or "",
+                    "detail": "already at %.1f h this week "
+                              "(threshold %.1f h) -- not proposed"
+                              % (weekly_hours.get((eid, monday),
+                                                  0.0),
+                                 threshold)})
+                continue
+            hours = min(window_hours, desired, ot_room)
+            hours = round(hours, 2)
+            if hours <= 0:
+                continue
+            flags = []
+            if hours < window_hours and ot_room <= desired \
+                    and ot_room < window_hours:
+                flags.append("trimmed_to_overtime_threshold")
+            elif hours < window_hours:
+                flags.append("trimmed_to_target_need")
+            if need <= 0 and headcount_needed:
+                flags.append("min_staffing")
+            prop_end = start + int(round(hours * 60))
+            hours = round((prop_end - start) / 60.0, 2)
+            if hours <= 0:
+                continue
+            prop_store_id = store_id
+            location = location_override or store_name
+            if prop_store_id is None \
+                    and emp["scope_type"] == "store" \
+                    and emp["scope_store_id"]:
+                prop_store_id = int(emp["scope_store_id"])
+                location = location or (
+                    _hc_scope_label(conn, "store", prop_store_id)
+                    or "")
+            if not location:
+                location = (emp["work_site"] or "").strip()
+            weekly_after = round(
+                weekly_hours.get((eid, monday), 0.0) + hours, 2)
+            proposals.append({
+                "employee_id": eid,
+                "employee_name": emp["name"] or "",
+                "date": ds,
+                "start_time": _sched_hhmm(start),
+                "end_time": _sched_hhmm(prop_end),
+                "hours": hours,
+                "role": role_override or (emp["role"] or ""),
+                "location": location,
+                "store_id": prop_store_id,
+                "weekly_hours_after": weekly_after,
+                "overtime_flag": weekly_after > threshold,
+                "flags": flags})
+            proposed_today.add(eid)
+            busy.setdefault((eid, ds), []).append(
+                {"start": start, "end": prop_end, "hours": hours,
+                 "source": "proposal"})
+            weekly_hours[(eid, monday)] = weekly_after
+            need = round(max(0.0, need - hours), 2)
+        headcount_after = headcount + len(proposed_today)
+        if min_staff is not None and headcount_after < min_staff:
+            conflicts.append({
+                "date": ds, "type": "min_staff_unmet",
+                "employee_id": None, "employee_name": "",
+                "detail": "min staffing is %d but only %d could "
+                          "be scheduled/proposed that day"
+                          % (min_staff, headcount_after)})
+        unfilled.append({
+            "date": ds, "unfilled_hours": need,
+            "reason": ("" if need <= 0 else
+                       "no available employee could take the "
+                       "remaining hours without breaking "
+                       "availability, PTO, double-booking, or "
+                       "the overtime threshold")})
+    labor = _sched_labor_cost(conn, proposals, config, baseline)
+    conn.close()
+    return jsonify(
+        from_date=dfrom.isoformat(), to_date=dto.isoformat(),
+        proposals=proposals, conflicts=conflicts,
+        unfilled=unfilled,
+        unfilled_hours_total=round(sum(
+            u["unfilled_hours"] or 0 for u in unfilled), 2),
+        employees_without_availability=len(without_availability),
+        labor_cost=labor,
+        targets=targets,
+        note=("Suggestions only -- nothing was written. Employees "
+              "with no availability window that weekday are never "
+              "assumed available (%d active employee(s) have no "
+              "window in this range). Approved PTO and existing "
+              "shifts are hard blocks; proposals are trimmed to "
+              "the %.1f h weekly overtime threshold and flagged, "
+              "never silently past it. Confirm selected "
+              "proposals to publish them." % (
+                  len(without_availability), threshold)))
+
+
+@app.post("/api/erp/hr/scheduling/confirm")
+def hr_scheduling_confirm():
+    """Publish admin-confirmed proposals (admin-only, explicit).
+    All-or-nothing: every proposal is re-validated first
+    (employee active, times sane, store exists, no overlap with
+    existing dated shifts or within the batch, no approved PTO)
+    and any failure writes nothing. Store proposals land in the
+    existing rota as published shifts; the rest land in
+    erp_published_shifts. Overtime past the threshold is allowed
+    only as this explicit admin action and is flagged in the
+    response -- never silent."""
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    raw = data.get("proposals")
+    if not isinstance(raw, list) or not raw:
+        return jsonify(
+            error="proposals must be a non-empty list"), 400
+    if len(raw) > 200:
+        return jsonify(error="at most 200 proposals at once"), 400
+    conn = db()
+    config = _sched_config(conn)
+    threshold = float(config["overtime_weekly_hours"])
+    cleaned = []
+    for i, item in enumerate(raw):
+        if not isinstance(item, dict):
+            conn.close()
+            return jsonify(
+                error="proposal %d must be an object" % (i + 1)), 400
+        try:
+            employee_id = int(item.get("employee_id"))
+        except (TypeError, ValueError):
+            conn.close()
+            return jsonify(
+                error="proposal %d: employee_id is required"
+                % (i + 1)), 400
+        emp = conn.execute(
+            "SELECT id, name, active FROM erp_hr_employees"
+            " WHERE id = ?", (employee_id,)).fetchone()
+        if not emp:
+            conn.close()
+            return jsonify(
+                error="proposal %d: employee not found"
+                % (i + 1)), 404
+        if not int(emp["active"] or 0):
+            conn.close()
+            return jsonify(
+                error="proposal %d: employee is inactive"
+                % (i + 1)), 400
+        ds = str(item.get("date") or item.get("shift_date")
+                 or "").strip()
+        if not _legal_valid_date(ds):
+            conn.close()
+            return jsonify(
+                error="proposal %d: date must be YYYY-MM-DD"
+                % (i + 1)), 400
+        start = _stores_time_minutes(item.get("start_time"))
+        end = _stores_time_minutes(item.get("end_time"))
+        if start is None or end is None or end <= start:
+            conn.close()
+            return jsonify(
+                error="proposal %d: start_time/end_time must be "
+                      "HH:MM with end after start" % (i + 1)), 400
+        store_id = item.get("store_id")
+        if store_id in (None, ""):
+            store_id = None
+        else:
+            try:
+                store_id = int(store_id)
+            except (TypeError, ValueError):
+                conn.close()
+                return jsonify(
+                    error="proposal %d: store_id must be a number"
+                    % (i + 1)), 400
+            if not conn.execute(
+                    "SELECT id FROM erp_stores WHERE id = ?",
+                    (store_id,)).fetchone():
+                conn.close()
+                return jsonify(
+                    error="proposal %d: store not found"
+                    % (i + 1)), 404
+        if _rota_pto_conflicts(conn, employee_id, ds):
+            conn.close()
+            return jsonify(
+                error="proposal %d: %s has approved time off on "
+                      "%s -- nothing was published"
+                % (i + 1, emp["name"] or "employee", ds)), 409
+        cleaned.append({
+            "employee_id": employee_id,
+            "employee_name": emp["name"] or "",
+            "date": ds, "start": start, "end": end,
+            "start_time": _sched_hhmm(start),
+            "end_time": _sched_hhmm(end),
+            "hours": round((end - start) / 60.0, 2),
+            "role": str(item.get("role") or "").strip()[:100],
+            "location": str(item.get("location") or "").strip()[:100],
+            "store_id": store_id})
+    # Overlap checks: within the batch, then against dated shifts.
+    for i, a in enumerate(cleaned):
+        for b in cleaned[i + 1:]:
+            if a["employee_id"] == b["employee_id"] \
+                    and a["date"] == b["date"] \
+                    and a["start"] < b["end"] \
+                    and b["start"] < a["end"]:
+                conn.close()
+                return jsonify(
+                    error="%s has overlapping proposals on %s -- "
+                          "nothing was published"
+                    % (a["employee_name"], a["date"])), 409
+    dates = [c["date"] for c in cleaned]
+    dfrom = datetime.strptime(min(dates), "%Y-%m-%d").date()
+    dto = datetime.strptime(max(dates), "%Y-%m-%d").date()
+    wide_from = _sched_week_monday(dfrom)
+    wide_to = _sched_week_monday(dto) + timedelta(days=6)
+    commitments = _sched_commitments(conn, wide_from, wide_to)
+    baseline = {}
+    for c in commitments:
+        day = datetime.strptime(c["date"], "%Y-%m-%d").date()
+        key = (c["employee_id"],
+               _sched_week_monday(day).isoformat())
+        baseline[key] = round(baseline.get(key, 0.0) + c["hours"], 2)
+    for prop in cleaned:
+        for c in commitments:
+            if c["source"] == "template":
+                continue
+            if c["employee_id"] == prop["employee_id"] \
+                    and c["date"] == prop["date"] \
+                    and prop["start"] < c["end"] \
+                    and c["start"] < prop["end"]:
+                conn.close()
+                return jsonify(
+                    error="%s already has a shift %s-%s on %s -- "
+                          "nothing was published"
+                    % (prop["employee_name"], _sched_hhmm(c["start"]),
+                       _sched_hhmm(c["end"]), prop["date"])), 409
+    now = datetime.now(timezone.utc).isoformat()
+    created = []
+    for prop in cleaned:
+        if prop["store_id"] is not None:
+            cur = conn.execute(
+                "INSERT INTO erp_store_rota_shifts (store_id,"
+                " employee_id, template_id, shift_date, start_time,"
+                " end_time, role, scope, status, created_by,"
+                " created_at, updated_by, updated_at)"
+                " VALUES (?, ?, NULL, ?, ?, ?, ?, ?, 'published',"
+                " ?, ?, ?, ?)",
+                (prop["store_id"], prop["employee_id"],
+                 prop["date"], prop["start_time"], prop["end_time"],
+                 prop["role"], prop["location"], actor, now,
+                 actor, now))
+            source = "rota"
+        else:
+            cur = conn.execute(
+                "INSERT INTO erp_published_shifts (employee_id,"
+                " store_id, shift_date, start_time, end_time, role,"
+                " location, source, status, notes, created_by,"
+                " created_at, updated_by, updated_at)"
+                " VALUES (?, NULL, ?, ?, ?, ?, ?, 'suggested',"
+                " 'published', '', ?, ?, ?, ?)",
+                (prop["employee_id"], prop["date"],
+                 prop["start_time"], prop["end_time"], prop["role"],
+                 prop["location"], actor, now, actor, now))
+            source = "published"
+        created.append({
+            "id": cur.lastrowid, "source": source,
+            "employee_id": prop["employee_id"],
+            "employee_name": prop["employee_name"],
+            "date": prop["date"], "start_time": prop["start_time"],
+            "end_time": prop["end_time"], "hours": prop["hours"],
+            "role": prop["role"], "location": prop["location"],
+            "store_id": prop["store_id"], "status": "published"})
+    labor = _sched_labor_cost(conn, cleaned, config, baseline)
+    warnings = []
+    for entry in labor["employees"]:
+        if entry["overtime_hours"] > 0:
+            warnings.append(
+                "%s goes %.1f h past the %.1f h weekly overtime "
+                "threshold with these shifts"
+                % (entry["employee_name"],
+                   entry["overtime_hours"], threshold))
+    _erp_staff_audit(
+        conn, actor, "hr.schedule_confirmed", "published_shift", 0,
+        "confirmed %d suggested shift(s): %d rota, %d published, "
+        "%.1f h total" % (
+            len(created),
+            sum(1 for c in created if c["source"] == "rota"),
+            sum(1 for c in created if c["source"] == "published"),
+            sum(c["hours"] for c in created)))
+    conn.commit()
+    conn.close()
+    return jsonify(created=created, labor_cost=labor,
+                   warnings=warnings), 201
+
+
+@app.get("/api/erp/hr/scheduling/published")
+def hr_scheduling_published():
+    """Confirmed shifts in a range (admin-only): rota published
+    shifts + erp_published_shifts, unified, with the labor-cost
+    estimate for the published ones. Draft/cancelled rota shifts
+    are not confirmed schedule and are not listed."""
+    _, err = _require_erp_admin()
+    if err:
+        return err
+    dfrom, dto, rerr = _sched_parse_range(request.args)
+    if rerr:
+        return rerr
+    conn = db()
+    config = _sched_config(conn)
+    shifts = []
+    for r in conn.execute(
+            "SELECT r.id, r.store_id, r.employee_id, r.shift_date,"
+            " r.start_time, r.end_time, r.role, r.scope,"
+            " e.name AS employee_name, s.name AS store_name"
+            " FROM erp_store_rota_shifts r"
+            " LEFT JOIN erp_hr_employees e ON e.id = r.employee_id"
+            " LEFT JOIN erp_stores s ON s.id = r.store_id"
+            " WHERE r.shift_date >= ? AND r.shift_date <= ?"
+            " AND r.status = 'published'"
+            " AND r.employee_id IS NOT NULL",
+            (dfrom.isoformat(), dto.isoformat())).fetchall():
+        start = _stores_time_minutes(r["start_time"])
+        end = _stores_time_minutes(r["end_time"])
+        if start is None or end is None or end <= start:
+            continue
+        shifts.append({
+            "id": r["id"], "source": "rota",
+            "employee_id": int(r["employee_id"]),
+            "employee_name": r["employee_name"] or "",
+            "date": r["shift_date"], "start_time": r["start_time"],
+            "end_time": r["end_time"],
+            "hours": round((end - start) / 60.0, 2),
+            "role": r["role"] or "",
+            "location": r["scope"] or r["store_name"] or "",
+            "store_id": r["store_id"], "status": "published"})
+    for r in conn.execute(
+            "SELECT p.*, e.name AS employee_name"
+            " FROM erp_published_shifts p"
+            " LEFT JOIN erp_hr_employees e ON e.id = p.employee_id"
+            " WHERE p.shift_date >= ? AND p.shift_date <= ?"
+            " AND p.status = 'published'",
+            (dfrom.isoformat(), dto.isoformat())).fetchall():
+        start = _stores_time_minutes(r["start_time"])
+        end = _stores_time_minutes(r["end_time"])
+        if start is None or end is None or end <= start:
+            continue
+        shifts.append({
+            "id": r["id"], "source": "published",
+            "employee_id": int(r["employee_id"]),
+            "employee_name": r["employee_name"] or "",
+            "date": r["shift_date"], "start_time": r["start_time"],
+            "end_time": r["end_time"],
+            "hours": round((end - start) / 60.0, 2),
+            "role": r["role"] or "", "location": r["location"] or "",
+            "store_id": r["store_id"], "status": "published"})
+    shifts.sort(key=lambda s: (s["date"], s["start_time"],
+                               s["employee_name"].lower()))
+    labor = _sched_labor_cost(conn, shifts, config)
+    conn.close()
+    return jsonify(from_date=dfrom.isoformat(),
+                   to_date=dto.isoformat(), shifts=shifts,
+                   labor_cost=labor)
+
+
+# ---------- Tier 1 module 5: S&OP monthly plan ----------
+#
+# Lightweight, advisory sales-and-operations plan: one plan per
+# calendar month (draft -> approved -> closed; approved may be
+# reopened to draft by an admin, audited; closed is terminal and
+# can never reopen -- that is the documented lifecycle choice).
+# Lines are per flavor x channel (online / wholesale / route /
+# total). Demand may be seeded, only when the admin explicitly asks
+# at creation, from module 1's statistical forecast (its current
+# 4-week total per flavor-channel, labelled with the generation
+# date -- the forecast horizon is the next 4 weeks from today, not
+# the plan month, and the seed note says so); flavor-channels with
+# insufficient data seed demand NULL with demand_source
+# 'insufficient_data', never 0. Supply may likewise be seeded from
+# module 3's planned+confirmed schedule rows dated in the plan
+# month, summed per flavor onto a 'total' line (production is not
+# channel-split); schedule rows with no bags_planned are counted in
+# supply_unknown_rows and never treated as 0 bags. Revenue/cost
+# cents are admin-entered only and nullable -- no price basis is
+# ever invented. A plan creates no orders, batches, POs, or
+# journals; approving it only locks its lines.
+
+_ERP_SOP_CHANNELS = ("online", "wholesale", "route", "total")
+_ERP_SOP_STATUSES = ("draft", "approved", "closed")
+# draft -> approved -> closed, plus admin reopen approved -> draft.
+# Closed is terminal. Same-status is an idempotent no-op.
+_ERP_SOP_TRANSITIONS = {
+    "draft": ("draft", "approved", "closed"),
+    "approved": ("approved", "draft", "closed"),
+    "closed": ("closed",),
+}
+
+
+def _erp_sop_month(value):
+    """'YYYY-MM' -> (start_date, end_date, days) or None."""
+    import calendar as _calendar
+    text = str(value or "").strip()
+    m = re.match(r"^(\d{4})-(\d{2})$", text)
+    if not m:
+        return None
+    year, month = int(m.group(1)), int(m.group(2))
+    if not (2000 <= year <= 2100 and 1 <= month <= 12):
+        return None
+    days = _calendar.monthrange(year, month)[1]
+    return (date(year, month, 1), date(year, month, days), days)
+
+
+def _erp_sop_num(value, field):
+    """Nullable non-negative quantity: (float|None, error)."""
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None, None
+    if isinstance(value, bool):
+        return None, "%s must be a number or blank" % field
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None, "%s must be a number or blank" % field
+    if num != num or num in (float("inf"), float("-inf")):
+        return None, "%s must be a number or blank" % field
+    if num < 0:
+        return None, "%s must be 0 or more" % field
+    return num, None
+
+
+def _erp_sop_cents(value, field):
+    """Nullable non-negative integer cents: (int|None, error)."""
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None, None
+    if isinstance(value, bool):
+        return None, "%s must be whole cents or blank" % field
+    try:
+        iv = int(value)
+    except (TypeError, ValueError):
+        return None, "%s must be whole cents or blank" % field
+    if isinstance(value, float) and value != iv:
+        return None, "%s must be whole cents or blank" % field
+    if isinstance(value, str) and value.strip() not in (
+            str(iv), "+%d" % iv):
+        return None, "%s must be whole cents or blank" % field
+    if iv < 0:
+        return None, "%s must be 0 or more" % field
+    return iv, None
+
+
+def _erp_sop_line_dict(r):
+    return {
+        "id": r["id"], "plan_id": r["plan_id"],
+        "flavor": r["flavor"], "channel": r["channel"],
+        "demand_bags": (float(r["demand_bags"])
+                        if r["demand_bags"] is not None else None),
+        "supply_bags": (float(r["supply_bags"])
+                        if r["supply_bags"] is not None else None),
+        "demand_source": r["demand_source"],
+        "supply_source": r["supply_source"],
+        "supply_unknown_rows": int(r["supply_unknown_rows"] or 0),
+        "revenue_cents": (int(r["revenue_cents"])
+                          if r["revenue_cents"] is not None else None),
+        "cost_cents": (int(r["cost_cents"])
+                       if r["cost_cents"] is not None else None),
+        "notes": r["notes"] or "",
+        "created_by": r["created_by"] or "",
+        "created_at": r["created_at"] or "",
+        "updated_by": r["updated_by"] or "",
+        "updated_at": r["updated_at"] or "",
+    }
+
+
+def _erp_sop_plan_dict(r):
+    return {
+        "id": r["id"], "plan_month": r["plan_month"],
+        "status": r["status"], "notes": r["notes"] or "",
+        "seeded_demand": bool(r["seeded_demand"]),
+        "seeded_supply": bool(r["seeded_supply"]),
+        "approved_by": r["approved_by"] or "",
+        "approved_at": r["approved_at"],
+        "closed_by": r["closed_by"] or "",
+        "closed_at": r["closed_at"],
+        "created_by": r["created_by"] or "",
+        "created_at": r["created_at"] or "",
+        "updated_by": r["updated_by"] or "",
+        "updated_at": r["updated_at"] or "",
+    }
+
+
+def _erp_sop_flavor_summary(lines):
+    """Per-flavor demand / supply / gap from plan line dicts.
+
+    Demand sums the channel lines (online+wholesale+route) when any
+    exist, else the 'total' line -- never both, so a total line
+    beside channel lines cannot double-count. A flavor with some
+    null-demand channel lines is flagged demand_incomplete and its
+    demand is the known partial sum; all-null demand stays null
+    (not enough data, never 0). Supply sums every line's supply
+    (seeded supply sits on the total line; hand-entered supply may
+    sit anywhere). Gap = supply - demand (positive = supply covers
+    demand), null when either side is unknown."""
+    by_flavor = {}
+    for ln in lines:
+        slot = by_flavor.setdefault(_erp_flavor_key(ln["flavor"]), {
+            "flavor": ln["flavor"], "_chan_demand": [],
+            "_chan_null": 0, "_total_demand": None,
+            "_has_total": False, "_supply": [],
+            "_supply_unknown_rows": 0,
+            "revenue_cents": None, "cost_cents": None,
+            "_revenue_lines": 0, "_cost_lines": 0})
+        if ln["channel"] == "total":
+            slot["_has_total"] = True
+            slot["_total_demand"] = ln["demand_bags"]
+        elif ln["demand_bags"] is None:
+            slot["_chan_null"] += 1
+        else:
+            slot["_chan_demand"].append(ln["demand_bags"])
+        if ln["supply_bags"] is not None:
+            slot["_supply"].append(ln["supply_bags"])
+        slot["_supply_unknown_rows"] += ln["supply_unknown_rows"]
+        if ln["revenue_cents"] is not None:
+            slot["revenue_cents"] = ((slot["revenue_cents"] or 0)
+                                     + ln["revenue_cents"])
+            slot["_revenue_lines"] += 1
+        if ln["cost_cents"] is not None:
+            slot["cost_cents"] = ((slot["cost_cents"] or 0)
+                                  + ln["cost_cents"])
+            slot["_cost_lines"] += 1
+    out = []
+    for slot in by_flavor.values():
+        if slot["_chan_demand"] or slot["_chan_null"]:
+            demand = (round(sum(slot["_chan_demand"]), 2)
+                      if slot["_chan_demand"] else None)
+            incomplete = slot["_chan_null"] > 0
+        elif slot["_has_total"]:
+            demand = slot["_total_demand"]
+            incomplete = demand is None
+        else:
+            demand, incomplete = None, True
+        supply = (round(sum(slot["_supply"]), 2)
+                  if slot["_supply"] else None)
+        out.append({
+            "flavor": slot["flavor"],
+            "demand_bags": demand,
+            "demand_incomplete": incomplete,
+            "supply_bags": supply,
+            "supply_unknown_rows": slot["_supply_unknown_rows"],
+            "gap_bags": (round(supply - demand, 2)
+                         if demand is not None and supply is not None
+                         else None),
+            "revenue_cents": slot["revenue_cents"],
+            "cost_cents": slot["cost_cents"],
+        })
+    out.sort(key=lambda s: s["flavor"].lower())
+    return out
+
+
+def _erp_sop_capacity(conn, plan_month, flavor_summary):
+    """Capacity check for the plan month: planned+confirmed schedule
+    batches dated in the month, and the plan's own supply converted
+    to batches via each flavor's active recipe batch size (ceil per
+    flavor -- a partial batch is a batch; null when any flavor with
+    supply has no recipe/batch size, with the known subtotal kept
+    separate), against resource capacity = sum of active resources'
+    batches_per_day x days in month. Capacity is null ('capacity
+    not set') when there are no active resources or any active
+    resource has no batches_per_day -- a partial sum is never
+    presented as the month's capacity."""
+    import math as _math
+    start, end, days = _erp_sop_month(plan_month)
+    resources = conn.execute(
+        "SELECT * FROM erp_prod_resources WHERE active = 1"
+        " ORDER BY kind, name, id").fetchall()
+    unset = [r for r in resources if r["batches_per_day"] is None]
+    if resources and not unset:
+        capacity = sum(int(r["batches_per_day"])
+                       for r in resources) * days
+        capacity_note = ("%d active resource(s) x batches/day x %d "
+                         "days in %s." % (len(resources), days,
+                                          plan_month))
+    elif not resources:
+        capacity = None
+        capacity_note = ("Capacity not set: no active scheduling "
+                         "resources. Add them in Production -> "
+                         "Production schedule.")
+    else:
+        capacity = None
+        capacity_note = ("Capacity not set: %d of %d active "
+                         "resource(s) have no batches/day (%s), so "
+                         "the month's capacity is unknown, not the "
+                         "partial sum."
+                         % (len(unset), len(resources),
+                            ", ".join(r["name"] for r in unset)))
+    scheduled_batches = int(conn.execute(
+        "SELECT COALESCE(SUM(batches), 0) FROM erp_prod_schedule"
+        " WHERE status IN ('planned', 'confirmed')"
+        " AND scheduled_date >= ? AND scheduled_date <= ?",
+        (start.isoformat(), end.isoformat())).fetchone()[0] or 0)
+    batch_sizes = {}
+    for r in conn.execute(
+            "SELECT * FROM erp_recipes WHERE active = 1"
+            " ORDER BY version, id").fetchall():
+        key = _erp_flavor_key(_erp_recipe_flavor_name(r["name"]))
+        size = float(r["batch_size_bags"] or 0)
+        if key and size > 0:
+            batch_sizes[key] = size
+    known_batches = 0
+    unknown_flavors = []
+    any_supply = False
+    for slot in flavor_summary:
+        supply = slot["supply_bags"]
+        if supply is None or supply <= 0:
+            continue
+        any_supply = True
+        size = batch_sizes.get(_erp_flavor_key(slot["flavor"]))
+        if size:
+            known_batches += int(_math.ceil(supply / size))
+        else:
+            unknown_flavors.append(slot["flavor"])
+    plan_batches = (known_batches
+                    if any_supply and not unknown_flavors else None)
+    return {
+        "days_in_month": days,
+        "active_resources": len(resources),
+        "resources_capacity_unset": len(unset),
+        "capacity_batches": capacity,
+        "capacity_set": capacity is not None,
+        "capacity_note": capacity_note,
+        "scheduled_batches": scheduled_batches,
+        "plan_supply_batches": plan_batches,
+        "plan_supply_batches_known": known_batches,
+        "plan_supply_batch_unknown_flavors": unknown_flavors,
+        "utilization_pct": (round(100.0 * plan_batches / capacity, 1)
+                            if plan_batches is not None and capacity
+                            else None),
+        "overload": (plan_batches > capacity
+                     if plan_batches is not None
+                     and capacity is not None else None),
+    }
+
+
+def _erp_sop_plan_detail(conn, plan_row):
+    lines = [_erp_sop_line_dict(r) for r in conn.execute(
+        "SELECT * FROM erp_sop_plan_lines WHERE plan_id = ?"
+        " ORDER BY flavor_key, channel, id",
+        (plan_row["id"],)).fetchall()]
+    summary = _erp_sop_flavor_summary(lines)
+    demand_known = [s["demand_bags"] for s in summary
+                    if s["demand_bags"] is not None]
+    supply_known = [s["supply_bags"] for s in summary
+                    if s["supply_bags"] is not None]
+    revenue_known = [ln["revenue_cents"] for ln in lines
+                     if ln["revenue_cents"] is not None]
+    cost_known = [ln["cost_cents"] for ln in lines
+                  if ln["cost_cents"] is not None]
+    totals = {
+        "line_count": len(lines),
+        "flavor_count": len(summary),
+        "demand_bags": (round(sum(demand_known), 2)
+                        if demand_known else None),
+        "demand_incomplete_flavors": sum(
+            1 for s in summary if s["demand_incomplete"]),
+        "supply_bags": (round(sum(supply_known), 2)
+                        if supply_known else None),
+        "gap_bags": (round(sum(supply_known) - sum(demand_known), 2)
+                     if demand_known and supply_known else None),
+        "revenue_cents": (sum(revenue_known)
+                          if revenue_known else None),
+        "revenue_lines_set": len(revenue_known),
+        "cost_cents": sum(cost_known) if cost_known else None,
+        "cost_lines_set": len(cost_known),
+    }
+    detail = _erp_sop_plan_dict(plan_row)
+    detail["lines"] = lines
+    detail["flavor_summary"] = summary
+    detail["totals"] = totals
+    detail["capacity"] = _erp_sop_capacity(
+        conn, plan_row["plan_month"], summary)
+    detail["note"] = (
+        "Advisory plan only -- approving locks the lines; nothing "
+        "is ordered, produced, or posted from a plan. Blank demand "
+        "means not enough data or not entered, never zero. Gap = "
+        "supply - demand (negative = shortfall). Revenue/cost are "
+        "admin-entered only; blank means no figure was entered.")
+    return detail
+
+
+def _erp_sop_get_plan(conn, plan_id):
+    return conn.execute(
+        "SELECT * FROM erp_sop_plans WHERE id = ?",
+        (plan_id,)).fetchone()
+
+
+@app.get("/api/erp/reports/sop/plans")
+def erp_sop_plans_list():
+    """S&OP plans, newest month first, with line counts and known
+    demand/supply totals (null when nothing is entered/known)."""
+    _, err = _erp_check_perm("reports.read")
+    if err:
+        return err
+    conn = db()
+    plans = []
+    for row in conn.execute(
+            "SELECT * FROM erp_sop_plans"
+            " ORDER BY plan_month DESC, id DESC").fetchall():
+        detail = _erp_sop_plan_detail(conn, row)
+        entry = _erp_sop_plan_dict(row)
+        entry["totals"] = detail["totals"]
+        plans.append(entry)
+    conn.close()
+    return jsonify(plans=plans, count=len(plans))
+
+
+@app.post("/api/erp/reports/sop/plans")
+def erp_sop_plan_create():
+    """Admin: create the draft plan for a month (one per month).
+    seed_demand / seed_supply are explicit opt-ins at creation:
+    demand from the current statistical forecast's 4-week totals
+    (insufficient-data flavor-channels seed null, flagged), supply
+    from planned+confirmed schedule rows dated in the month."""
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    data = request.get_json(silent=True) or {}
+    plan_month = str(data.get("plan_month") or "").strip()
+    if not _erp_sop_month(plan_month):
+        return jsonify(error="plan_month must be YYYY-MM"), 400
+    for flag in ("seed_demand", "seed_supply"):
+        if flag in data and not isinstance(data.get(flag), bool):
+            return jsonify(error="%s must be true or false" % flag), 400
+    seed_demand = bool(data.get("seed_demand"))
+    seed_supply = bool(data.get("seed_supply"))
+    notes = str(data.get("notes") or "").strip()[:2000]
+    conn = db()
+    if conn.execute(
+            "SELECT id FROM erp_sop_plans WHERE plan_month = ?",
+            (plan_month,)).fetchone():
+        conn.close()
+        return jsonify(
+            error="a plan for %s already exists" % plan_month), 409
+    now = datetime.now(timezone.utc).isoformat()
+    cur = conn.execute(
+        "INSERT INTO erp_sop_plans (plan_month, status, notes,"
+        " seeded_demand, seeded_supply, created_by, created_at,"
+        " updated_by, updated_at) VALUES (?, 'draft', ?, ?, ?, ?, ?,"
+        " ?, ?)",
+        (plan_month, notes, 1 if seed_demand else 0,
+         1 if seed_supply else 0, actor, now, actor, now))
+    plan_id = cur.lastrowid
+    seeded_demand_lines = 0
+    seeded_insufficient = 0
+    if seed_demand:
+        forecast = _erp_statistical_forecast(conn)
+        for row in forecast["forecasts"]:
+            if row["forecast"]:
+                demand = row["forecast_total_4w"]
+                source = "forecast"
+                line_notes = (
+                    "Seeded from statistical forecast 4-week total "
+                    "generated %s (method %s, %d weeks with sales). "
+                    "The forecast horizon is the next 4 weeks from "
+                    "that date, not %s itself -- edit while draft."
+                    % (forecast["generated_on"], row["method"],
+                       row["data_weeks"], plan_month))
+                seeded_demand_lines += 1
+            else:
+                demand = None
+                source = "insufficient_data"
+                line_notes = (
+                    "Not enough data: statistical forecast generated "
+                    "%s has no forecast for this flavor-channel "
+                    "(%d weeks with sales, 4 needed). Demand left "
+                    "blank, never zero -- enter it by hand if known."
+                    % (forecast["generated_on"], row["data_weeks"]))
+                seeded_insufficient += 1
+            conn.execute(
+                "INSERT INTO erp_sop_plan_lines (plan_id, flavor,"
+                " flavor_key, channel, demand_bags, demand_source,"
+                " supply_source, notes, created_by, created_at,"
+                " updated_by, updated_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, 'none', ?, ?, ?, ?, ?)",
+                (plan_id, row["flavor"],
+                 _erp_flavor_key(row["flavor"]), row["channel"],
+                 demand, source, line_notes, actor, now, actor, now))
+    seeded_supply_flavors = 0
+    if seed_supply:
+        start, end, _days = _erp_sop_month(plan_month)
+        supply = {}
+        for r in conn.execute(
+                "SELECT * FROM erp_prod_schedule"
+                " WHERE status IN ('planned', 'confirmed')"
+                " AND scheduled_date >= ? AND scheduled_date <= ?"
+                " ORDER BY scheduled_date, id",
+                (start.isoformat(), end.isoformat())).fetchall():
+            flavor = (r["flavor"] or "").strip()
+            if not flavor:
+                continue
+            slot = supply.setdefault(_erp_flavor_key(flavor), {
+                "flavor": _erp_flavor_display(flavor), "bags": [],
+                "unknown": 0, "batches": 0})
+            slot["batches"] += int(r["batches"])
+            if r["bags_planned"] is None:
+                slot["unknown"] += 1
+            else:
+                slot["bags"].append(float(r["bags_planned"]))
+        for key, slot in supply.items():
+            bags = (round(sum(slot["bags"]), 2)
+                    if slot["bags"] else None)
+            line_notes = (
+                "Seeded from production schedule: %d planned/"
+                "confirmed batch(es) dated in %s."
+                % (slot["batches"], plan_month))
+            if slot["unknown"]:
+                line_notes += (
+                    " %d schedule row(s) have no bags planned, so "
+                    "supply is understated/unknown for those rows."
+                    % slot["unknown"])
+            existing = conn.execute(
+                "SELECT id FROM erp_sop_plan_lines WHERE plan_id = ?"
+                " AND flavor_key = ? AND channel = 'total'",
+                (plan_id, key)).fetchone()
+            if existing:
+                conn.execute(
+                    "UPDATE erp_sop_plan_lines SET supply_bags = ?,"
+                    " supply_source = 'schedule',"
+                    " supply_unknown_rows = ?, notes = ?,"
+                    " updated_by = ?, updated_at = ? WHERE id = ?",
+                    (bags, slot["unknown"], line_notes, actor, now,
+                     existing["id"]))
+            else:
+                conn.execute(
+                    "INSERT INTO erp_sop_plan_lines (plan_id, flavor,"
+                    " flavor_key, channel, supply_bags,"
+                    " demand_source, supply_source,"
+                    " supply_unknown_rows, notes, created_by,"
+                    " created_at, updated_by, updated_at)"
+                    " VALUES (?, ?, ?, 'total', ?, 'none',"
+                    " 'schedule', ?, ?, ?, ?, ?, ?)",
+                    (plan_id, slot["flavor"], key, bags,
+                     slot["unknown"], line_notes, actor, now, actor,
+                     now))
+            seeded_supply_flavors += 1
+    _erp_staff_audit(
+        conn, actor, "reports.sop_plan_created", "sop_plan", plan_id,
+        "created S&OP draft plan for %s (seed demand %s: %d line(s),"
+        " %d insufficient-data; seed supply %s: %d flavor(s))"
+        % (plan_month, "yes" if seed_demand else "no",
+           seeded_demand_lines, seeded_insufficient,
+           "yes" if seed_supply else "no", seeded_supply_flavors))
+    detail = _erp_sop_plan_detail(conn, _erp_sop_get_plan(conn, plan_id))
+    conn.commit()
+    conn.close()
+    return jsonify(plan=detail,
+                   seeded_demand_lines=seeded_demand_lines,
+                   seeded_insufficient_lines=seeded_insufficient,
+                   seeded_supply_flavors=seeded_supply_flavors), 201
+
+
+@app.get("/api/erp/reports/sop/plans/<int:plan_id>")
+def erp_sop_plan_get(plan_id):
+    """One plan with lines, per-flavor demand/supply/gap, totals,
+    and the month capacity check."""
+    _, err = _erp_check_perm("reports.read")
+    if err:
+        return err
+    conn = db()
+    row = _erp_sop_get_plan(conn, plan_id)
+    if not row:
+        conn.close()
+        return jsonify(error="S&OP plan not found"), 404
+    detail = _erp_sop_plan_detail(conn, row)
+    conn.close()
+    return jsonify(plan=detail)
+
+
+@app.post("/api/erp/reports/sop/plans/<int:plan_id>/update")
+def erp_sop_plan_update(plan_id):
+    """Admin: edit plan notes while draft. The month never moves."""
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    data = request.get_json(silent=True) or {}
+    conn = db()
+    row = _erp_sop_get_plan(conn, plan_id)
+    if not row:
+        conn.close()
+        return jsonify(error="S&OP plan not found"), 404
+    if "plan_month" in data and str(
+            data.get("plan_month") or "").strip() != row["plan_month"]:
+        conn.close()
+        return jsonify(error="plan_month cannot be changed"), 400
+    if row["status"] != "draft":
+        conn.close()
+        return jsonify(
+            error="plan is %s; notes can only be edited while draft"
+                  % row["status"]), 409
+    notes = (str(data.get("notes") or "").strip()[:2000]
+             if "notes" in data else row["notes"])
+    now = datetime.now(timezone.utc).isoformat()
+    conn.execute(
+        "UPDATE erp_sop_plans SET notes = ?, updated_by = ?,"
+        " updated_at = ? WHERE id = ?", (notes, actor, now, plan_id))
+    _erp_staff_audit(conn, actor, "reports.sop_plan_updated",
+                     "sop_plan", plan_id,
+                     "edited notes on S&OP plan %s" % row["plan_month"])
+    detail = _erp_sop_plan_detail(conn, _erp_sop_get_plan(conn, plan_id))
+    conn.commit()
+    conn.close()
+    return jsonify(plan=detail)
+
+
+def _erp_sop_line_fields(data, existing=None):
+    """Validate line input. Returns (fields, error). Absent keys on
+    update keep the existing value; demand/supply/revenue/cost may
+    be blanked back to null (unknown, never forced to 0)."""
+    base = dict(existing) if existing else {}
+    out = {}
+    if "flavor" in data or not existing:
+        flavor = str(data.get("flavor") or "").strip()[:120]
+        if not flavor:
+            return None, "flavor is required"
+        out["flavor"] = flavor
+    else:
+        out["flavor"] = base["flavor"]
+    if "channel" in data or not existing:
+        channel = str(data.get("channel") or "total").strip().lower()
+        if channel not in _ERP_SOP_CHANNELS:
+            return None, "channel must be one of %s" % (
+                ", ".join(_ERP_SOP_CHANNELS))
+        out["channel"] = channel
+    else:
+        out["channel"] = base["channel"]
+    for field in ("demand_bags", "supply_bags"):
+        if field in data:
+            value, ferr = _erp_sop_num(data.get(field), field)
+            if ferr:
+                return None, ferr
+            out[field] = value
+        elif existing:
+            out[field] = base[field]
+        else:
+            out[field] = None
+    for field in ("revenue_cents", "cost_cents"):
+        if field in data:
+            value, ferr = _erp_sop_cents(data.get(field), field)
+            if ferr:
+                return None, ferr
+            out[field] = value
+        elif existing:
+            out[field] = base[field]
+        else:
+            out[field] = None
+    if "notes" in data or not existing:
+        out["notes"] = str(data.get("notes") or "").strip()[:1000]
+    else:
+        out["notes"] = base["notes"] or ""
+    return out, None
+
+
+def _erp_sop_draft_plan_or_error(conn, plan_id):
+    """(plan_row, error_response) -- writes need a draft plan."""
+    row = _erp_sop_get_plan(conn, plan_id)
+    if not row:
+        return None, (jsonify(error="S&OP plan not found"), 404)
+    if row["status"] != "draft":
+        return None, (jsonify(
+            error="plan is %s; lines are locked (reopen an approved"
+                  " plan to draft to edit; closed is terminal)"
+                  % row["status"]), 409)
+    return row, None
+
+
+@app.post("/api/erp/reports/sop/plans/<int:plan_id>/lines")
+def erp_sop_line_create(plan_id):
+    """Admin: add a hand-entered line to a draft plan."""
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    data = request.get_json(silent=True) or {}
+    fields, ferr = _erp_sop_line_fields(data)
+    if ferr:
+        return jsonify(error=ferr), 400
+    conn = db()
+    plan, perr = _erp_sop_draft_plan_or_error(conn, plan_id)
+    if perr:
+        conn.close()
+        return perr
+    key = _erp_flavor_key(fields["flavor"])
+    if conn.execute(
+            "SELECT id FROM erp_sop_plan_lines WHERE plan_id = ?"
+            " AND flavor_key = ? AND channel = ?",
+            (plan_id, key, fields["channel"])).fetchone():
+        conn.close()
+        return jsonify(
+            error="a %s line for %s already exists on this plan"
+                  % (fields["channel"], fields["flavor"])), 409
+    now = datetime.now(timezone.utc).isoformat()
+    cur = conn.execute(
+        "INSERT INTO erp_sop_plan_lines (plan_id, flavor, flavor_key,"
+        " channel, demand_bags, supply_bags, demand_source,"
+        " supply_source, revenue_cents, cost_cents, notes,"
+        " created_by, created_at, updated_by, updated_at)"
+        " VALUES (?, ?, ?, ?, ?, ?, 'manual', 'manual', ?, ?, ?, ?,"
+        " ?, ?, ?)",
+        (plan_id, fields["flavor"], key, fields["channel"],
+         fields["demand_bags"], fields["supply_bags"],
+         fields["revenue_cents"], fields["cost_cents"],
+         fields["notes"], actor, now, actor, now))
+    _erp_staff_audit(
+        conn, actor, "reports.sop_line_created", "sop_plan", plan_id,
+        "added %s/%s line to S&OP plan %s"
+        % (fields["flavor"], fields["channel"], plan["plan_month"]))
+    detail = _erp_sop_plan_detail(conn, plan)
+    conn.commit()
+    conn.close()
+    return jsonify(plan=detail, line_id=cur.lastrowid), 201
+
+
+@app.post("/api/erp/reports/sop/plans/<int:plan_id>/lines/"
+          "<int:line_id>/update")
+def erp_sop_line_update(plan_id, line_id):
+    """Admin: edit a line while the plan is draft. Editing a seeded
+    demand/supply figure relabels that source 'manual' -- the seed
+    provenance note stays in the line notes until edited."""
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    data = request.get_json(silent=True) or {}
+    conn = db()
+    plan, perr = _erp_sop_draft_plan_or_error(conn, plan_id)
+    if perr:
+        conn.close()
+        return perr
+    existing = conn.execute(
+        "SELECT * FROM erp_sop_plan_lines WHERE id = ? AND plan_id = ?",
+        (line_id, plan_id)).fetchone()
+    if not existing:
+        conn.close()
+        return jsonify(error="S&OP plan line not found"), 404
+    fields, ferr = _erp_sop_line_fields(data, existing)
+    if ferr:
+        conn.close()
+        return jsonify(error=ferr), 400
+    key = _erp_flavor_key(fields["flavor"])
+    clash = conn.execute(
+        "SELECT id FROM erp_sop_plan_lines WHERE plan_id = ?"
+        " AND flavor_key = ? AND channel = ? AND id != ?",
+        (plan_id, key, fields["channel"], line_id)).fetchone()
+    if clash:
+        conn.close()
+        return jsonify(
+            error="a %s line for %s already exists on this plan"
+                  % (fields["channel"], fields["flavor"])), 409
+    demand_source = existing["demand_source"]
+    if "demand_bags" in data:
+        demand_source = "manual"
+    supply_source = existing["supply_source"]
+    supply_unknown = int(existing["supply_unknown_rows"] or 0)
+    if "supply_bags" in data:
+        supply_source = "manual"
+        supply_unknown = 0
+    now = datetime.now(timezone.utc).isoformat()
+    conn.execute(
+        "UPDATE erp_sop_plan_lines SET flavor = ?, flavor_key = ?,"
+        " channel = ?, demand_bags = ?, supply_bags = ?,"
+        " demand_source = ?, supply_source = ?,"
+        " supply_unknown_rows = ?, revenue_cents = ?, cost_cents = ?,"
+        " notes = ?, updated_by = ?, updated_at = ? WHERE id = ?",
+        (fields["flavor"], key, fields["channel"],
+         fields["demand_bags"], fields["supply_bags"], demand_source,
+         supply_source, supply_unknown, fields["revenue_cents"],
+         fields["cost_cents"], fields["notes"], actor, now, line_id))
+    _erp_staff_audit(
+        conn, actor, "reports.sop_line_updated", "sop_plan", plan_id,
+        "edited %s/%s line on S&OP plan %s"
+        % (fields["flavor"], fields["channel"], plan["plan_month"]))
+    detail = _erp_sop_plan_detail(conn, plan)
+    conn.commit()
+    conn.close()
+    return jsonify(plan=detail)
+
+
+@app.delete("/api/erp/reports/sop/plans/<int:plan_id>/lines/"
+            "<int:line_id>")
+def erp_sop_line_delete(plan_id, line_id):
+    """Admin: remove a line from a draft plan."""
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    conn = db()
+    plan, perr = _erp_sop_draft_plan_or_error(conn, plan_id)
+    if perr:
+        conn.close()
+        return perr
+    existing = conn.execute(
+        "SELECT * FROM erp_sop_plan_lines WHERE id = ? AND plan_id = ?",
+        (line_id, plan_id)).fetchone()
+    if not existing:
+        conn.close()
+        return jsonify(error="S&OP plan line not found"), 404
+    conn.execute("DELETE FROM erp_sop_plan_lines WHERE id = ?",
+                 (line_id,))
+    _erp_staff_audit(
+        conn, actor, "reports.sop_line_deleted", "sop_plan", plan_id,
+        "removed %s/%s line from S&OP plan %s"
+        % (existing["flavor"], existing["channel"],
+           plan["plan_month"]))
+    detail = _erp_sop_plan_detail(conn, plan)
+    conn.commit()
+    conn.close()
+    return jsonify(plan=detail, deleted=line_id)
+
+
+@app.post("/api/erp/reports/sop/plans/<int:plan_id>/status")
+def erp_sop_plan_status(plan_id):
+    """Admin lifecycle: draft -> approved (locks lines; needs at
+    least one line) -> closed (terminal), draft -> closed, and
+    approved -> draft reopen (audited; approval stamp cleared).
+    Same-status is an idempotent no-op."""
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    data = request.get_json(silent=True) or {}
+    target = str(data.get("status") or "").strip().lower()
+    if target not in _ERP_SOP_STATUSES:
+        return jsonify(error="status must be one of %s" % (
+            ", ".join(_ERP_SOP_STATUSES))), 400
+    conn = db()
+    plan = _erp_sop_get_plan(conn, plan_id)
+    if not plan:
+        conn.close()
+        return jsonify(error="S&OP plan not found"), 404
+    current = plan["status"]
+    if target not in _ERP_SOP_TRANSITIONS.get(current, ()):
+        conn.close()
+        return jsonify(
+            error="cannot move a %s plan to %s%s"
+                  % (current, target,
+                     " (closed is terminal)" if current == "closed"
+                     else "")), 409
+    if target == current:
+        detail = _erp_sop_plan_detail(conn, plan)
+        conn.close()
+        return jsonify(plan=detail)
+    if target == "approved":
+        count = conn.execute(
+            "SELECT COUNT(*) FROM erp_sop_plan_lines"
+            " WHERE plan_id = ?", (plan_id,)).fetchone()[0]
+        if not count:
+            conn.close()
+            return jsonify(
+                error="add or seed at least one line before"
+                      " approving"), 409
+    now = datetime.now(timezone.utc).isoformat()
+    if target == "approved":
+        conn.execute(
+            "UPDATE erp_sop_plans SET status = 'approved',"
+            " approved_by = ?, approved_at = ?, updated_by = ?,"
+            " updated_at = ? WHERE id = ?",
+            (actor, now, actor, now, plan_id))
+    elif target == "closed":
+        conn.execute(
+            "UPDATE erp_sop_plans SET status = 'closed',"
+            " closed_by = ?, closed_at = ?, updated_by = ?,"
+            " updated_at = ? WHERE id = ?",
+            (actor, now, actor, now, plan_id))
+    else:  # reopen approved -> draft
+        conn.execute(
+            "UPDATE erp_sop_plans SET status = 'draft',"
+            " approved_by = '', approved_at = NULL, updated_by = ?,"
+            " updated_at = ? WHERE id = ?", (actor, now, plan_id))
+    _erp_staff_audit(
+        conn, actor, "reports.sop_plan_status", "sop_plan", plan_id,
+        "S&OP plan %s: %s -> %s%s"
+        % (plan["plan_month"], current, target,
+           " (reopen; lines unlocked)" if target == "draft" else ""))
+    detail = _erp_sop_plan_detail(conn, _erp_sop_get_plan(conn, plan_id))
+    conn.commit()
+    conn.close()
+    return jsonify(plan=detail)
+
+
+def _erp_sop_variance_pct(plan_value, actual_value):
+    """(variance, variance_pct): pct null when plan is null or 0 --
+    never a divide-by-zero figure."""
+    if plan_value is None or actual_value is None:
+        return None, None
+    variance = actual_value - plan_value
+    pct = (round(100.0 * variance / plan_value, 1)
+           if plan_value else None)
+    return variance, pct
+
+
+@app.get("/api/erp/reports/sop/plans/<int:plan_id>/variance")
+def erp_sop_plan_variance(plan_id):
+    """Plan vs actual for the plan month. Actual bags per
+    flavor-channel from the same sales sources as the forecast
+    module; actual production from completed batches dated by
+    completed_at (flavor via recipe; not channel-split, so it sits
+    on total lines / the flavor summary). Revenue actual is clean
+    only for wholesale (line totals); online order totals are not
+    flavor-allocated and route visit lines carry no price, so those
+    revenue actuals are null with the reason in the note -- never
+    estimated. A month that has not finished is labelled partial
+    (actuals through today); a month that has not started reports
+    actuals null, not zero."""
+    _, err = _erp_check_perm("reports.read")
+    if err:
+        return err
+    conn = db()
+    plan = _erp_sop_get_plan(conn, plan_id)
+    if not plan:
+        conn.close()
+        return jsonify(error="S&OP plan not found"), 404
+    start, end, _days = _erp_sop_month(plan["plan_month"])
+    today = datetime.now(timezone.utc).date()
+    started = today >= start
+    partial = today < end
+    as_of = min(today, end) if started else None
+    lines = [_erp_sop_line_dict(r) for r in conn.execute(
+        "SELECT * FROM erp_sop_plan_lines WHERE plan_id = ?"
+        " ORDER BY flavor_key, channel, id", (plan_id,)).fetchall()]
+    actual_bags = {}       # (flavor_key, channel) -> bags
+    actual_display = {}
+    wholesale_revenue = {}  # flavor_key -> cents
+    online_revenue_total = None
+    production = {}         # flavor_key -> {bags, cost_cents, batches}
+    production_undated = 0
+    if started:
+        for channel, name, qty, _d in _erp_channel_sales_events(
+                conn, start.isoformat(), as_of.isoformat()):
+            key = _erp_flavor_key(name)
+            if not key:
+                continue
+            actual_bags[(key, channel)] = (
+                actual_bags.get((key, channel), 0.0)
+                + float(qty or 0))
+            actual_display.setdefault(key, _erp_flavor_display(name))
+        for r in conn.execute(
+                "SELECT l.flavor_name, l.line_total_cents"
+                " FROM erp_wholesale_order_lines l"
+                " JOIN erp_wholesale_orders o ON o.id = l.order_id"
+                " WHERE substr(o.created_at, 1, 10) >= ?"
+                " AND substr(o.created_at, 1, 10) <= ?",
+                (start.isoformat(), as_of.isoformat())).fetchall():
+            key = _erp_flavor_key(r["flavor_name"])
+            wholesale_revenue[key] = (
+                wholesale_revenue.get(key, 0)
+                + int(r["line_total_cents"] or 0))
+        online_revenue_total = sum(
+            int(r["amount_total_cents"] or 0)
+            for r in _erp_online_sales_rows(
+                conn, start.isoformat(), as_of.isoformat()))
+        recipes = {r["id"]: r for r in conn.execute(
+            "SELECT * FROM erp_recipes").fetchall()}
+        for b in conn.execute(
+                "SELECT * FROM erp_production_batches"
+                " WHERE status = 'completed'").fetchall():
+            completed = (b["completed_at"] or "")[:10]
+            if not completed:
+                production_undated += 1
+                continue
+            if not (start.isoformat() <= completed
+                    <= as_of.isoformat()):
+                continue
+            recipe = recipes.get(b["recipe_id"])
+            if not recipe:
+                production_undated += 1
+                continue
+            flavor = _erp_recipe_flavor_name(recipe["name"])
+            key = _erp_flavor_key(flavor)
+            slot = production.setdefault(key, {
+                "flavor": flavor, "bags": 0.0, "cost_cents": 0,
+                "batches": 0})
+            slot["bags"] += float(b["actual_qty_bags"] or 0)
+            slot["cost_cents"] += int(b["total_cost_cents"] or 0)
+            slot["batches"] += 1
+            actual_display.setdefault(key, flavor)
+
+    def actual_for(key, channel):
+        if not started:
+            return None
+        if channel == "total":
+            return round(sum(
+                actual_bags.get((key, ch), 0.0)
+                for ch in _ERP_STAT_FORECAST_CHANNELS), 2)
+        return round(actual_bags.get((key, channel), 0.0), 2)
+
+    rows = []
+    planned_keys = set()
+    for ln in lines:
+        key = _erp_flavor_key(ln["flavor"])
+        planned_keys.add((key, ln["channel"]))
+        actual = actual_for(key, ln["channel"])
+        var, pct = _erp_sop_variance_pct(ln["demand_bags"], actual)
+        if var is not None:
+            var = round(var, 2)
+        revenue_actual = None
+        if started and ln["channel"] == "wholesale":
+            revenue_actual = wholesale_revenue.get(key, 0)
+        rev_var, rev_pct = _erp_sop_variance_pct(
+            ln["revenue_cents"], revenue_actual)
+        prod = production.get(key) if started else None
+        prod_bags = None
+        if started and ln["channel"] == "total":
+            prod_bags = round(prod["bags"], 2) if prod else 0.0
+        supply_var, supply_pct = _erp_sop_variance_pct(
+            ln["supply_bags"], prod_bags)
+        if supply_var is not None:
+            supply_var = round(supply_var, 2)
+        rows.append({
+            "flavor": ln["flavor"], "channel": ln["channel"],
+            "planned": True,
+            "demand_plan_bags": ln["demand_bags"],
+            "demand_actual_bags": actual,
+            "demand_variance_bags": var,
+            "demand_variance_pct": pct,
+            "supply_plan_bags": ln["supply_bags"],
+            "production_actual_bags": prod_bags,
+            "supply_variance_bags": supply_var,
+            "supply_variance_pct": supply_pct,
+            "revenue_plan_cents": ln["revenue_cents"],
+            "revenue_actual_cents": revenue_actual,
+            "revenue_variance_cents": rev_var,
+            "revenue_variance_pct": rev_pct,
+            "cost_plan_cents": ln["cost_cents"],
+            "cost_actual_cents": (
+                (prod["cost_cents"] if prod else 0)
+                if started and ln["channel"] == "total" else None),
+        })
+    # Actual sales with no plan line are shown, not hidden.
+    if started:
+        for (key, channel), qty in sorted(actual_bags.items()):
+            if (key, channel) in planned_keys or qty <= 0:
+                continue
+            revenue_actual = (wholesale_revenue.get(key, 0)
+                              if channel == "wholesale" else None)
+            rows.append({
+                "flavor": actual_display.get(key, key),
+                "channel": channel, "planned": False,
+                "demand_plan_bags": None,
+                "demand_actual_bags": round(qty, 2),
+                "demand_variance_bags": None,
+                "demand_variance_pct": None,
+                "supply_plan_bags": None,
+                "production_actual_bags": None,
+                "supply_variance_bags": None,
+                "supply_variance_pct": None,
+                "revenue_plan_cents": None,
+                "revenue_actual_cents": revenue_actual,
+                "revenue_variance_cents": None,
+                "revenue_variance_pct": None,
+                "cost_plan_cents": None, "cost_actual_cents": None,
+            })
+    rows.sort(key=lambda r: (r["flavor"].lower(), r["channel"]))
+    summary = _erp_sop_flavor_summary(lines)
+    flavor_rows = []
+    for slot in summary:
+        key = _erp_flavor_key(slot["flavor"])
+        actual = actual_for(key, "total")
+        var, pct = _erp_sop_variance_pct(slot["demand_bags"], actual)
+        prod = production.get(key) if started else None
+        prod_bags = round(prod["bags"], 2) if prod else (
+            0.0 if started else None)
+        supply_var, supply_pct = _erp_sop_variance_pct(
+            slot["supply_bags"], prod_bags)
+        flavor_rows.append({
+            "flavor": slot["flavor"],
+            "demand_plan_bags": slot["demand_bags"],
+            "demand_incomplete": slot["demand_incomplete"],
+            "demand_actual_bags": actual,
+            "demand_variance_bags": (round(var, 2)
+                                     if var is not None else None),
+            "demand_variance_pct": pct,
+            "supply_plan_bags": slot["supply_bags"],
+            "production_actual_bags": prod_bags,
+            "production_batches": prod["batches"] if prod else (
+                0 if started else None),
+            "supply_variance_bags": (round(supply_var, 2)
+                                     if supply_var is not None
+                                     else None),
+            "supply_variance_pct": supply_pct,
+            "cost_plan_cents": slot["cost_cents"],
+            "cost_actual_cents": (prod["cost_cents"] if prod else (
+                0 if started else None)),
+            "revenue_actual_wholesale_cents": (
+                wholesale_revenue.get(key, 0) if started else None),
+        })
+    conn.close()
+    if not started:
+        period_note = ("Month has not started yet -- actuals are "
+                       "blank, not zero.")
+    elif partial:
+        period_note = ("Partial month: actuals run %s to %s (today);"
+                       " the month ends %s, so variance will move."
+                       % (start.isoformat(), as_of.isoformat(),
+                          end.isoformat()))
+    else:
+        period_note = ("Full month: actuals run %s to %s."
+                       % (start.isoformat(), end.isoformat()))
+    return jsonify({
+        "plan": _erp_sop_plan_dict(plan),
+        "month_start": start.isoformat(),
+        "month_end": end.isoformat(),
+        "as_of": as_of.isoformat() if as_of else None,
+        "partial_month": bool(partial and started),
+        "month_started": started,
+        "period_note": period_note,
+        "rows": rows,
+        "flavor_summary": flavor_rows,
+        "totals": {
+            "demand_actual_bags": (
+                round(sum(actual_bags.values()), 2)
+                if started else None),
+            "production_actual_bags": (
+                round(sum(p["bags"] for p in production.values()), 2)
+                if started else None),
+            "production_actual_cost_cents": (
+                sum(p["cost_cents"] for p in production.values())
+                if started else None),
+            "production_batches": (
+                sum(p["batches"] for p in production.values())
+                if started else None),
+            "production_undated_completed_batches": production_undated,
+            "revenue_actual_wholesale_cents": (
+                sum(wholesale_revenue.values()) if started else None),
+            "revenue_actual_online_total_cents": online_revenue_total,
+            "revenue_actual_route_cents": None,
+        },
+        "note": (
+            "Actual bags use the same sales sources as the forecast"
+            " (online orders, wholesale order lines, completed route"
+            " visits). Revenue actual is shown per flavor only for"
+            " wholesale, where line totals are stored; online order"
+            " totals are not split by flavor (shown unallocated in"
+            " totals) and route visit lines carry no price, so those"
+            " revenue actuals are blank, never estimated. Production"
+            " actual is completed batches by completed date, flavor"
+            " from the recipe; completed batches with no completed"
+            " date or recipe are counted separately and excluded."
+            " Variance % is blank when the plan figure is blank or"
+            " zero."),
+    })
+
+
+# ---------- Tier 1 module 6: order promising / ATP ----------
+#
+# Available-to-promise per flavor, in the Order hub:
+#   available_now = finished-goods on hand
+#                   - allocated to open wholesale orders
+#                   - active, unexpired allocation holds
+# On hand is ALL locations (no location filter), exactly as MRP
+# (_erp_mrp_row) and module 3's finished-stock figure read it via
+# _erp_on_hand -- ATP must never disagree with MRP about stock.
+# Allocated reuses module 3's open-demand definition verbatim
+# (_erp_prod_open_demand: new/submitted/accepted/in-production/
+# partially-shipped wholesale orders; unshipped line bags, or the
+# not-yet-done production-checklist bags for in-production orders).
+# Flavor -> finished-goods item is the existing mapping (active
+# recipe -> _erp_recipe_finished_item, else the direct flavor ->
+# POP-* match _erp_route_flavor_item); a flavor with no finished-
+# goods item reports on_hand / available_now null ("no finished-
+# goods item"), never 0 -- unknown stock is not zero stock.
+# Scheduled supply is planned+confirmed erp_prod_schedule rows in
+# the next 28 days (today .. today+27, four 7-day weeks). Rows
+# with bags_planned null are counted separately and never treated
+# as 0 bags of supply; overdue (past-dated, still planned/
+# confirmed) rows and rows beyond the horizon are reported beside
+# the figure and are NOT counted as supply inside the horizon --
+# an overdue row is work that has not happened yet, and counting
+# it as today's stock would over-promise.
+#
+# The promise check is advisory and writes NOTHING: it never
+# creates a hold, order, batch, or schedule row. Creating an
+# allocation hold (orders.write, the wholesale-order write gate)
+# is the explicit confirm action that reserves bags. A hold is
+# for promised bags that are NOT already an open wholesale order
+# (those bags are already subtracted as allocated_orders, so a
+# hold for the same bags would double-count); when the order is
+# created, fulfill the hold so the reservation moves from hold to
+# allocated order. Expired holds (expires_at before today) are
+# excluded from the math and flagged in the list, never deleted.
+
+_ERP_ATP_HORIZON_DAYS = 28
+_ERP_ATP_HOLD_STATUSES = ("active", "released", "fulfilled")
+
+
+def _erp_atp_date(value):
+    """Strict YYYY-MM-DD -> date, or None."""
+    text = str(value or "").strip()
+    try:
+        parsed = datetime.strptime(text, "%Y-%m-%d").date()
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed.isoformat() == text else None
+
+
+def _erp_atp_qty(value):
+    """Positive finite quantity -> float, or None."""
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    if num != num or num in (float("inf"), float("-inf")) or num <= 0:
+        return None
+    return num
+
+
+def _erp_atp_hold_dict(conn, r, today):
+    expires = _erp_atp_date(r["expires_at"]) if r["expires_at"] else None
+    order_number = None
+    if r["wholesale_order_id"]:
+        row = conn.execute(
+            "SELECT order_number FROM erp_wholesale_orders WHERE id = ?",
+            (r["wholesale_order_id"],)).fetchone()
+        order_number = row["order_number"] if row else None
+    return {
+        "id": r["id"], "flavor": r["flavor"],
+        "qty_bags": float(r["qty_bags"]),
+        "wholesale_order_id": r["wholesale_order_id"],
+        "wholesale_order_number": order_number,
+        "customer_label": r["customer_label"] or "",
+        "promised_date": r["promised_date"],
+        "status": r["status"],
+        "expires_at": r["expires_at"],
+        "expired": bool(r["status"] == "active" and expires
+                        and expires < today),
+        "notes": r["notes"] or "",
+        "created_by": r["created_by"] or "",
+        "created_at": r["created_at"] or "",
+        "updated_by": r["updated_by"] or "",
+        "updated_at": r["updated_at"] or "",
+    }
+
+
+def _erp_atp_rows(conn, today):
+    """Per-flavor ATP rows (internal keys prefixed '_'), keyed by
+    flavor key. Flavor universe: catalog flavors, active-recipe
+    flavors, finished-goods (popcorn) items, flavors on open
+    wholesale demand, flavors on planned/confirmed schedule rows,
+    and flavors with holds -- so a flavor that only exists as
+    demand, supply, or a hold still shows, honestly."""
+    horizon_end = today + timedelta(days=_ERP_ATP_HORIZON_DAYS - 1)
+    rows = {}
+
+    def ensure(flavor, category=""):
+        display = _erp_flavor_display(flavor)
+        key = _erp_flavor_key(display)
+        if not key:
+            return None
+        row = rows.get(key)
+        if row is None:
+            row = {
+                "flavor": display, "flavor_key": key,
+                "category": category or "",
+                "recipe_id": None, "batch_size_bags": None,
+                "has_finished_goods_item": False,
+                "finished_goods_item_id": None,
+                "finished_goods_sku": "",
+                "on_hand": None, "allocated_orders": 0.0,
+                "allocated_order_ids": [],
+                "holds": 0.0, "active_holds_count": 0,
+                "expired_holds_bags": 0.0, "expired_holds_count": 0,
+                "available_now": None,
+                "scheduled_supply_weeks": [
+                    {"week_start": (today + timedelta(days=7 * i)
+                                    ).isoformat(),
+                     "week_end": (today + timedelta(days=7 * i + 6)
+                                  ).isoformat(),
+                     "planned_bags": 0.0, "confirmed_bags": 0.0,
+                     "total_bags": 0.0, "unknown_bags_rows": 0}
+                    for i in range(4)],
+                "scheduled_supply_28d": 0.0,
+                "scheduled_unknown_bags_rows": 0,
+                "overdue_scheduled_bags": 0.0,
+                "overdue_unknown_bags_rows": 0,
+                "beyond_horizon_scheduled_bags": 0.0,
+                "beyond_horizon_unknown_bags_rows": 0,
+                "earliest_nonnegative_date": None,
+                "_supply_by_date": {}, "_beyond_by_date": {},
+                "_recipe": None,
+            }
+            rows[key] = row
+        elif category and not row["category"]:
+            row["category"] = category
+        return row
+
+    for r in conn.execute(
+            "SELECT flavor_name, category FROM erp_flavor_categories"
+            " ORDER BY flavor_name").fetchall():
+        ensure(r["flavor_name"], r["category"])
+    recipes = conn.execute(
+        "SELECT * FROM erp_recipes WHERE active = 1 ORDER BY name"
+    ).fetchall()
+    for r in recipes:
+        row = ensure(_erp_recipe_flavor_name(r["name"]))
+        if row is not None and row["_recipe"] is None:
+            row["_recipe"] = r
+            row["recipe_id"] = r["id"]
+            size = float(r["batch_size_bags"] or 0)
+            row["batch_size_bags"] = size if size > 0 else None
+    for r in conn.execute(
+            "SELECT * FROM erp_items WHERE type = 'popcorn'"
+            " AND active = 1 ORDER BY name").fetchall():
+        ensure(r["name"])
+    # Allocated: module 3's open-demand definition, summed per
+    # flavor across due dates.
+    for g in _erp_prod_open_demand(conn):
+        row = ensure(g["flavor"])
+        if row is None:
+            continue
+        row["allocated_orders"] += float(g["demand_bags"] or 0)
+        for oid in g["order_ids"]:
+            if oid not in row["allocated_order_ids"]:
+                row["allocated_order_ids"].append(oid)
+    # Scheduled supply: planned+confirmed only.
+    for r in conn.execute(
+            "SELECT * FROM erp_prod_schedule"
+            " WHERE status IN ('planned', 'confirmed')"
+            " ORDER BY scheduled_date, id").fetchall():
+        row = ensure(r["flavor"])
+        if row is None:
+            continue
+        when = _erp_atp_date(r["scheduled_date"])
+        if when is None:
+            row["scheduled_unknown_bags_rows"] += 1
+            continue
+        bags = (float(r["bags_planned"])
+                if r["bags_planned"] is not None else None)
+        if when < today:
+            if bags is None:
+                row["overdue_unknown_bags_rows"] += 1
+            else:
+                row["overdue_scheduled_bags"] += bags
+        elif when > horizon_end:
+            if bags is None:
+                row["beyond_horizon_unknown_bags_rows"] += 1
+            else:
+                row["beyond_horizon_scheduled_bags"] += bags
+                row["_beyond_by_date"][when] = (
+                    row["_beyond_by_date"].get(when, 0.0) + bags)
+        else:
+            week = row["scheduled_supply_weeks"][
+                (when - today).days // 7]
+            if bags is None:
+                week["unknown_bags_rows"] += 1
+                row["scheduled_unknown_bags_rows"] += 1
+            else:
+                week[r["status"] + "_bags"] += bags
+                week["total_bags"] += bags
+                row["scheduled_supply_28d"] += bags
+                row["_supply_by_date"][when] = (
+                    row["_supply_by_date"].get(when, 0.0) + bags)
+    # Holds: active + unexpired subtract; expired are flagged.
+    for r in conn.execute(
+            "SELECT * FROM erp_atp_holds ORDER BY id").fetchall():
+        row = ensure(r["flavor"])
+        if row is None or r["status"] != "active":
+            continue
+        expires = (_erp_atp_date(r["expires_at"])
+                   if r["expires_at"] else None)
+        if expires and expires < today:
+            row["expired_holds_bags"] += float(r["qty_bags"] or 0)
+            row["expired_holds_count"] += 1
+        else:
+            row["holds"] += float(r["qty_bags"] or 0)
+            row["active_holds_count"] += 1
+    for row in rows.values():
+        fg = (_erp_recipe_finished_item(conn, row["_recipe"])
+              if row["_recipe"] else None)
+        if fg is None:
+            fg = _erp_route_flavor_item(conn, row["flavor"])
+        if fg is not None:
+            row["has_finished_goods_item"] = True
+            row["finished_goods_item_id"] = fg["id"]
+            row["finished_goods_sku"] = fg["sku"] or ""
+            # All locations, same as MRP / module 3.
+            row["on_hand"] = round(_erp_on_hand(conn, fg["id"]), 2)
+        row["allocated_orders"] = round(row["allocated_orders"], 2)
+        row["holds"] = round(row["holds"], 2)
+        row["expired_holds_bags"] = round(row["expired_holds_bags"], 2)
+        row["scheduled_supply_28d"] = round(
+            row["scheduled_supply_28d"], 2)
+        row["overdue_scheduled_bags"] = round(
+            row["overdue_scheduled_bags"], 2)
+        row["beyond_horizon_scheduled_bags"] = round(
+            row["beyond_horizon_scheduled_bags"], 2)
+        for week in row["scheduled_supply_weeks"]:
+            for field in ("planned_bags", "confirmed_bags",
+                          "total_bags"):
+                week[field] = round(week[field], 2)
+        if row["on_hand"] is not None:
+            row["available_now"] = round(
+                row["on_hand"] - row["allocated_orders"]
+                - row["holds"], 2)
+            if row["available_now"] >= 0:
+                row["earliest_nonnegative_date"] = today.isoformat()
+            else:
+                cumulative = row["available_now"]
+                for when in sorted(row["_supply_by_date"]):
+                    cumulative += row["_supply_by_date"][when]
+                    if cumulative >= 0:
+                        row["earliest_nonnegative_date"] = (
+                            when.isoformat())
+                        break
+    return rows
+
+
+def _erp_atp_public(row):
+    return {k: v for k, v in row.items() if not k.startswith("_")}
+
+
+def _erp_atp_note():
+    return ("Available now = finished-goods on hand (all locations, "
+            "the same figure MRP uses) minus bags allocated to open "
+            "wholesale orders (module 3 open-demand definition) "
+            "minus active, unexpired allocation holds. It can be "
+            "negative. A flavor with no finished-goods item shows "
+            "on hand and available as blank (unknown), never zero. "
+            "Scheduled supply is planned+confirmed production "
+            "schedule bags in the next 28 days; schedule rows with "
+            "no bags planned are counted separately and never "
+            "counted as supply, and overdue or beyond-horizon rows "
+            "are shown beside the figure, not inside it. Checking "
+            "a promise writes nothing and creates no hold -- "
+            "creating a hold is the explicit confirm action.")
+
+
+@app.get("/api/erp/orders/atp")
+def erp_orders_atp():
+    """Order promising / ATP per flavor (see section header)."""
+    actor, err = _erp_check_perm("orders.read")
+    if err:
+        return err
+    today = datetime.now(timezone.utc).date()
+    conn = db()
+    rows = _erp_atp_rows(conn, today)
+    conn.close()
+    flavors = [_erp_atp_public(rows[k]) for k in sorted(
+        rows, key=lambda k: rows[k]["flavor"].lower())]
+    return jsonify(
+        generated_on=today.isoformat(),
+        horizon_days=_ERP_ATP_HORIZON_DAYS,
+        horizon_end=(today + timedelta(
+            days=_ERP_ATP_HORIZON_DAYS - 1)).isoformat(),
+        flavors=flavors, count=len(flavors), note=_erp_atp_note())
+
+
+@app.post("/api/erp/orders/atp/check")
+def erp_orders_atp_check():
+    """Advisory promise check: can these lines be promised, and
+    from when? Writes NOTHING -- no hold, order, batch, or
+    schedule row is created. Duplicate flavors consume in line
+    order, so the same bags are never promised twice inside one
+    check. A line that scheduled supply inside the 28-day horizon
+    cannot cover returns a null promise date with the reason."""
+    actor, err = _erp_check_perm("orders.read")
+    if err:
+        return err
+    data = request.get_json(silent=True) or {}
+    lines_in = data.get("lines")
+    if not isinstance(lines_in, list) or not lines_in:
+        return jsonify(error="lines must be a non-empty list"), 400
+    if len(lines_in) > 100:
+        return jsonify(error="at most 100 lines per check"), 400
+    requested = None
+    if data.get("requested_date"):
+        requested = _erp_atp_date(data.get("requested_date"))
+        if requested is None:
+            return jsonify(
+                error="requested_date must be YYYY-MM-DD"), 400
+    clean = []
+    for i, li in enumerate(lines_in, 1):
+        if not isinstance(li, dict):
+            return jsonify(error="line %d must be an object" % i), 400
+        flavor = str(li.get("flavor") or "").strip()
+        if not flavor:
+            return jsonify(error="line %d: flavor is required" % i), 400
+        qty = _erp_atp_qty(li.get("qty_bags"))
+        if qty is None:
+            return jsonify(
+                error="line %d: qty_bags must be greater than zero"
+                % i), 400
+        clean.append((flavor, qty))
+    today = datetime.now(timezone.utc).date()
+    horizon_end = today + timedelta(days=_ERP_ATP_HORIZON_DAYS - 1)
+    conn = db()
+    rows = _erp_atp_rows(conn, today)
+    conn.close()
+    consumed = {}
+    out_lines = []
+    for flavor, qty in clean:
+        key = _erp_flavor_key(flavor)
+        row = rows.get(key)
+        if row is None:
+            # A flavor the ERP has never seen: no finished-goods
+            # item, no demand, no schedule -- unknown, not zero.
+            row = {"flavor": _erp_flavor_display(flavor),
+                   "has_finished_goods_item": False,
+                   "on_hand": None, "allocated_orders": 0.0,
+                   "holds": 0.0, "available_now": None,
+                   "scheduled_unknown_bags_rows": 0,
+                   "_supply_by_date": {}, "_beyond_by_date": {}}
+        prior = consumed.get(key, 0.0)
+        consumed[key] = prior + qty
+        available = row["available_now"]
+        baseline = (round(available - prior, 2)
+                    if available is not None else None)
+        promise = None
+        can_fill = False
+        shortfall = None
+        if available is None:
+            reason = ("No finished-goods item for this flavor, so "
+                      "on hand is unknown -- availability cannot "
+                      "be promised from stock or schedule.")
+        elif baseline >= qty:
+            can_fill = True
+            shortfall = 0.0
+            promise = today
+            reason = "Fillable from available stock now."
+        else:
+            shortfall = round(qty - baseline, 2)
+            cumulative = baseline
+            for when in sorted(row["_supply_by_date"]):
+                cumulative += row["_supply_by_date"][when]
+                if cumulative >= qty:
+                    promise = when
+                    break
+            if promise is not None:
+                reason = ("Not fillable now; scheduled supply "
+                          "covers it on %s." % promise.isoformat())
+            else:
+                reason = ("Not coverable within the 28-day horizon "
+                          "(through %s): available %s plus "
+                          "scheduled supply in the horizon is short "
+                          "of %s bags."
+                          % (horizon_end.isoformat(), baseline,
+                             _erp_fmt_qty(qty)))
+                beyond_cumulative = cumulative
+                beyond_date = None
+                for when in sorted(row["_beyond_by_date"]):
+                    beyond_cumulative += row["_beyond_by_date"][when]
+                    if beyond_cumulative >= qty:
+                        beyond_date = when
+                        break
+                if beyond_date is not None:
+                    reason += (" Scheduled supply beyond the "
+                               "horizon would first cover it on "
+                               "%s." % beyond_date.isoformat())
+                if row["scheduled_unknown_bags_rows"]:
+                    reason += (" %d schedule row(s) in the horizon "
+                               "have no bags planned and are not "
+                               "counted as supply."
+                               % row["scheduled_unknown_bags_rows"])
+        out_lines.append({
+            "flavor": row["flavor"], "qty_bags": qty,
+            "has_finished_goods_item": row["has_finished_goods_item"],
+            "on_hand": row["on_hand"],
+            "allocated_orders": row["allocated_orders"],
+            "holds": row["holds"],
+            "available_now": available,
+            "can_fill_now": can_fill,
+            "shortfall_bags": shortfall,
+            "earliest_promise_date": (promise.isoformat()
+                                      if promise else None),
+            "meets_requested_date": (
+                bool(promise and promise <= requested)
+                if requested else None),
+            "scheduled_unknown_bags_rows":
+                row["scheduled_unknown_bags_rows"],
+            "reason": reason,
+        })
+    promises = [ln["earliest_promise_date"] for ln in out_lines]
+    overall = (max(promises)
+               if promises and all(promises) else None)
+    return jsonify(
+        generated_on=today.isoformat(),
+        horizon_days=_ERP_ATP_HORIZON_DAYS,
+        horizon_end=horizon_end.isoformat(),
+        requested_date=requested.isoformat() if requested else None,
+        lines=out_lines,
+        can_fill_now=all(ln["can_fill_now"] for ln in out_lines),
+        overall_promise_date=overall,
+        meets_requested_date=(
+            bool(overall and overall <= requested.isoformat())
+            if requested else None),
+        note=("Advisory only: this check wrote nothing and created "
+              "no hold. " + _erp_atp_note()))
+
+
+@app.get("/api/erp/orders/atp/holds")
+def erp_atp_holds_list():
+    """Allocation holds, active first then by promised date.
+    Expired active holds are flagged (expired=true); they are
+    excluded from ATP math and never auto-deleted."""
+    actor, err = _erp_check_perm("orders.read")
+    if err:
+        return err
+    status = (request.args.get("status") or "").strip().lower()
+    if status and status not in _ERP_ATP_HOLD_STATUSES:
+        return jsonify(error="unknown status"), 400
+    today = datetime.now(timezone.utc).date()
+    conn = db()
+    query = "SELECT * FROM erp_atp_holds"
+    args = []
+    if status:
+        query += " WHERE status = ?"
+        args.append(status)
+    query += (" ORDER BY CASE status WHEN 'active' THEN 0 ELSE 1 END,"
+              " promised_date, id")
+    holds = [_erp_atp_hold_dict(conn, r, today)
+             for r in conn.execute(query, args).fetchall()]
+    conn.close()
+    return jsonify(
+        holds=holds, count=len(holds),
+        note=("Active, unexpired holds subtract from available-to-"
+              "promise. Expired holds are flagged and excluded "
+              "from the math; release or fulfill them to close "
+              "them out -- they are never deleted automatically."))
+
+
+@app.post("/api/erp/orders/atp/holds")
+def erp_atp_hold_create():
+    """Create an allocation hold (orders.write -- the wholesale
+    order write gate). This explicit confirm is the only ATP
+    write that reserves bags; the promise check never creates
+    one. A hold is for promised bags not already on an open
+    wholesale order (those already count as allocated)."""
+    actor, err = _erp_check_perm("orders.write")
+    if err:
+        return err
+    data = request.get_json(silent=True) or {}
+    if data.get("status") not in (None, "", "active"):
+        return jsonify(
+            error="a new hold is always created active"), 400
+    flavor = str(data.get("flavor") or "").strip()
+    if not flavor:
+        return jsonify(error="flavor is required"), 400
+    if len(flavor) > 120:
+        return jsonify(
+            error="flavor must be 120 characters or fewer"), 400
+    qty = _erp_atp_qty(data.get("qty_bags"))
+    if qty is None:
+        return jsonify(
+            error="qty_bags must be greater than zero"), 400
+    promised = _erp_atp_date(data.get("promised_date"))
+    if promised is None:
+        return jsonify(
+            error="promised_date must be YYYY-MM-DD"), 400
+    expires = None
+    if data.get("expires_at"):
+        expires = _erp_atp_date(data.get("expires_at"))
+        if expires is None:
+            return jsonify(error="expires_at must be YYYY-MM-DD"), 400
+        if expires < datetime.now(timezone.utc).date():
+            return jsonify(
+                error="expires_at must not be in the past"), 400
+    customer_label = str(
+        data.get("customer_label")
+        or data.get("account_label") or "").strip()
+    if len(customer_label) > 200:
+        return jsonify(
+            error="customer_label must be 200 characters or fewer"), 400
+    notes = str(data.get("notes") or "").strip()
+    if len(notes) > 2000:
+        return jsonify(
+            error="notes must be 2000 characters or fewer"), 400
+    order_id = data.get("wholesale_order_id")
+    if order_id in ("", None):
+        order_id = None
+    elif isinstance(order_id, bool):
+        return jsonify(
+            error="wholesale_order_id must be a whole number"), 400
+    else:
+        try:
+            order_id = int(order_id)
+        except (TypeError, ValueError):
+            return jsonify(
+                error="wholesale_order_id must be a whole number"), 400
+        if order_id <= 0:
+            return jsonify(
+                error="wholesale_order_id must be a whole number"), 400
+    conn = db()
+    if order_id is not None:
+        order = conn.execute(
+            "SELECT w.*, a.name AS account_name"
+            " FROM erp_wholesale_orders w"
+            " LEFT JOIN erp_wholesale_accounts a"
+            " ON a.id = w.account_id WHERE w.id = ?",
+            (order_id,)).fetchone()
+        if not order:
+            conn.close()
+            return jsonify(error="wholesale order not found"), 400
+        if not customer_label:
+            customer_label = order["account_name"] or ""
+    now = datetime.now(timezone.utc).isoformat()
+    display = _erp_flavor_display(flavor)
+    cur = conn.execute(
+        "INSERT INTO erp_atp_holds (flavor, flavor_key, qty_bags,"
+        " wholesale_order_id, customer_label, promised_date, status,"
+        " expires_at, notes, created_by, created_at, updated_by,"
+        " updated_at) VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, ?,"
+        " ?, ?, ?)",
+        (display, _erp_flavor_key(display), qty, order_id,
+         customer_label, promised.isoformat(),
+         expires.isoformat() if expires else None, notes,
+         actor, now, actor, now))
+    hold_id = cur.lastrowid
+    _erp_staff_audit(
+        conn, actor, "orders.atp_hold_created", "atp_hold", hold_id,
+        "ATP hold: %s bags of %s promised %s%s"
+        % (_erp_fmt_qty(qty), display, promised.isoformat(),
+           (" for " + customer_label) if customer_label else ""))
+    conn.commit()
+    row = conn.execute("SELECT * FROM erp_atp_holds WHERE id = ?",
+                       (hold_id,)).fetchone()
+    out = _erp_atp_hold_dict(
+        conn, row, datetime.now(timezone.utc).date())
+    conn.close()
+    return jsonify(ok=True, hold=out), 201
+
+
+@app.post("/api/erp/orders/atp/holds/<int:hold_id>/status")
+def erp_atp_hold_status(hold_id):
+    """Release or fulfill an active hold (orders.write). Both are
+    terminal: a released/fulfilled hold cannot move again (409),
+    and holds are never deleted. Fulfilling is the close-out when
+    the promised bags become a real open order (the allocation
+    then counts on the order, not the hold)."""
+    actor, err = _erp_check_perm("orders.write")
+    if err:
+        return err
+    data = request.get_json(silent=True) or {}
+    new_status = str(data.get("status") or "").strip().lower()
+    if new_status not in ("released", "fulfilled"):
+        return jsonify(
+            error="status must be released or fulfilled"), 400
+    conn = db()
+    row = conn.execute("SELECT * FROM erp_atp_holds WHERE id = ?",
+                       (hold_id,)).fetchone()
+    if not row:
+        conn.close()
+        return jsonify(error="hold not found"), 404
+    if row["status"] != "active":
+        conn.close()
+        return jsonify(
+            error="only an active hold can be %s (this hold is %s)"
+            % (new_status, row["status"])), 409
+    now = datetime.now(timezone.utc).isoformat()
+    conn.execute(
+        "UPDATE erp_atp_holds SET status = ?, updated_by = ?,"
+        " updated_at = ? WHERE id = ?",
+        (new_status, actor, now, hold_id))
+    _erp_staff_audit(
+        conn, actor, "orders.atp_hold_" + new_status, "atp_hold",
+        hold_id, "ATP hold %s: %s bags of %s promised %s"
+        % (new_status, _erp_fmt_qty(row["qty_bags"]), row["flavor"],
+           row["promised_date"]))
+    conn.commit()
+    row = conn.execute("SELECT * FROM erp_atp_holds WHERE id = ?",
+                       (hold_id,)).fetchone()
+    out = _erp_atp_hold_dict(
+        conn, row, datetime.now(timezone.utc).date())
+    conn.close()
+    return jsonify(ok=True, hold=out)
+
+
+# ---------- Tier 1 module 7: trade promotion + deduction ----------
+#
+# Placement decision: one Order hub subtab, "Trade promos &
+# deductions", right after Accounts. Deductions are taken by a
+# wholesale account against an invoice, and a trade promo's actual
+# cost is read from its linked deductions, so the two registers
+# belong side by side where staff already look up the account --
+# not split between Marketing (consumer promo calendar: national
+# days and promo codes, a different thing) and Accounting. The
+# credit-note follow-through still lives in Accounting -> Invoices;
+# the UI links there and the admin records the resulting
+# credit_note_id back on the deduction.
+#
+# Gates (consistent for both registers): reads accounts.read (the
+# Accounts subtab gate), writes admin-only. Accepting or writing
+# off a deduction is a money decision, and promo planning is an
+# admin call, so no staff write perm is granted here.
+#
+# Promo actuals basis (labelled in every response): wholesale
+# order lines only -- cancelled orders excluded, and an order
+# whose linked invoice was voided excluded (the module 2 nexus
+# rule). Date = order_date, else the created date. Bags =
+# qty_bags, revenue = line_total_cents, filtered to the promo's
+# account (NULL = all wholesale) and flavor (NULL = all flavors,
+# matched on the flavor key so "Caramel" = "Caramel Popcorn").
+# The promo window is compared with the immediately preceding
+# window of equal length; a window still running compares
+# window-to-date against the same number of preceding days, and a
+# window that has not started reports null actuals. Lift is null
+# when the baseline window has no sales -- never invented.
+# Online promo-code discount amounts are not stored anywhere
+# (module 2 finding), so no online actuals are claimed here.
+#
+# Expected vs actual cost: expected_cost_cents and the entered
+# actual_cost_cents are admin-typed only. Actual cost from linked
+# deductions counts accepted + written_off deductions (the money
+# actually absorbed); open/disputed linked deductions are reported
+# separately as pending, never inside actual cost. The entered
+# actual cost is for cost NOT already in a linked deduction (a
+# display fee paid direct, say) -- entering the same money in both
+# places double-counts it, which the UI and SOP 6 say plainly.
+#
+# Deductions: accepting records the decision ONLY. Nothing here
+# posts a journal, creates a credit note, or touches an invoice
+# balance -- the existing credit-note flow (Accounting ->
+# Invoices, accounting.write) is the only money-moving step, and
+# credit_note_id is a link recorded after the fact. Transitions:
+# open -> disputed/accepted/written_off, disputed ->
+# accepted/written_off/open; accepted and written_off are
+# terminal. Every create/update/transition writes an
+# erp_acct_audit row (accounting-adjacent, like credit notes);
+# promo writes go to the staff audit log (planning records).
+
+_ERP_TRADE_MECHANICS = ("price_off", "bogo", "display", "slotting",
+                        "other")
+_ERP_TRADE_PROMO_STATUSES = ("planned", "active", "completed",
+                             "cancelled")
+_ERP_DEDUCTION_REASONS = ("slotting", "promo_allowance", "shortage",
+                          "damage", "pricing", "other")
+_ERP_DEDUCTION_STATUSES = ("open", "disputed", "accepted",
+                           "written_off")
+_ERP_DEDUCTION_TRANSITIONS = {
+    "open": ("disputed", "accepted", "written_off"),
+    "disputed": ("accepted", "written_off", "open"),
+    "accepted": (),
+    "written_off": (),
+}
+_ERP_TRADE_NOTE = (
+    "Actuals are wholesale order lines only (cancelled orders and "
+    "orders whose linked invoice was voided excluded; date = order "
+    "date, else created date), filtered to the promo account/flavor, "
+    "compared with the immediately preceding window of equal length. "
+    "Lift is blank when the baseline window has no sales. Actual "
+    "cost counts accepted/written-off linked deductions plus any "
+    "admin-entered actual cost; open/disputed deductions are "
+    "pending, not cost. Accepting a deduction records the decision "
+    "only -- it posts no journal and creates no credit note.")
+
+
+def _erp_trade_date(value):
+    """Strict YYYY-MM-DD -> date, or None."""
+    text = str(value or "").strip()
+    try:
+        parsed = datetime.strptime(text, "%Y-%m-%d").date()
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed.isoformat() == text else None
+
+
+def _erp_trade_opt_id(data, key):
+    """(id_or_None, error_or_None) for an optional id field."""
+    value = data.get(key)
+    if value in (None, ""):
+        return None, None
+    if isinstance(value, bool) or isinstance(value, float):
+        return None, "%s must be a whole number" % key
+    try:
+        value = int(value)
+    except (TypeError, ValueError):
+        return None, "%s must be a whole number" % key
+    if value <= 0:
+        return None, "%s must be a whole number" % key
+    return value, None
+
+
+def _erp_trade_opt_cents(data, key):
+    """(cents_or_None, error_or_None); blank means not entered."""
+    value = data.get(key)
+    if value in (None, ""):
+        return None, None
+    cents = _acct_int_cents(value)
+    if cents is None or cents < 0:
+        return None, "%s must be whole cents, zero or more" % key
+    return cents, None
+
+
+def _erp_trade_promo_fields(conn, data, base=None):
+    """Merged, validated promo fields from `data` over `base` (a
+    row dict for update, None for create). Returns
+    (fields, error, http_status)."""
+    base = base or {}
+
+    def pick(key, default=None):
+        return data[key] if key in data else base.get(key, default)
+
+    name = str(pick("name", "") or "").strip()
+    if not name:
+        return None, "name is required", 400
+    if len(name) > 200:
+        return None, "name must be 200 characters or fewer", 400
+    if "account_id" in data:
+        account_id, err = _erp_trade_opt_id(data, "account_id")
+        if err:
+            return None, err, 400
+    else:
+        account_id = base.get("account_id")
+    if account_id is not None and not conn.execute(
+            "SELECT 1 FROM erp_wholesale_accounts WHERE id = ?",
+            (account_id,)).fetchone():
+        return None, "wholesale account not found", 400
+    flavor_raw = pick("flavor")
+    flavor = _erp_flavor_display(str(flavor_raw or "").strip()) or None
+    if flavor and len(flavor) > 120:
+        return None, "flavor must be 120 characters or fewer", 400
+    start = _erp_trade_date(pick("start_date"))
+    end = _erp_trade_date(pick("end_date"))
+    if start is None or end is None:
+        return None, "start_date and end_date must be YYYY-MM-DD", 400
+    if end < start:
+        return None, "end_date must not be before start_date", 400
+    mechanic = str(pick("mechanic", "other") or "other").strip().lower()
+    if mechanic not in _ERP_TRADE_MECHANICS:
+        return None, ("mechanic must be one of: "
+                      + ", ".join(_ERP_TRADE_MECHANICS)), 400
+    status = str(pick("status", "planned") or "planned").strip().lower()
+    if status not in _ERP_TRADE_PROMO_STATUSES:
+        return None, ("status must be one of: "
+                      + ", ".join(_ERP_TRADE_PROMO_STATUSES)), 400
+    lift_raw = pick("expected_lift_pct")
+    if lift_raw in (None, ""):
+        lift = None
+    elif isinstance(lift_raw, bool):
+        return None, "expected_lift_pct must be a number", 400
+    else:
+        try:
+            lift = float(lift_raw)
+        except (TypeError, ValueError):
+            return None, "expected_lift_pct must be a number", 400
+        if lift != lift or lift in (float("inf"), float("-inf")) \
+                or lift < -100 or lift > 10000:
+            return None, ("expected_lift_pct must be between -100 "
+                          "and 10000"), 400
+    cents = {}
+    for key in ("expected_cost_cents", "actual_cost_cents"):
+        if key in data:
+            value, err = _erp_trade_opt_cents(data, key)
+            if err:
+                return None, err, 400
+            cents[key] = value
+        else:
+            cents[key] = base.get(key)
+    notes = str(pick("notes", "") or "").strip()
+    if len(notes) > 2000:
+        return None, "notes must be 2000 characters or fewer", 400
+    return {
+        "name": name, "account_id": account_id, "flavor": flavor,
+        "flavor_key": _erp_flavor_key(flavor) if flavor else None,
+        "start_date": start.isoformat(), "end_date": end.isoformat(),
+        "mechanic": mechanic, "expected_lift_pct": lift,
+        "expected_cost_cents": cents["expected_cost_cents"],
+        "actual_cost_cents": cents["actual_cost_cents"],
+        "status": status, "notes": notes,
+    }, None, None
+
+
+def _erp_trade_sales_rows(conn):
+    """Wholesale order lines on the module 2 basis (see header):
+    cancelled and void-invoice-linked orders excluded, date =
+    order_date else created date. Lines with no usable date are
+    skipped -- they cannot be placed in any window honestly."""
+    rows = []
+    for r in conn.execute(
+            "SELECT o.id AS order_id, o.account_id, o.order_date,"
+            " o.created_at, l.flavor_name, l.qty_bags,"
+            " l.line_total_cents"
+            " FROM erp_wholesale_orders o"
+            " JOIN erp_wholesale_order_lines l ON l.order_id = o.id"
+            " WHERE o.status != 'cancelled'"
+            " AND NOT EXISTS (SELECT 1 FROM erp_acct_sale_posts sp"
+            "   JOIN erp_acct_invoices iv ON iv.id = sp.invoice_id"
+            "   WHERE sp.kind = 'wholesale' AND sp.ref_id = o.id"
+            "   AND iv.status = 'void')").fetchall():
+        day = (_erp_trade_date(r["order_date"])
+               or _erp_trade_date((r["created_at"] or "")[:10]))
+        if day is None:
+            continue
+        rows.append({
+            "date": day, "account_id": r["account_id"],
+            "flavor_key": _erp_flavor_key(r["flavor_name"]),
+            "bags": float(r["qty_bags"] or 0),
+            "revenue_cents": int(r["line_total_cents"] or 0),
+            "order_id": r["order_id"],
+        })
+    return rows
+
+
+def _erp_trade_deduction_agg(conn):
+    """Per-promo linked-deduction aggregates, keyed by promo id."""
+    agg = {}
+    for r in conn.execute(
+            "SELECT trade_promo_id, status, COUNT(*) AS n,"
+            " COALESCE(SUM(amount_cents), 0) AS cents"
+            " FROM erp_deductions WHERE trade_promo_id IS NOT NULL"
+            " GROUP BY trade_promo_id, status").fetchall():
+        slot = agg.setdefault(r["trade_promo_id"], {
+            "count": 0, "total_cents": 0, "absorbed_cents": 0,
+            "pending_cents": 0})
+        slot["count"] += int(r["n"])
+        slot["total_cents"] += int(r["cents"])
+        if r["status"] in ("accepted", "written_off"):
+            slot["absorbed_cents"] += int(r["cents"])
+        else:
+            slot["pending_cents"] += int(r["cents"])
+    return agg
+
+
+def _erp_trade_promo_dict(conn, row, sales, agg, today):
+    account_name = None
+    if row["account_id"] is not None:
+        acct = conn.execute(
+            "SELECT name FROM erp_wholesale_accounts WHERE id = ?",
+            (row["account_id"],)).fetchone()
+        account_name = acct["name"] if acct else None
+    start = _erp_trade_date(row["start_date"])
+    end = _erp_trade_date(row["end_date"])
+    linked = agg.get(row["id"], {"count": 0, "total_cents": 0,
+                                 "absorbed_cents": 0,
+                                 "pending_cents": 0})
+    entered_actual = row["actual_cost_cents"]
+    actual_cost = None
+    if entered_actual is not None or linked["absorbed_cents"]:
+        actual_cost = int(entered_actual or 0) \
+            + int(linked["absorbed_cents"])
+    expected_cost = row["expected_cost_cents"]
+    out = {
+        "id": row["id"], "name": row["name"],
+        "account_id": row["account_id"],
+        "account_name": account_name,
+        "account_scope": ("all wholesale accounts"
+                          if row["account_id"] is None
+                          else (account_name
+                                or "account #%d (removed)"
+                                % row["account_id"])),
+        "flavor": row["flavor"],
+        "start_date": row["start_date"], "end_date": row["end_date"],
+        "mechanic": row["mechanic"],
+        "expected_lift_pct": row["expected_lift_pct"],
+        "expected_cost_cents": expected_cost,
+        "entered_actual_cost_cents": entered_actual,
+        "status": row["status"], "notes": row["notes"] or "",
+        "created_by": row["created_by"] or "",
+        "created_at": row["created_at"] or "",
+        "updated_by": row["updated_by"] or "",
+        "updated_at": row["updated_at"] or "",
+        "linked_deductions": linked,
+        "actual_cost_cents": actual_cost,
+        "cost_variance_cents": (
+            actual_cost - expected_cost
+            if actual_cost is not None and expected_cost is not None
+            else None),
+    }
+    if start is None or end is None or today < start:
+        # Window has not started (or dates are unusable): actuals
+        # are null, never zero -- nothing has happened yet.
+        out["actuals"] = {
+            "window_state": "upcoming",
+            "window_start": row["start_date"],
+            "window_end": row["end_date"],
+            "effective_end": None, "window_days": None,
+            "bags": None, "revenue_cents": None, "orders": None,
+            "baseline_start": None, "baseline_end": None,
+            "baseline_bags": None, "baseline_revenue_cents": None,
+            "baseline_orders": None, "baseline_has_sales": False,
+            "lift_bags_pct": None, "lift_revenue_pct": None,
+            "basis": _ERP_TRADE_NOTE,
+        }
+        return out
+    effective_end = min(end, today)
+    window_days = (effective_end - start).days + 1
+    baseline_end = start - timedelta(days=1)
+    baseline_start = baseline_end - timedelta(days=window_days - 1)
+
+    def totals(first, last):
+        bags = 0.0
+        revenue = 0
+        orders = set()
+        for sale in sales:
+            if not (first <= sale["date"] <= last):
+                continue
+            if row["account_id"] is not None \
+                    and sale["account_id"] != row["account_id"]:
+                continue
+            if row["flavor_key"] \
+                    and sale["flavor_key"] != row["flavor_key"]:
+                continue
+            bags += sale["bags"]
+            revenue += sale["revenue_cents"]
+            orders.add(sale["order_id"])
+        return round(bags, 2), revenue, len(orders)
+
+    bags, revenue, orders = totals(start, effective_end)
+    base_bags, base_revenue, base_orders = totals(
+        baseline_start, baseline_end)
+    has_baseline = bool(base_orders and (base_bags or base_revenue))
+    out["actuals"] = {
+        "window_state": ("in_progress" if today <= end else "ended"),
+        "window_start": start.isoformat(),
+        "window_end": end.isoformat(),
+        "effective_end": effective_end.isoformat(),
+        "window_days": window_days,
+        "bags": bags, "revenue_cents": revenue, "orders": orders,
+        "baseline_start": baseline_start.isoformat(),
+        "baseline_end": baseline_end.isoformat(),
+        "baseline_bags": base_bags,
+        "baseline_revenue_cents": base_revenue,
+        "baseline_orders": base_orders,
+        "baseline_has_sales": has_baseline,
+        "lift_bags_pct": (
+            round((bags - base_bags) / base_bags * 100, 2)
+            if has_baseline and base_bags else None),
+        "lift_revenue_pct": (
+            round((revenue - base_revenue) / base_revenue * 100, 2)
+            if has_baseline and base_revenue else None),
+        "basis": _ERP_TRADE_NOTE,
+    }
+    return out
+
+
+def _erp_trade_promos_payload(conn, today):
+    sales = _erp_trade_sales_rows(conn)
+    agg = _erp_trade_deduction_agg(conn)
+    rows = conn.execute(
+        "SELECT * FROM erp_trade_promos"
+        " ORDER BY start_date DESC, id DESC").fetchall()
+    return [_erp_trade_promo_dict(conn, r, sales, agg, today)
+            for r in rows]
+
+
+@app.get("/api/erp/accounts/trade-promos")
+def erp_trade_promos_list():
+    """Trade promos with computed actuals (accounts.read)."""
+    actor, err = _erp_check_perm("accounts.read")
+    if err:
+        return err
+    today = datetime.now(timezone.utc).date()
+    conn = db()
+    promos = _erp_trade_promos_payload(conn, today)
+    conn.close()
+    return jsonify(promos=promos, count=len(promos),
+                   generated_on=today.isoformat(),
+                   note=_ERP_TRADE_NOTE)
+
+
+@app.post("/api/erp/accounts/trade-promos")
+def erp_trade_promo_create():
+    """Create a trade promo (admin-only planning record)."""
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    data = request.get_json(silent=True) or {}
+    conn = db()
+    fields, error, status = _erp_trade_promo_fields(conn, data)
+    if error:
+        conn.close()
+        return jsonify(error=error), status
+    now = datetime.now(timezone.utc).isoformat()
+    cur = conn.execute(
+        "INSERT INTO erp_trade_promos (name, account_id, flavor,"
+        " flavor_key, start_date, end_date, mechanic,"
+        " expected_lift_pct, expected_cost_cents, actual_cost_cents,"
+        " status, notes, created_by, created_at, updated_by,"
+        " updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,"
+        " ?, ?, ?, ?)",
+        (fields["name"], fields["account_id"], fields["flavor"],
+         fields["flavor_key"], fields["start_date"],
+         fields["end_date"], fields["mechanic"],
+         fields["expected_lift_pct"], fields["expected_cost_cents"],
+         fields["actual_cost_cents"], fields["status"],
+         fields["notes"], actor, now, actor, now))
+    promo_id = cur.lastrowid
+    _erp_staff_audit(
+        conn, actor, "accounts.trade_promo_created", "trade_promo",
+        promo_id,
+        "Trade promo %s (%s, %s to %s, %s)"
+        % (fields["name"], fields["mechanic"], fields["start_date"],
+           fields["end_date"],
+           "all wholesale" if fields["account_id"] is None
+           else "account #%d" % fields["account_id"]))
+    conn.commit()
+    row = conn.execute("SELECT * FROM erp_trade_promos WHERE id = ?",
+                       (promo_id,)).fetchone()
+    out = _erp_trade_promo_dict(
+        conn, row, _erp_trade_sales_rows(conn),
+        _erp_trade_deduction_agg(conn),
+        datetime.now(timezone.utc).date())
+    conn.close()
+    return jsonify(ok=True, promo=out), 201
+
+
+@app.post("/api/erp/accounts/trade-promos/<int:promo_id>/update")
+def erp_trade_promo_update(promo_id):
+    """Edit a trade promo (admin-only). Changing the account is
+    refused while deductions from another account are linked."""
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    data = request.get_json(silent=True) or {}
+    conn = db()
+    row = conn.execute("SELECT * FROM erp_trade_promos WHERE id = ?",
+                       (promo_id,)).fetchone()
+    if not row:
+        conn.close()
+        return jsonify(error="trade promo not found"), 404
+    fields, error, status = _erp_trade_promo_fields(
+        conn, data, base=dict(row))
+    if error:
+        conn.close()
+        return jsonify(error=error), status
+    if fields["account_id"] is not None:
+        clash = conn.execute(
+            "SELECT COUNT(*) AS n FROM erp_deductions"
+            " WHERE trade_promo_id = ? AND account_id != ?",
+            (promo_id, fields["account_id"])).fetchone()["n"]
+        if clash:
+            conn.close()
+            return jsonify(
+                error="%d linked deduction(s) belong to another "
+                      "account; unlink them before narrowing this "
+                      "promo to one account" % clash), 409
+    now = datetime.now(timezone.utc).isoformat()
+    conn.execute(
+        "UPDATE erp_trade_promos SET name = ?, account_id = ?,"
+        " flavor = ?, flavor_key = ?, start_date = ?, end_date = ?,"
+        " mechanic = ?, expected_lift_pct = ?,"
+        " expected_cost_cents = ?, actual_cost_cents = ?,"
+        " status = ?, notes = ?, updated_by = ?, updated_at = ?"
+        " WHERE id = ?",
+        (fields["name"], fields["account_id"], fields["flavor"],
+         fields["flavor_key"], fields["start_date"],
+         fields["end_date"], fields["mechanic"],
+         fields["expected_lift_pct"], fields["expected_cost_cents"],
+         fields["actual_cost_cents"], fields["status"],
+         fields["notes"], actor, now, promo_id))
+    _erp_staff_audit(
+        conn, actor, "accounts.trade_promo_updated", "trade_promo",
+        promo_id,
+        "Trade promo updated: %s (%s, %s to %s, status %s)"
+        % (fields["name"], fields["mechanic"], fields["start_date"],
+           fields["end_date"], fields["status"]))
+    conn.commit()
+    row = conn.execute("SELECT * FROM erp_trade_promos WHERE id = ?",
+                       (promo_id,)).fetchone()
+    out = _erp_trade_promo_dict(
+        conn, row, _erp_trade_sales_rows(conn),
+        _erp_trade_deduction_agg(conn),
+        datetime.now(timezone.utc).date())
+    conn.close()
+    return jsonify(ok=True, promo=out)
+
+
+@app.delete("/api/erp/accounts/trade-promos/<int:promo_id>")
+def erp_trade_promo_delete(promo_id):
+    """Delete a trade promo (admin-only). A promo with linked
+    deductions is history and cannot be deleted (409) -- cancel
+    it instead."""
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    conn = db()
+    row = conn.execute("SELECT * FROM erp_trade_promos WHERE id = ?",
+                       (promo_id,)).fetchone()
+    if not row:
+        conn.close()
+        return jsonify(error="trade promo not found"), 404
+    linked = conn.execute(
+        "SELECT COUNT(*) AS n FROM erp_deductions"
+        " WHERE trade_promo_id = ?", (promo_id,)).fetchone()["n"]
+    if linked:
+        conn.close()
+        return jsonify(
+            error="this promo has %d linked deduction(s) and cannot "
+                  "be deleted; cancel it instead" % linked), 409
+    conn.execute("DELETE FROM erp_trade_promos WHERE id = ?",
+                 (promo_id,))
+    _erp_staff_audit(
+        conn, actor, "accounts.trade_promo_deleted", "trade_promo",
+        promo_id, "Trade promo deleted: %s (%s to %s)"
+        % (row["name"], row["start_date"], row["end_date"]))
+    conn.commit()
+    conn.close()
+    return jsonify(ok=True)
+
+
+def _erp_deduction_fields(conn, data, base=None):
+    """Merged, validated deduction fields. Returns
+    (fields, error, http_status). Status/resolved_date are owned
+    by the transition endpoint and are not accepted here."""
+    base = base or {}
+
+    def pick(key, default=None):
+        return data[key] if key in data else base.get(key, default)
+
+    ids = {}
+    for key in ("account_id", "invoice_id", "trade_promo_id",
+                "credit_note_id"):
+        if key in data:
+            value, err = _erp_trade_opt_id(data, key)
+            if err:
+                return None, err, 400
+            ids[key] = value
+        else:
+            ids[key] = base.get(key)
+    if ids["account_id"] is None:
+        return None, "account_id is required", 400
+    if not conn.execute(
+            "SELECT 1 FROM erp_wholesale_accounts WHERE id = ?",
+            (ids["account_id"],)).fetchone():
+        return None, "wholesale account not found", 400
+    if ids["invoice_id"] is not None:
+        inv = conn.execute(
+            "SELECT id, customer_id, customer_type"
+            " FROM erp_acct_invoices WHERE id = ?",
+            (ids["invoice_id"],)).fetchone()
+        if not inv:
+            return None, "invoice not found", 400
+        if inv["customer_type"] == "wholesale" \
+                and inv["customer_id"] is not None \
+                and inv["customer_id"] != ids["account_id"]:
+            return None, ("invoice #%d belongs to a different "
+                          "wholesale account" % ids["invoice_id"]), 400
+    if ids["trade_promo_id"] is not None:
+        promo = conn.execute(
+            "SELECT id, account_id FROM erp_trade_promos"
+            " WHERE id = ?", (ids["trade_promo_id"],)).fetchone()
+        if not promo:
+            return None, "trade promo not found", 400
+        if promo["account_id"] is not None \
+                and promo["account_id"] != ids["account_id"]:
+            return None, ("trade promo #%d is for a different "
+                          "wholesale account"
+                          % ids["trade_promo_id"]), 400
+    if ids["credit_note_id"] is not None:
+        note = conn.execute(
+            "SELECT id, invoice_id FROM erp_acct_credit_notes"
+            " WHERE id = ?", (ids["credit_note_id"],)).fetchone()
+        if not note:
+            return None, "credit note not found", 400
+        if ids["invoice_id"] is not None \
+                and note["invoice_id"] != ids["invoice_id"]:
+            return None, ("credit note #%d is on invoice #%d, not "
+                          "invoice #%d" % (ids["credit_note_id"],
+                                           note["invoice_id"],
+                                           ids["invoice_id"])), 400
+    if "amount_cents" in data:
+        amount = _acct_int_cents(data.get("amount_cents"))
+        if amount is None or amount <= 0:
+            return None, ("amount_cents must be whole cents greater "
+                          "than zero"), 400
+    else:
+        amount = base.get("amount_cents")
+    reason = str(pick("reason_code", "other") or "other").strip().lower()
+    if reason not in _ERP_DEDUCTION_REASONS:
+        return None, ("reason_code must be one of: "
+                      + ", ".join(_ERP_DEDUCTION_REASONS)), 400
+    deduction_date = _erp_trade_date(pick("deduction_date"))
+    if deduction_date is None:
+        return None, "deduction_date must be YYYY-MM-DD", 400
+    if deduction_date > datetime.now(timezone.utc).date():
+        return None, "deduction_date must not be in the future", 400
+    notes = str(pick("notes", "") or "").strip()
+    if len(notes) > 2000:
+        return None, "notes must be 2000 characters or fewer", 400
+    return {
+        "account_id": ids["account_id"],
+        "invoice_id": ids["invoice_id"],
+        "trade_promo_id": ids["trade_promo_id"],
+        "credit_note_id": ids["credit_note_id"],
+        "amount_cents": amount, "reason_code": reason,
+        "deduction_date": deduction_date.isoformat(),
+        "notes": notes,
+    }, None, None
+
+
+def _erp_deduction_dict(conn, row, today):
+    acct = conn.execute(
+        "SELECT name FROM erp_wholesale_accounts WHERE id = ?",
+        (row["account_id"],)).fetchone()
+    promo_name = None
+    if row["trade_promo_id"] is not None:
+        promo = conn.execute(
+            "SELECT name FROM erp_trade_promos WHERE id = ?",
+            (row["trade_promo_id"],)).fetchone()
+        promo_name = promo["name"] if promo else None
+    credit_status = None
+    if row["credit_note_id"] is not None:
+        note = conn.execute(
+            "SELECT status FROM erp_acct_credit_notes WHERE id = ?",
+            (row["credit_note_id"],)).fetchone()
+        credit_status = note["status"] if note else None
+    taken = _erp_trade_date(row["deduction_date"])
+    return {
+        "id": row["id"], "account_id": row["account_id"],
+        "account_name": acct["name"] if acct else None,
+        "invoice_id": row["invoice_id"],
+        "trade_promo_id": row["trade_promo_id"],
+        "trade_promo_name": promo_name,
+        "amount_cents": row["amount_cents"],
+        "reason_code": row["reason_code"], "status": row["status"],
+        "deduction_date": row["deduction_date"],
+        "resolved_date": row["resolved_date"],
+        "credit_note_id": row["credit_note_id"],
+        "credit_note_status": credit_status,
+        "age_days": ((today - taken).days if taken else None),
+        "notes": row["notes"] or "",
+        "created_by": row["created_by"] or "",
+        "created_at": row["created_at"] or "",
+        "updated_by": row["updated_by"] or "",
+        "updated_at": row["updated_at"] or "",
+    }
+
+
+@app.get("/api/erp/accounts/deductions")
+def erp_deductions_list():
+    """Deduction register (accounts.read). Optional filters:
+    status, account_id, reason_code, trade_promo_id."""
+    actor, err = _erp_check_perm("accounts.read")
+    if err:
+        return err
+    status = (request.args.get("status") or "").strip().lower()
+    if status and status not in _ERP_DEDUCTION_STATUSES:
+        return jsonify(error="unknown status"), 400
+    reason = (request.args.get("reason_code") or "").strip().lower()
+    if reason and reason not in _ERP_DEDUCTION_REASONS:
+        return jsonify(error="unknown reason_code"), 400
+    clauses = []
+    params = []
+    if status:
+        clauses.append("status = ?")
+        params.append(status)
+    if reason:
+        clauses.append("reason_code = ?")
+        params.append(reason)
+    for key in ("account_id", "trade_promo_id"):
+        raw = request.args.get(key)
+        if raw not in (None, ""):
+            try:
+                value = int(raw)
+            except (TypeError, ValueError):
+                return jsonify(error="%s must be a number" % key), 400
+            clauses.append("%s = ?" % key)
+            params.append(value)
+    query = "SELECT * FROM erp_deductions"
+    if clauses:
+        query += " WHERE " + " AND ".join(clauses)
+    query += (" ORDER BY CASE status WHEN 'open' THEN 0"
+              " WHEN 'disputed' THEN 1 ELSE 2 END,"
+              " deduction_date, id")
+    today = datetime.now(timezone.utc).date()
+    conn = db()
+    rows = conn.execute(query, params).fetchall()
+    out = [_erp_deduction_dict(conn, r, today) for r in rows]
+    conn.close()
+    return jsonify(deductions=out, count=len(out),
+                   generated_on=today.isoformat(),
+                   note=_ERP_TRADE_NOTE)
+
+
+@app.post("/api/erp/accounts/deductions")
+def erp_deduction_create():
+    """Record a deduction (admin-only). Always created open;
+    recording it moves no money and touches no invoice."""
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    data = request.get_json(silent=True) or {}
+    if data.get("status") not in (None, "", "open"):
+        return jsonify(
+            error="a new deduction is always created open"), 400
+    if data.get("resolved_date"):
+        return jsonify(
+            error="resolved_date is set by the status transition"), 400
+    conn = db()
+    fields, error, status = _erp_deduction_fields(conn, data)
+    if error:
+        conn.close()
+        return jsonify(error=error), status
+    now = datetime.now(timezone.utc).isoformat()
+    cur = conn.execute(
+        "INSERT INTO erp_deductions (account_id, invoice_id,"
+        " trade_promo_id, amount_cents, reason_code, status,"
+        " deduction_date, resolved_date, credit_note_id, notes,"
+        " created_by, created_at, updated_by, updated_at)"
+        " VALUES (?, ?, ?, ?, ?, 'open', ?, NULL, ?, ?, ?, ?, ?, ?)",
+        (fields["account_id"], fields["invoice_id"],
+         fields["trade_promo_id"], fields["amount_cents"],
+         fields["reason_code"], fields["deduction_date"],
+         fields["credit_note_id"], fields["notes"],
+         actor, now, actor, now))
+    deduction_id = cur.lastrowid
+    _acct_audit(
+        conn, actor, "deduction.create", "deduction", deduction_id,
+        "#%d account #%d %d cents %s taken %s%s%s"
+        % (deduction_id, fields["account_id"],
+           fields["amount_cents"], fields["reason_code"],
+           fields["deduction_date"],
+           (" invoice #%d" % fields["invoice_id"])
+           if fields["invoice_id"] else "",
+           (" promo #%d" % fields["trade_promo_id"])
+           if fields["trade_promo_id"] else ""))
+    conn.commit()
+    row = conn.execute("SELECT * FROM erp_deductions WHERE id = ?",
+                       (deduction_id,)).fetchone()
+    out = _erp_deduction_dict(
+        conn, row, datetime.now(timezone.utc).date())
+    conn.close()
+    return jsonify(ok=True, deduction=out), 201
+
+
+@app.post("/api/erp/accounts/deductions/<int:deduction_id>/update")
+def erp_deduction_update(deduction_id):
+    """Edit a deduction (admin-only). On a terminal (accepted /
+    written_off) deduction only notes and the credit-note link
+    may change -- the decided amount/account/reason/date are
+    history."""
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    data = request.get_json(silent=True) or {}
+    if "status" in data or "resolved_date" in data:
+        return jsonify(
+            error="status and resolved_date change through the "
+                  "status transition, not edit"), 400
+    conn = db()
+    row = conn.execute("SELECT * FROM erp_deductions WHERE id = ?",
+                       (deduction_id,)).fetchone()
+    if not row:
+        conn.close()
+        return jsonify(error="deduction not found"), 404
+    fields, error, status = _erp_deduction_fields(
+        conn, data, base=dict(row))
+    if error:
+        conn.close()
+        return jsonify(error=error), status
+    if row["status"] in ("accepted", "written_off"):
+        for key in ("account_id", "invoice_id", "trade_promo_id",
+                    "amount_cents", "reason_code", "deduction_date"):
+            if fields[key] != row[key]:
+                conn.close()
+                return jsonify(
+                    error="this deduction is %s; only notes and the "
+                          "credit-note link can change"
+                          % row["status"]), 409
+    now = datetime.now(timezone.utc).isoformat()
+    conn.execute(
+        "UPDATE erp_deductions SET account_id = ?, invoice_id = ?,"
+        " trade_promo_id = ?, amount_cents = ?, reason_code = ?,"
+        " deduction_date = ?, credit_note_id = ?, notes = ?,"
+        " updated_by = ?, updated_at = ? WHERE id = ?",
+        (fields["account_id"], fields["invoice_id"],
+         fields["trade_promo_id"], fields["amount_cents"],
+         fields["reason_code"], fields["deduction_date"],
+         fields["credit_note_id"], fields["notes"],
+         actor, now, deduction_id))
+    _acct_audit(
+        conn, actor, "deduction.update", "deduction", deduction_id,
+        "#%d account #%d %d cents %s taken %s credit_note %s"
+        % (deduction_id, fields["account_id"],
+           fields["amount_cents"], fields["reason_code"],
+           fields["deduction_date"],
+           ("#%d" % fields["credit_note_id"])
+           if fields["credit_note_id"] else "none"))
+    conn.commit()
+    row = conn.execute("SELECT * FROM erp_deductions WHERE id = ?",
+                       (deduction_id,)).fetchone()
+    out = _erp_deduction_dict(
+        conn, row, datetime.now(timezone.utc).date())
+    conn.close()
+    return jsonify(ok=True, deduction=out)
+
+
+@app.post("/api/erp/accounts/deductions/<int:deduction_id>/status")
+def erp_deduction_status(deduction_id):
+    """Move a deduction through its workflow (admin-only).
+    Accepting or writing off records the decision and sets
+    resolved_date (today unless one is given); it posts NO
+    journal, creates NO credit note, and changes NO invoice
+    balance. Reopening a disputed deduction clears resolved_date."""
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    data = request.get_json(silent=True) or {}
+    new_status = str(data.get("status") or "").strip().lower()
+    if new_status not in _ERP_DEDUCTION_STATUSES:
+        return jsonify(
+            error="status must be one of: "
+                  + ", ".join(_ERP_DEDUCTION_STATUSES)), 400
+    today = datetime.now(timezone.utc).date()
+    resolved = None
+    if data.get("resolved_date"):
+        resolved = _erp_trade_date(data.get("resolved_date"))
+        if resolved is None:
+            return jsonify(error="resolved_date must be YYYY-MM-DD"), 400
+        if resolved > today:
+            return jsonify(
+                error="resolved_date must not be in the future"), 400
+    conn = db()
+    row = conn.execute("SELECT * FROM erp_deductions WHERE id = ?",
+                       (deduction_id,)).fetchone()
+    if not row:
+        conn.close()
+        return jsonify(error="deduction not found"), 404
+    allowed = _ERP_DEDUCTION_TRANSITIONS.get(row["status"], ())
+    if new_status not in allowed:
+        conn.close()
+        return jsonify(
+            error="this deduction is %s and cannot move to %s%s"
+                  % (row["status"], new_status,
+                     " (terminal)" if not allowed else "")), 409
+    if new_status in ("accepted", "written_off"):
+        resolved = resolved or today
+        taken = _erp_trade_date(row["deduction_date"])
+        if taken and resolved < taken:
+            conn.close()
+            return jsonify(
+                error="resolved_date must not be before the "
+                      "deduction date"), 400
+        resolved_text = resolved.isoformat()
+    else:
+        if resolved is not None:
+            conn.close()
+            return jsonify(
+                error="resolved_date only applies when accepting "
+                      "or writing off"), 400
+        resolved_text = None
+    now = datetime.now(timezone.utc).isoformat()
+    conn.execute(
+        "UPDATE erp_deductions SET status = ?, resolved_date = ?,"
+        " updated_by = ?, updated_at = ? WHERE id = ?",
+        (new_status, resolved_text, actor, now, deduction_id))
+    _acct_audit(
+        conn, actor, "deduction.status", "deduction", deduction_id,
+        "#%d %s -> %s (%d cents, %s, account #%d)%s"
+        % (deduction_id, row["status"], new_status,
+           row["amount_cents"], row["reason_code"],
+           row["account_id"],
+           (" resolved " + resolved_text) if resolved_text else ""))
+    conn.commit()
+    row = conn.execute("SELECT * FROM erp_deductions WHERE id = ?",
+                       (deduction_id,)).fetchone()
+    out = _erp_deduction_dict(conn, row, today)
+    conn.close()
+    return jsonify(ok=True, deduction=out)
+
+
+@app.get("/api/erp/accounts/trade-summary")
+def erp_trade_summary():
+    """Unresolved (open + disputed) deductions by account, reason,
+    and age bucket, with totals and the promo expected-vs-actual
+    list (accounts.read)."""
+    actor, err = _erp_check_perm("accounts.read")
+    if err:
+        return err
+    today = datetime.now(timezone.utc).date()
+    conn = db()
+    rows = conn.execute("SELECT * FROM erp_deductions").fetchall()
+    by_status = {s: {"status": s, "count": 0, "amount_cents": 0}
+                 for s in _ERP_DEDUCTION_STATUSES}
+    by_reason = {r: {"reason_code": r, "count": 0,
+                     "amount_cents": 0}
+                 for r in _ERP_DEDUCTION_REASONS}
+    buckets = [
+        {"label": "0-30 days", "min_days": 0, "max_days": 30,
+         "count": 0, "amount_cents": 0},
+        {"label": "31-60 days", "min_days": 31, "max_days": 60,
+         "count": 0, "amount_cents": 0},
+        {"label": "61-90 days", "min_days": 61, "max_days": 90,
+         "count": 0, "amount_cents": 0},
+        {"label": "91+ days", "min_days": 91, "max_days": None,
+         "count": 0, "amount_cents": 0},
+    ]
+    accounts = {}
+    unresolved_count = 0
+    unresolved_cents = 0
+    for row in rows:
+        slot = by_status[row["status"]]
+        slot["count"] += 1
+        slot["amount_cents"] += int(row["amount_cents"])
+        if row["status"] not in ("open", "disputed"):
+            continue
+        unresolved_count += 1
+        unresolved_cents += int(row["amount_cents"])
+        reason_slot = by_reason[row["reason_code"]]
+        reason_slot["count"] += 1
+        reason_slot["amount_cents"] += int(row["amount_cents"])
+        taken = _erp_trade_date(row["deduction_date"])
+        age = (today - taken).days if taken else None
+        if age is not None:
+            for bucket in buckets:
+                if age >= bucket["min_days"] and (
+                        bucket["max_days"] is None
+                        or age <= bucket["max_days"]):
+                    bucket["count"] += 1
+                    bucket["amount_cents"] += int(
+                        row["amount_cents"])
+                    break
+        acct_slot = accounts.setdefault(row["account_id"], {
+            "account_id": row["account_id"], "account_name": None,
+            "count": 0, "amount_cents": 0, "oldest_date": None})
+        acct_slot["count"] += 1
+        acct_slot["amount_cents"] += int(row["amount_cents"])
+        if acct_slot["oldest_date"] is None \
+                or row["deduction_date"] < acct_slot["oldest_date"]:
+            acct_slot["oldest_date"] = row["deduction_date"]
+    for acct_slot in accounts.values():
+        acct = conn.execute(
+            "SELECT name FROM erp_wholesale_accounts WHERE id = ?",
+            (acct_slot["account_id"],)).fetchone()
+        acct_slot["account_name"] = acct["name"] if acct else None
+    promos = _erp_trade_promos_payload(conn, today)
+    conn.close()
+    expected_entered = [p["expected_cost_cents"] for p in promos
+                        if p["expected_cost_cents"] is not None]
+    actual_entered = [p["actual_cost_cents"] for p in promos
+                      if p["actual_cost_cents"] is not None]
+    return jsonify(
+        generated_on=today.isoformat(),
+        unresolved={"count": unresolved_count,
+                    "amount_cents": unresolved_cents,
+                    "definition": "open + disputed"},
+        by_status=[by_status[s] for s in _ERP_DEDUCTION_STATUSES],
+        by_account=sorted(
+            accounts.values(),
+            key=lambda a: (-a["amount_cents"], a["account_id"])),
+        by_reason=[by_reason[r] for r in _ERP_DEDUCTION_REASONS],
+        age_buckets=buckets,
+        totals={
+            "deductions": len(rows),
+            "deduction_amount_cents": sum(
+                int(r["amount_cents"]) for r in rows),
+            "promos": len(promos),
+            "expected_cost_cents": (
+                sum(expected_entered) if expected_entered else None),
+            "expected_cost_entered": len(expected_entered),
+            "actual_cost_cents": (
+                sum(actual_entered) if actual_entered else None),
+            "actual_cost_known": len(actual_entered),
+        },
+        promos=promos,
+        note=_ERP_TRADE_NOTE)
+
+
+# ---------- Tier 1 module 8: recipe PLM (change log + NPI) ----------
+#
+# Placement: Production page, "Recipe changes & NPI" section after
+# Website flavors staged for preview; each recipe's own history also
+# shows at the foot of its recipe detail. Reads recipes.read (the
+# Recipes section gate); creates/edits/submits/effective marks match
+# the recipe edit gate (recipes.write, which admins always hold);
+# approve/reject are admin-only, like the existing label-approval
+# gate. There is no self-approval block: admins are DJ/Matt and the
+# label-approval precedent has none either -- reviewed_by/decided_at
+# record who decided, so a self-approved change is visible as such.
+#
+# Change lifecycle: draft -> in_review -> approved/rejected;
+# approved -> effective; effective -> superseded. Rejected and
+# superseded are terminal. When a change becomes effective, any
+# prior effective change for the same recipe + change_type is
+# auto-superseded in the same transaction, each with its own audit
+# row -- one current effective change per recipe+type, no manual
+# housekeeping step to forget. A manual effective -> superseded
+# transition is also allowed (retire without a replacement).
+#
+# Recipe-edit hook: PUT /api/erp/recipes/<id> (new version) and a
+# label-settings save that actually changes a printed label field
+# each auto-log an effective change entry (source auto_recipe_edit /
+# auto_label_settings, summary listing the fields that changed),
+# superseding the prior effective entry of that type. The hook only
+# inserts rows inside the existing transaction -- response shape and
+# label-approval clearing are unchanged. reviewed_by stays NULL on
+# auto entries: no review happened, and the log does not pretend
+# one did. Approving/clearing label approval itself is not logged
+# here; that decision already lives on the recipe row
+# (label_approved_by/at) and the health-dept gate is unchanged --
+# nothing in this module approves a label or stages a flavor.
+#
+# NPI pipeline: idea -> testing -> label_review -> health_dept ->
+# approved -> launched, forward only (skipping a stage is allowed
+# and audited; going backward is refused), dropped from any
+# non-terminal stage. Launched and dropped are terminal: reopening
+# is refused for everyone, admin included -- start a new item so
+# the dropped/launched history stays intact. New items always start
+# at idea. Stage moves never create a recipe, label approval, or
+# website flavor; recipe_id is a link an editor records, validated
+# to exist when set. NPI rows survive a reset (planning history,
+# like S&OP plans); a wipe may orphan recipe_id and reads then show
+# the recipe as removed. Recipe changes point at recipes a wipe
+# removes, so they wipe with them (in _ERP_RESET_TABLES).
+
+_ERP_RECIPE_CHANGE_TYPES = ("recipe", "label", "spec", "packaging",
+                            "other")
+_ERP_RECIPE_CHANGE_STATUSES = ("draft", "in_review", "approved",
+                               "rejected", "effective", "superseded")
+_ERP_RECIPE_CHANGE_TRANSITIONS = {
+    "draft": ("in_review",),
+    "in_review": ("approved", "rejected"),
+    "approved": ("effective",),
+    "rejected": (),
+    "effective": ("superseded",),
+    "superseded": (),
+}
+_ERP_NPI_STAGES = ("idea", "testing", "label_review", "health_dept",
+                   "approved", "launched", "dropped")
+_ERP_NPI_TERMINAL = ("launched", "dropped")
+_ERP_PLM_NOTE = (
+    "Recipe changes move draft -> in review -> approved/rejected "
+    "(admin decides), then approved -> effective; making a change "
+    "effective auto-supersedes the prior effective change of the "
+    "same type for that recipe. Recipe edits and label-settings "
+    "changes log themselves as effective entries. NPI items move "
+    "forward only (idea -> testing -> label review -> health dept "
+    "-> approved -> launched) or to dropped; launched/dropped are "
+    "terminal. Nothing here approves a label, creates a recipe, or "
+    "stages a website flavor -- those gates are unchanged.")
+
+
+def _erp_plm_supersede_prior(conn, recipe_id, change_type, keep_id,
+                             actor, now):
+    """Auto-supersede prior effective changes of the same
+    recipe+type, one audit row each. Returns how many."""
+    priors = conn.execute(
+        "SELECT id, summary FROM erp_recipe_changes"
+        " WHERE recipe_id = ? AND change_type = ?"
+        " AND status = 'effective' AND id != ?",
+        (recipe_id, change_type, keep_id)).fetchall()
+    for prior in priors:
+        conn.execute(
+            "UPDATE erp_recipe_changes SET status = 'superseded',"
+            " updated_by = ?, updated_at = ? WHERE id = ?",
+            (actor, now, prior["id"]))
+        _erp_staff_audit(
+            conn, actor, "recipes.change_superseded", "recipe_change",
+            prior["id"],
+            "Recipe change #%d (%s) superseded by change #%d: %s"
+            % (prior["id"], change_type, keep_id, prior["summary"]))
+    return len(priors)
+
+
+def _erp_log_recipe_change(conn, recipe_id, change_type, summary,
+                           detail, actor, source, recipe_version=None):
+    """Auto-log an effective change inside the caller's transaction
+    (recipe edit / label-settings hook). No commit here."""
+    now = datetime.now(timezone.utc).isoformat()
+    cur = conn.execute(
+        "INSERT INTO erp_recipe_changes (recipe_id, change_type,"
+        " summary, detail, status, requested_by, reviewed_by,"
+        " decided_at, effective_date, source, recipe_version,"
+        " created_by, created_at, updated_by, updated_at)"
+        " VALUES (?, ?, ?, ?, 'effective', ?, NULL, NULL, ?, ?, ?,"
+        " ?, ?, ?, ?)",
+        (recipe_id, change_type, summary, detail, actor,
+         now[:10], source, recipe_version, actor, now, actor, now))
+    change_id = cur.lastrowid
+    _erp_plm_supersede_prior(conn, recipe_id, change_type, change_id,
+                             actor, now)
+    _erp_staff_audit(
+        conn, actor, "recipes.change_auto_logged", "recipe_change",
+        change_id,
+        "Recipe #%d %s change auto-logged effective: %s"
+        % (recipe_id, change_type, summary))
+    return change_id
+
+
+def _erp_recipe_change_dict(conn, row):
+    recipe = conn.execute(
+        "SELECT name, version, active FROM erp_recipes WHERE id = ?",
+        (row["recipe_id"],)).fetchone()
+    return {
+        "id": row["id"], "recipe_id": row["recipe_id"],
+        "recipe_name": recipe["name"] if recipe else None,
+        "recipe_removed": recipe is None,
+        "change_type": row["change_type"], "summary": row["summary"],
+        "detail": row["detail"] or "", "status": row["status"],
+        "requested_by": row["requested_by"] or "",
+        "reviewed_by": row["reviewed_by"],
+        "decided_at": row["decided_at"],
+        "effective_date": row["effective_date"],
+        "source": row["source"] or "manual",
+        "recipe_version": row["recipe_version"],
+        "created_by": row["created_by"] or "",
+        "created_at": row["created_at"] or "",
+        "updated_by": row["updated_by"] or "",
+        "updated_at": row["updated_at"] or "",
+    }
+
+
+def _erp_recipe_change_fields(conn, data, base=None):
+    """Merged, validated change fields. Status/review fields are
+    owned by the transition endpoint, never accepted here.
+    Returns (fields, error, http_status)."""
+    base = base or {}
+
+    def pick(key, default=None):
+        return data[key] if key in data else base.get(key, default)
+
+    if "recipe_id" in data:
+        recipe_id, err = _erp_trade_opt_id(data, "recipe_id")
+        if err:
+            return None, err, 400
+    else:
+        recipe_id = base.get("recipe_id")
+    if recipe_id is None:
+        return None, "recipe_id is required", 400
+    if not conn.execute(
+            "SELECT 1 FROM erp_recipes WHERE id = ? AND active = 1",
+            (recipe_id,)).fetchone():
+        return None, "recipe not found", 400
+    change_type = str(pick("change_type", "recipe")
+                      or "recipe").strip().lower()
+    if change_type not in _ERP_RECIPE_CHANGE_TYPES:
+        return None, ("change_type must be one of: "
+                      + ", ".join(_ERP_RECIPE_CHANGE_TYPES)), 400
+    summary = str(pick("summary", "") or "").strip()
+    if not summary:
+        return None, "summary is required", 400
+    if len(summary) > 300:
+        return None, "summary must be 300 characters or fewer", 400
+    detail = str(pick("detail", "") or "").strip()
+    if len(detail) > 4000:
+        return None, "detail must be 4000 characters or fewer", 400
+    eff_raw = pick("effective_date")
+    if eff_raw in (None, ""):
+        effective_date = None
+    else:
+        parsed = _erp_trade_date(eff_raw)
+        if parsed is None:
+            return None, "effective_date must be YYYY-MM-DD", 400
+        effective_date = parsed.isoformat()
+    return {"recipe_id": recipe_id, "change_type": change_type,
+            "summary": summary, "detail": detail,
+            "effective_date": effective_date}, None, None
+
+
+@app.get("/api/erp/recipes/changes")
+def erp_recipe_changes_list():
+    """Recipe change log (recipes.read). Optional filters:
+    recipe_id, status, change_type."""
+    actor, err = _erp_check_perm("recipes.read")
+    if err:
+        return err
+    status = (request.args.get("status") or "").strip().lower()
+    if status and status not in _ERP_RECIPE_CHANGE_STATUSES:
+        return jsonify(error="unknown status"), 400
+    change_type = (request.args.get("change_type")
+                   or "").strip().lower()
+    if change_type and change_type not in _ERP_RECIPE_CHANGE_TYPES:
+        return jsonify(error="unknown change_type"), 400
+    clauses, params = [], []
+    if status:
+        clauses.append("status = ?")
+        params.append(status)
+    if change_type:
+        clauses.append("change_type = ?")
+        params.append(change_type)
+    raw = request.args.get("recipe_id")
+    if raw not in (None, ""):
+        try:
+            params.append(int(raw))
+        except (TypeError, ValueError):
+            return jsonify(error="recipe_id must be a number"), 400
+        clauses.append("recipe_id = ?")
+    query = "SELECT * FROM erp_recipe_changes"
+    if clauses:
+        query += " WHERE " + " AND ".join(clauses)
+    query += " ORDER BY id DESC"
+    conn = db()
+    rows = conn.execute(query, params).fetchall()
+    out = [_erp_recipe_change_dict(conn, r) for r in rows]
+    conn.close()
+    return jsonify(changes=out, count=len(out), note=_ERP_PLM_NOTE)
+
+
+@app.post("/api/erp/recipes/changes")
+def erp_recipe_change_create():
+    """Open a recipe change (recipes.write). Always created draft;
+    it goes through review before it can take effect."""
+    actor, err = _erp_check_perm("recipes.write")
+    if err:
+        return err
+    data = request.get_json(silent=True) or {}
+    if data.get("status") not in (None, "", "draft"):
+        return jsonify(
+            error="a new recipe change is always created draft"), 400
+    conn = db()
+    fields, error, status = _erp_recipe_change_fields(conn, data)
+    if error:
+        conn.close()
+        return jsonify(error=error), status
+    now = datetime.now(timezone.utc).isoformat()
+    cur = conn.execute(
+        "INSERT INTO erp_recipe_changes (recipe_id, change_type,"
+        " summary, detail, status, requested_by, reviewed_by,"
+        " decided_at, effective_date, source, recipe_version,"
+        " created_by, created_at, updated_by, updated_at)"
+        " VALUES (?, ?, ?, ?, 'draft', ?, NULL, NULL, ?, 'manual',"
+        " NULL, ?, ?, ?, ?)",
+        (fields["recipe_id"], fields["change_type"],
+         fields["summary"], fields["detail"], actor,
+         fields["effective_date"], actor, now, actor, now))
+    change_id = cur.lastrowid
+    _erp_staff_audit(
+        conn, actor, "recipes.change_created", "recipe_change",
+        change_id,
+        "Recipe #%d %s change drafted: %s"
+        % (fields["recipe_id"], fields["change_type"],
+           fields["summary"]))
+    conn.commit()
+    row = conn.execute("SELECT * FROM erp_recipe_changes WHERE id = ?",
+                       (change_id,)).fetchone()
+    out = _erp_recipe_change_dict(conn, row)
+    conn.close()
+    return jsonify(ok=True, change=out), 201
+
+
+@app.post("/api/erp/recipes/changes/<int:change_id>/update")
+def erp_recipe_change_update(change_id):
+    """Edit a recipe change (recipes.write). Draft and in-review
+    changes are editable; once decided the record is history."""
+    actor, err = _erp_check_perm("recipes.write")
+    if err:
+        return err
+    data = request.get_json(silent=True) or {}
+    conn = db()
+    row = conn.execute("SELECT * FROM erp_recipe_changes WHERE id = ?",
+                       (change_id,)).fetchone()
+    if not row:
+        conn.close()
+        return jsonify(error="recipe change not found"), 404
+    if row["status"] not in ("draft", "in_review"):
+        conn.close()
+        return jsonify(
+            error="a %s change can no longer be edited; open a new "
+                  "change instead" % row["status"]), 409
+    fields, error, status = _erp_recipe_change_fields(
+        conn, data, base=dict(row))
+    if error:
+        conn.close()
+        return jsonify(error=error), status
+    now = datetime.now(timezone.utc).isoformat()
+    conn.execute(
+        "UPDATE erp_recipe_changes SET recipe_id = ?,"
+        " change_type = ?, summary = ?, detail = ?,"
+        " effective_date = ?, updated_by = ?, updated_at = ?"
+        " WHERE id = ?",
+        (fields["recipe_id"], fields["change_type"],
+         fields["summary"], fields["detail"],
+         fields["effective_date"], actor, now, change_id))
+    _erp_staff_audit(
+        conn, actor, "recipes.change_updated", "recipe_change",
+        change_id,
+        "Recipe change updated: %s (%s, %s)"
+        % (fields["summary"], fields["change_type"], row["status"]))
+    conn.commit()
+    row = conn.execute("SELECT * FROM erp_recipe_changes WHERE id = ?",
+                       (change_id,)).fetchone()
+    out = _erp_recipe_change_dict(conn, row)
+    conn.close()
+    return jsonify(ok=True, change=out)
+
+
+@app.post("/api/erp/recipes/changes/<int:change_id>/transition")
+def erp_recipe_change_transition(change_id):
+    """Move a recipe change through its lifecycle. Submit and
+    mark-effective/supersede take recipes.write; approve and
+    reject are admin-only. Becoming effective auto-supersedes the
+    prior effective change of the same recipe+type."""
+    data = request.get_json(silent=True) or {}
+    target = str(data.get("status") or "").strip().lower()
+    if target in ("approved", "rejected"):
+        actor, err = _require_erp_admin()
+    else:
+        actor, err = _erp_check_perm("recipes.write")
+    if err:
+        return err
+    if target not in _ERP_RECIPE_CHANGE_STATUSES:
+        return jsonify(error="status must be one of: "
+                             + ", ".join(
+                                 _ERP_RECIPE_CHANGE_STATUSES)), 400
+    conn = db()
+    row = conn.execute("SELECT * FROM erp_recipe_changes WHERE id = ?",
+                       (change_id,)).fetchone()
+    if not row:
+        conn.close()
+        return jsonify(error="recipe change not found"), 404
+    allowed = _ERP_RECIPE_CHANGE_TRANSITIONS.get(row["status"], ())
+    if target not in allowed:
+        conn.close()
+        return jsonify(
+            error="a %s change cannot move to %s%s"
+                  % (row["status"], target,
+                     ("; allowed: " + ", ".join(allowed))
+                     if allowed else " (terminal)")), 409
+    now = datetime.now(timezone.utc).isoformat()
+    reviewed_by, decided_at = row["reviewed_by"], row["decided_at"]
+    effective_date = row["effective_date"]
+    if target in ("approved", "rejected"):
+        reviewed_by, decided_at = actor, now
+    if target == "effective":
+        eff_raw = data.get("effective_date")
+        if eff_raw not in (None, ""):
+            parsed = _erp_trade_date(eff_raw)
+            if parsed is None:
+                conn.close()
+                return jsonify(
+                    error="effective_date must be YYYY-MM-DD"), 400
+            effective_date = parsed.isoformat()
+        if not effective_date:
+            effective_date = now[:10]
+    conn.execute(
+        "UPDATE erp_recipe_changes SET status = ?, reviewed_by = ?,"
+        " decided_at = ?, effective_date = ?, updated_by = ?,"
+        " updated_at = ? WHERE id = ?",
+        (target, reviewed_by, decided_at, effective_date, actor,
+         now, change_id))
+    superseded = 0
+    if target == "effective":
+        superseded = _erp_plm_supersede_prior(
+            conn, row["recipe_id"], row["change_type"], change_id,
+            actor, now)
+    _erp_staff_audit(
+        conn, actor, "recipes.change_" + target, "recipe_change",
+        change_id,
+        "Recipe #%d %s change %s -> %s: %s%s"
+        % (row["recipe_id"], row["change_type"], row["status"],
+           target, row["summary"],
+           (" (superseded %d prior effective)" % superseded)
+           if superseded else ""))
+    conn.commit()
+    row = conn.execute("SELECT * FROM erp_recipe_changes WHERE id = ?",
+                       (change_id,)).fetchone()
+    out = _erp_recipe_change_dict(conn, row)
+    conn.close()
+    return jsonify(ok=True, change=out,
+                   superseded_prior=superseded)
+
+
+@app.delete("/api/erp/recipes/changes/<int:change_id>")
+def erp_recipe_change_delete(change_id):
+    """Delete a draft recipe change (recipes.write). Anything that
+    entered review is history and stays."""
+    actor, err = _erp_check_perm("recipes.write")
+    if err:
+        return err
+    conn = db()
+    row = conn.execute("SELECT * FROM erp_recipe_changes WHERE id = ?",
+                       (change_id,)).fetchone()
+    if not row:
+        conn.close()
+        return jsonify(error="recipe change not found"), 404
+    if row["status"] != "draft":
+        conn.close()
+        return jsonify(
+            error="only a draft change can be deleted; a %s change "
+                  "is history" % row["status"]), 409
+    conn.execute("DELETE FROM erp_recipe_changes WHERE id = ?",
+                 (change_id,))
+    _erp_staff_audit(
+        conn, actor, "recipes.change_deleted", "recipe_change",
+        change_id,
+        "Draft recipe change deleted: %s (%s)"
+        % (row["summary"], row["change_type"]))
+    conn.commit()
+    conn.close()
+    return jsonify(ok=True)
+
+
+def _erp_npi_dict(conn, row):
+    recipe_name = None
+    if row["recipe_id"] is not None:
+        recipe = conn.execute(
+            "SELECT name FROM erp_recipes WHERE id = ?",
+            (row["recipe_id"],)).fetchone()
+        recipe_name = recipe["name"] if recipe else None
+    return {
+        "id": row["id"], "name": row["name"],
+        "flavor": row["flavor"], "stage": row["stage"],
+        "target_date": row["target_date"], "owner": row["owner"],
+        "recipe_id": row["recipe_id"], "recipe_name": recipe_name,
+        "recipe_removed": (row["recipe_id"] is not None
+                           and recipe_name is None),
+        "notes": row["notes"] or "",
+        "stage_changed_at": row["stage_changed_at"],
+        "created_by": row["created_by"] or "",
+        "created_at": row["created_at"] or "",
+        "updated_by": row["updated_by"] or "",
+        "updated_at": row["updated_at"] or "",
+    }
+
+
+def _erp_npi_fields(conn, data, base=None):
+    """Merged, validated NPI fields. Stage is owned by the stage
+    endpoint. Returns (fields, error, http_status)."""
+    base = base or {}
+
+    def pick(key, default=None):
+        return data[key] if key in data else base.get(key, default)
+
+    name = str(pick("name", "") or "").strip()
+    if not name:
+        return None, "name is required", 400
+    if len(name) > 200:
+        return None, "name must be 200 characters or fewer", 400
+    flavor = str(pick("flavor") or "").strip() or None
+    if flavor and len(flavor) > 120:
+        return None, "flavor must be 120 characters or fewer", 400
+    target_raw = pick("target_date")
+    if target_raw in (None, ""):
+        target_date = None
+    else:
+        parsed = _erp_trade_date(target_raw)
+        if parsed is None:
+            return None, "target_date must be YYYY-MM-DD", 400
+        target_date = parsed.isoformat()
+    owner = str(pick("owner") or "").strip() or None
+    if owner and len(owner) > 120:
+        return None, "owner must be 120 characters or fewer", 400
+    if "recipe_id" in data:
+        recipe_id, err = _erp_trade_opt_id(data, "recipe_id")
+        if err:
+            return None, err, 400
+    else:
+        recipe_id = base.get("recipe_id")
+    if recipe_id is not None and not conn.execute(
+            "SELECT 1 FROM erp_recipes WHERE id = ? AND active = 1",
+            (recipe_id,)).fetchone():
+        return None, "recipe not found", 400
+    notes = str(pick("notes", "") or "").strip()
+    if len(notes) > 4000:
+        return None, "notes must be 4000 characters or fewer", 400
+    return {"name": name, "flavor": flavor,
+            "target_date": target_date, "owner": owner,
+            "recipe_id": recipe_id, "notes": notes}, None, None
+
+
+@app.get("/api/erp/recipes/npi-items")
+def erp_npi_items_list():
+    """NPI pipeline (recipes.read). Optional filter: stage."""
+    actor, err = _erp_check_perm("recipes.read")
+    if err:
+        return err
+    stage = (request.args.get("stage") or "").strip().lower()
+    if stage and stage not in _ERP_NPI_STAGES:
+        return jsonify(error="unknown stage"), 400
+    query = "SELECT * FROM erp_npi_items"
+    params = []
+    if stage:
+        query += " WHERE stage = ?"
+        params.append(stage)
+    query += (" ORDER BY CASE stage"
+              " WHEN 'idea' THEN 0 WHEN 'testing' THEN 1"
+              " WHEN 'label_review' THEN 2 WHEN 'health_dept' THEN 3"
+              " WHEN 'approved' THEN 4 WHEN 'launched' THEN 5"
+              " ELSE 6 END,"
+              " target_date IS NULL, target_date, id DESC")
+    conn = db()
+    rows = conn.execute(query, params).fetchall()
+    out = [_erp_npi_dict(conn, r) for r in rows]
+    conn.close()
+    return jsonify(items=out, count=len(out), note=_ERP_PLM_NOTE)
+
+
+@app.post("/api/erp/recipes/npi-items")
+def erp_npi_item_create():
+    """Add an NPI item (recipes.write). Always starts at idea;
+    advance it with the stage endpoint."""
+    actor, err = _erp_check_perm("recipes.write")
+    if err:
+        return err
+    data = request.get_json(silent=True) or {}
+    if data.get("stage") not in (None, "", "idea"):
+        return jsonify(
+            error="a new NPI item always starts at idea; advance "
+                  "it with the stage buttons"), 400
+    conn = db()
+    fields, error, status = _erp_npi_fields(conn, data)
+    if error:
+        conn.close()
+        return jsonify(error=error), status
+    now = datetime.now(timezone.utc).isoformat()
+    cur = conn.execute(
+        "INSERT INTO erp_npi_items (name, flavor, stage,"
+        " target_date, owner, recipe_id, notes, stage_changed_at,"
+        " created_by, created_at, updated_by, updated_at)"
+        " VALUES (?, ?, 'idea', ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (fields["name"], fields["flavor"], fields["target_date"],
+         fields["owner"], fields["recipe_id"], fields["notes"],
+         now, actor, now, actor, now))
+    item_id = cur.lastrowid
+    _erp_staff_audit(
+        conn, actor, "recipes.npi_created", "npi_item", item_id,
+        "NPI item added at idea: %s" % fields["name"])
+    conn.commit()
+    row = conn.execute("SELECT * FROM erp_npi_items WHERE id = ?",
+                       (item_id,)).fetchone()
+    out = _erp_npi_dict(conn, row)
+    conn.close()
+    return jsonify(ok=True, item=out), 201
+
+
+@app.post("/api/erp/recipes/npi-items/<int:item_id>/update")
+def erp_npi_item_update(item_id):
+    """Edit an NPI item's fields (recipes.write). Stage moves go
+    through the stage endpoint only."""
+    actor, err = _erp_check_perm("recipes.write")
+    if err:
+        return err
+    data = request.get_json(silent=True) or {}
+    conn = db()
+    row = conn.execute("SELECT * FROM erp_npi_items WHERE id = ?",
+                       (item_id,)).fetchone()
+    if not row:
+        conn.close()
+        return jsonify(error="NPI item not found"), 404
+    fields, error, status = _erp_npi_fields(
+        conn, data, base=dict(row))
+    if error:
+        conn.close()
+        return jsonify(error=error), status
+    now = datetime.now(timezone.utc).isoformat()
+    conn.execute(
+        "UPDATE erp_npi_items SET name = ?, flavor = ?,"
+        " target_date = ?, owner = ?, recipe_id = ?, notes = ?,"
+        " updated_by = ?, updated_at = ? WHERE id = ?",
+        (fields["name"], fields["flavor"], fields["target_date"],
+         fields["owner"], fields["recipe_id"], fields["notes"],
+         actor, now, item_id))
+    _erp_staff_audit(
+        conn, actor, "recipes.npi_updated", "npi_item", item_id,
+        "NPI item updated: %s (%s)"
+        % (fields["name"], row["stage"]))
+    conn.commit()
+    row = conn.execute("SELECT * FROM erp_npi_items WHERE id = ?",
+                       (item_id,)).fetchone()
+    out = _erp_npi_dict(conn, row)
+    conn.close()
+    return jsonify(ok=True, item=out)
+
+
+@app.post("/api/erp/recipes/npi-items/<int:item_id>/stage")
+def erp_npi_item_stage(item_id):
+    """Move an NPI item forward (recipes.write). Skipping stages is
+    allowed; backward is refused; dropped is allowed from any
+    non-terminal stage; launched/dropped are terminal for everyone
+    -- reopening is refused, start a new item instead. A stage
+    move creates no recipe, label approval, or website flavor."""
+    actor, err = _erp_check_perm("recipes.write")
+    if err:
+        return err
+    data = request.get_json(silent=True) or {}
+    target = str(data.get("stage") or "").strip().lower()
+    if target not in _ERP_NPI_STAGES:
+        return jsonify(error="stage must be one of: "
+                             + ", ".join(_ERP_NPI_STAGES)), 400
+    conn = db()
+    row = conn.execute("SELECT * FROM erp_npi_items WHERE id = ?",
+                       (item_id,)).fetchone()
+    if not row:
+        conn.close()
+        return jsonify(error="NPI item not found"), 404
+    current = row["stage"]
+    if current in _ERP_NPI_TERMINAL:
+        conn.close()
+        return jsonify(
+            error="a %s NPI item is terminal and cannot be "
+                  "reopened; start a new item instead"
+                  % current), 409
+    if target == current:
+        conn.close()
+        return jsonify(error="the item is already at %s"
+                             % current), 409
+    if target != "dropped" and (
+            _ERP_NPI_STAGES.index(target)
+            < _ERP_NPI_STAGES.index(current)):
+        conn.close()
+        return jsonify(
+            error="NPI stages move forward only (%s cannot go back "
+                  "to %s); drop the item and start a new one if "
+                  "the work restarted" % (current, target)), 409
+    now = datetime.now(timezone.utc).isoformat()
+    conn.execute(
+        "UPDATE erp_npi_items SET stage = ?, stage_changed_at = ?,"
+        " updated_by = ?, updated_at = ? WHERE id = ?",
+        (target, now, actor, now, item_id))
+    _erp_staff_audit(
+        conn, actor, "recipes.npi_stage", "npi_item", item_id,
+        "NPI item %s: %s -> %s" % (row["name"], current, target))
+    conn.commit()
+    row = conn.execute("SELECT * FROM erp_npi_items WHERE id = ?",
+                       (item_id,)).fetchone()
+    out = _erp_npi_dict(conn, row)
+    conn.close()
+    return jsonify(ok=True, item=out)
+
+
+@app.delete("/api/erp/recipes/npi-items/<int:item_id>")
+def erp_npi_item_delete(item_id):
+    """Delete an NPI item (admin-only). Only idea/dropped items
+    can be deleted; work in flight is dropped first, so the
+    pipeline history is a deliberate decision, not an accident."""
+    actor, err = _require_erp_admin()
+    if err:
+        return err
+    conn = db()
+    row = conn.execute("SELECT * FROM erp_npi_items WHERE id = ?",
+                       (item_id,)).fetchone()
+    if not row:
+        conn.close()
+        return jsonify(error="NPI item not found"), 404
+    if row["stage"] not in ("idea", "dropped"):
+        conn.close()
+        return jsonify(
+            error="only an idea or dropped NPI item can be "
+                  "deleted; drop it first"), 409
+    conn.execute("DELETE FROM erp_npi_items WHERE id = ?",
+                 (item_id,))
+    _erp_staff_audit(
+        conn, actor, "recipes.npi_deleted", "npi_item", item_id,
+        "NPI item deleted: %s (%s)" % (row["name"], row["stage"]))
+    conn.commit()
+    conn.close()
+    return jsonify(ok=True)
+
+
+@app.get("/api/erp/recipes/plm-summary")
+def erp_plm_summary():
+    """PLM counts (recipes.read): recipe changes by status and
+    type, NPI items by stage. Zero means none recorded -- the
+    counts are of log/pipeline rows, never estimates."""
+    actor, err = _erp_check_perm("recipes.read")
+    if err:
+        return err
+    conn = db()
+    by_status = {s: 0 for s in _ERP_RECIPE_CHANGE_STATUSES}
+    by_type = {t: 0 for t in _ERP_RECIPE_CHANGE_TYPES}
+    for r in conn.execute(
+            "SELECT status, change_type, COUNT(*) AS n"
+            " FROM erp_recipe_changes"
+            " GROUP BY status, change_type").fetchall():
+        if r["status"] in by_status:
+            by_status[r["status"]] += int(r["n"])
+        if r["change_type"] in by_type:
+            by_type[r["change_type"]] += int(r["n"])
+    by_stage = {s: 0 for s in _ERP_NPI_STAGES}
+    for r in conn.execute(
+            "SELECT stage, COUNT(*) AS n FROM erp_npi_items"
+            " GROUP BY stage").fetchall():
+        if r["stage"] in by_stage:
+            by_stage[r["stage"]] += int(r["n"])
+    conn.close()
+    return jsonify(
+        generated_on=datetime.now(timezone.utc).date().isoformat(),
+        changes={
+            "total": sum(by_status.values()),
+            "by_status": [{"status": s, "count": by_status[s]}
+                          for s in _ERP_RECIPE_CHANGE_STATUSES],
+            "by_type": [{"change_type": t, "count": by_type[t]}
+                        for t in _ERP_RECIPE_CHANGE_TYPES],
+            "awaiting_review": by_status["in_review"],
+        },
+        npi={
+            "total": sum(by_stage.values()),
+            "by_stage": [{"stage": s, "count": by_stage[s]}
+                         for s in _ERP_NPI_STAGES],
+            "in_flight": sum(by_stage[s] for s in _ERP_NPI_STAGES
+                             if s not in _ERP_NPI_TERMINAL),
+        },
+        note=_ERP_PLM_NOTE)
 
 
 # ---------- report: inventory valuation ----------
