@@ -13459,12 +13459,12 @@ document.getElementById("logoutBtn").addEventListener("click", function () { doL
             tr.appendChild(erpCell("Employee", r.name));
             tr.appendChild(erpCell("Hire date", r.hire_date || "— (not recorded)"));
             tr.appendChild(erpCell("Measurement window", r.window_start ? r.window_start + " to " + r.window_end : "—"));
-            tr.appendChild(erpCell("Status", r.status));
+            tr.appendChild(erpCell("Status", String(r.status || "").replace(/_/g, " ")));
             tr.appendChild(erpCell("Avg hours/week", r.avg_hours_per_week === null || r.avg_hours_per_week === undefined ? "— (unknown)" : r.avg_hours_per_week));
             tr.appendChild(erpCell("Full-time determination", r.full_time_determination === null || r.full_time_determination === undefined ? "— (not determined)" : (r.full_time_determination ? "full-time" : "not full-time")));
-            tr.appendChild(erpCell("Last completed window", r.last_completed ? r.last_completed.window_start + " to " + r.last_completed.window_end + ": " + r.last_completed.status + (r.last_completed.avg_hours_per_week === null || r.last_completed.avg_hours_per_week === undefined ? "" : " (" + r.last_completed.avg_hours_per_week + " hrs/week)") : "—"));
+            tr.appendChild(erpCell("Last completed window", r.last_completed ? r.last_completed.window_start + " to " + r.last_completed.window_end + ": " + String(r.last_completed.status || "").replace(/_/g, " ") + (r.last_completed.avg_hours_per_week === null || r.last_completed.avg_hours_per_week === undefined ? "" : " (" + r.last_completed.avg_hours_per_week + " hrs/week)") : "—"));
             tr.appendChild(erpCell("Stability period", r.stability_start ? r.stability_start + " to " + r.stability_end : "— (admin/stability period not set)"));
-            tr.appendChild(erpCell("Missing / gaps", (r.missing || []).join("; ") || "none"));
+            tr.appendChild(erpCell("Missing / gaps", (r.missing || []).map(function (m) { return String(m).replace(/_/g, " "); }).join("; ") || "none"));
             measTable.appendChild(tr);
           });
           wrap.appendChild(measTable);
@@ -16332,7 +16332,7 @@ document.getElementById("logoutBtn").addEventListener("click", function () { doL
             var empty = document.createElement("tr");
             var td = document.createElement("td");
             td.colSpan = 10;
-            td.textContent = "No paid pay runs yet \\u2014 nothing withheld to file.";
+            td.textContent = "No paid pay runs yet \u2014 nothing withheld to file.";
             empty.appendChild(td);
             table.appendChild(empty);
             return table;
@@ -63308,7 +63308,7 @@ function erpHr360DetailInto(body, cycleId, employees, reloadList) {
           + (r.external ? " (external)" : "")));
         tr.appendChild(erpCell("Relationship",
           erpHr360RelLabel(r.relationship)));
-        tr.appendChild(erpCell("Status", r.status));
+        tr.appendChild(erpCell("Status", String(r.status || "").replace(/_/g, " ")));
         var td = document.createElement("td");
         if (r.status === "invited" && r.external
             && c.status === "open") {
