@@ -12844,7 +12844,7 @@ def _create_shippo_label_detailed(address_to, total_qty, order_ref=""):
                 "Authorization": f"ShippoToken {SHIPPO_API_KEY}",
                 "Content-Type": "application/json",
             },
-            json={"rate": best_rate_id, "label_file_type": "PDF", "async": False},
+            json={"rate": best_rate_id, "label_file_type": "PDF_4x6", "async": False},
             timeout=30,
         )
         try:
