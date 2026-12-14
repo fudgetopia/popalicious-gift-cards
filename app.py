@@ -10291,6 +10291,13 @@ def init_db():
     # people records and a wipe must never erase them.
     conn.executescript(
         """
+        CREATE TABLE IF NOT EXISTS erp_stub_delivery_prefs (
+            employee_id INTEGER PRIMARY KEY,
+            delivery TEXT NOT NULL DEFAULT 'paper',
+            source_form_id INTEGER,
+            updated_by TEXT NOT NULL DEFAULT '',
+            updated_at TEXT NOT NULL DEFAULT ''
+        );
         CREATE TABLE IF NOT EXISTS erp_attendance_policy (
             id INTEGER PRIMARY KEY CHECK (id = 1),
             late_points REAL,
@@ -11584,6 +11591,141 @@ HR_FORM_DEFS = [
         "terminal": ['complete'],
         "instructions": 'Form HR-16\nExit Interview\n\nComplete at separation, before the last day when possible. The answers help Pop-A-Licious understand why people leave and what to improve. Rehire eligibility is recorded on Form HR-12, not here.\n\nEmployee name: ______\nPosition: ______\nDepartment: ______\nLast day worked: ______\nInterviewer: ______\nInterview date: ______\nWhat is your main reason for leaving?\n\n______\n______\nWhat worked well here — what should we keep doing?\n\n______\n______\nWhat could we improve — what would you change?\n\n______\n______\nHow was your manager and the support you received?\n\n______\n______\nDid you get the training and tools you needed to do your job?\n\n______\n______\nWould you return to Pop-A-Licious in the future? Y / N: ______\nWould you recommend Pop-A-Licious as a place to work? Y / N: ______\nAnything else you would like us to know?\n\n______\nInterviewer notes\n\n______\nEmployee signature: ______\nDate: ______\nInterviewer signature: ______\nDate: ______\n☐ Employee declined the interview\n',
         "fields": [{'key': 'employee_name', 'label': 'Employee name', 'type': 'text', 'required': True}, {'key': 'position', 'label': 'Position', 'type': 'text', 'required': True}, {'key': 'department', 'label': 'Department', 'type': 'text', 'required': True}, {'key': 'last_day_worked', 'label': 'Last day worked', 'type': 'date', 'required': True}, {'key': 'interviewer', 'label': 'Interviewer', 'type': 'text', 'required': True}, {'key': 'interview_date', 'label': 'Interview date', 'type': 'date', 'required': True}, {'key': 'reason_leaving', 'label': 'What is your main reason for leaving?', 'type': 'longtext', 'required': False}, {'key': 'what_worked', 'label': 'What worked well here — what should we keep doing?', 'type': 'longtext', 'required': False}, {'key': 'what_improve', 'label': 'What could we improve — what would you change?', 'type': 'longtext', 'required': False}, {'key': 'manager_support', 'label': 'How was your manager and the support you received?', 'type': 'longtext', 'required': False}, {'key': 'training_tools', 'label': 'Did you get the training and tools you needed to do your job?', 'type': 'longtext', 'required': False}, {'key': 'would_return', 'label': 'Would you return to Pop-A-Licious in the future?', 'type': 'select', 'required': False, 'options': ['Y', 'N']}, {'key': 'would_recommend', 'label': 'Would you recommend Pop-A-Licious as a place to work?', 'type': 'select', 'required': False, 'options': ['Y', 'N']}, {'key': 'anything_else', 'label': 'Anything else you would like us to know?', 'type': 'longtext', 'required': False}, {'key': 'interviewer_notes', 'label': 'Interviewer notes', 'type': 'longtext', 'required': False}, {'key': 'employee_signature', 'label': 'Employee signature', 'type': 'signature', 'required': False}, {'key': 'interviewer_signature', 'label': 'Interviewer signature', 'type': 'signature', 'required': False}, {'key': 'declined_interview', 'label': 'Employee declined the interview', 'type': 'checkbox', 'required': False}],
+    },
+    {
+        "code": 'HR-17',
+        "title": 'Wage Deduction Authorization',
+        "version": 1,
+        "starter": 'admin',
+        "terminal": ['acknowledged'],
+        "instructions": 'Form HR-17\nWage Deduction Authorization\n\nPop-A-Licious (legal entity FUDGETOPIA LLC)\n6290 McLeod Dr Ste 120, Las Vegas, NV 89120\n\nPurpose\nNevada law requires your written authorization before the Company makes the deductions described on this form. This form records that authorization. Read it carefully, ask questions before signing, and keep a copy for your records.\n\nEmployee name: ______________________________\nPosition: ______________________________\nDate: ______________________________\nManager issuing this form: ______________________________\n\nDeduction categories authorized (check all that apply):\n[ ] Unreturned uniform items\n[ ] Unreturned keys\n[ ] Unreturned equipment\n[ ] Register shortage (only where lawful)\n[ ] Other itemized below\n\nItemized detail (describe each item or amount covered by this authorization; attach additional pages if needed):\n____________________________________________________________\n____________________________________________________________\n____________________________________________________________\n\nLimits and timing\nPer-paycheck cap (optional): $______________\nTotal cap (optional): $______________\nStart date (optional): ______________________________\n\nTerms of this authorization\n1. Deductions will be made only as itemized on this form. No deduction outside the categories and itemized detail above is authorized by this form.\n2. A deduction will never reduce your pay below minimum wage for the pay period.\n3. Any per-paycheck cap and total cap written above will be honored. If no cap is written, deductions remain limited to the itemized amounts.\n4. You may revoke this authorization in writing for future deductions. Revocation applies prospectively only; it does not undo deductions already made under this authorization before the Company received your written revocation.\n5. Declining to sign this form does not affect your employment. Company property must still be returned, and any amounts owed will be handled lawfully through other means.\n6. If you believe a deduction was made in error, notify your manager promptly so it can be reviewed and corrected if needed. Raising a concern will not result in retaliation (Handbook Section 22, Speaking Up).\n\nAcknowledgement\n[ ] I understand I may revoke this authorization in writing for future deductions.\n\nBy signing below, I authorize the deductions itemized above, subject to the terms and limits stated on this form.\n\nEmployee signature: ______________________________  Date: ______________\nManager signature: ______________________________  Date: ______________\n',
+        "fields": [{'key': 'employee_name', 'label': 'Employee name', 'type': 'text', 'required': True}, {'key': 'position', 'label': 'Position', 'type': 'text', 'required': True}, {'key': 'date', 'label': 'Date', 'type': 'date', 'required': True}, {'key': 'manager_issuing', 'label': 'Manager issuing', 'type': 'text', 'required': True}, {'key': 'deduction_categories', 'label': 'Deduction categories authorized', 'type': 'checkbox_group', 'required': True, 'options': ['Unreturned uniform items', 'Unreturned keys', 'Unreturned equipment', 'Register shortage (only where lawful)', 'Other itemized below']}, {'key': 'itemized_detail', 'label': 'Itemized detail', 'type': 'longtext', 'required': True}, {'key': 'per_paycheck_cap_cents', 'label': 'Per-paycheck cap', 'type': 'money', 'required': False}, {'key': 'total_cap_cents', 'label': 'Total cap', 'type': 'money', 'required': False}, {'key': 'start_date', 'label': 'Start date', 'type': 'date', 'required': False}, {'key': 'revocable_acknowledgement', 'label': 'I understand I may revoke this authorization in writing for future deductions', 'type': 'checkbox', 'required': True}, {'key': 'employee_signature', 'label': 'Employee signature', 'type': 'signature', 'required': False}, {'key': 'manager_signature', 'label': 'Manager signature', 'type': 'signature', 'required': False}],
+    },
+    {
+        "code": 'HR-18',
+        "title": 'Meal & Rest Break Acknowledgement',
+        "version": 1,
+        "starter": 'staff',
+        "terminal": ['signed'],
+        "instructions": "Form HR-18\nMeal & Rest Break Acknowledgement\n\nPop-A-Licious (legal entity FUDGETOPIA LLC)\n6290 McLeod Dr Ste 120, Las Vegas, NV 89120\n\nPurpose\nThis form confirms that the meal and rest break practices below were explained to you. Read it carefully, write any questions in the space provided, and keep a copy for your records.\n\nEmployee name: ______________________________\nPosition: ______________________________\nDate: ______________________________\n\nUsual meal period practice (length and timing as told to you):\n____________________________________________________________\n\nBreak practices\n1. Rest breaks: You receive 15-minute paid rest breaks. This is more than the Nevada minimum. Rest breaks are paid time.\n2. Meal period: Your meal period is provided per your schedule and your manager's direction, as described above. If you are unsure when your meal period is, ask your manager before the shift.\n3. Breaks are duty-free. During a meal or rest break you are relieved of work duties and are not expected to perform work.\n4. Record all time worked accurately. Never work through a break off the clock, and never record a break you did not actually take.\n5. If a break is missed, shortened, or interrupted by work, tell your manager the same day so the time record can be corrected and the break can be addressed.\n6. Attendance and call-in expectations are described in Handbook Section 3. If a break issue affects your schedule, notify your manager as that section directs.\n7. You will not be retaliated against for reporting a missed or interrupted break or for asking questions about breaks (Handbook Section 22, Speaking Up).\n\nAcknowledgements (check each box):\n[ ] I understand I receive 15-minute paid rest breaks, that breaks are duty-free, and that I should take them as scheduled or directed by my manager.\n[ ] I understand I should report any missed, shortened, or interrupted break to my manager the same day.\n[ ] I understand I must never work through breaks off the clock and must record all time worked accurately.\n\nQuestions (optional):\n____________________________________________________________\n____________________________________________________________\n\nBy signing below, I acknowledge that the practices above were explained to me and that I had the opportunity to ask questions.\n\nEmployee signature: ______________________________  Date: ______________\n",
+        "fields": [{'key': 'employee_name', 'label': 'Employee name', 'type': 'text', 'required': True}, {'key': 'position', 'label': 'Position', 'type': 'text', 'required': True}, {'key': 'date', 'label': 'Date', 'type': 'date', 'required': True}, {'key': 'usual_meal_period', 'label': 'Usual meal period practice (length and timing as told to you)', 'type': 'text', 'required': True}, {'key': 'ack_rest_breaks', 'label': 'I understand I receive 15-minute paid rest breaks, that breaks are duty-free, and that I should take them as scheduled or directed by my manager', 'type': 'checkbox', 'required': True}, {'key': 'ack_report', 'label': 'I understand I should report any missed, shortened, or interrupted break to my manager the same day', 'type': 'checkbox', 'required': True}, {'key': 'ack_no_off_clock', 'label': 'I understand I must never work through breaks off the clock and must record all time worked accurately', 'type': 'checkbox', 'required': True}, {'key': 'questions', 'label': 'Questions', 'type': 'longtext', 'required': False}, {'key': 'employee_signature', 'label': 'Employee signature', 'type': 'signature', 'required': False}],
+    },
+    {
+        "code": 'HR-19',
+        "title": 'Accommodation Request',
+        "version": 1,
+        "starter": 'staff',
+        "terminal": ['decided'],
+        "instructions": 'Form HR-19\nAccommodation Request\n\nPop-A-Licious (legal entity FUDGETOPIA LLC)\n6290 McLeod Dr Ste 120, Las Vegas, NV 89120\n\nPurpose\nUse this form to request a workplace accommodation. You do not need to list a diagnosis. Describe the work limitation and the change you are requesting so management can consider it with you.\n\nEmployee name: ______________________________\nPosition: ______________________________\nDate: ______________________________\n\nRequested accommodation (describe the change, equipment, schedule adjustment, or other support requested):\n____________________________________________________________\n____________________________________________________________\n____________________________________________________________\n\nWork limitation the accommodation addresses (do not list a diagnosis):\n____________________________________________________________\n____________________________________________________________\n\nDuration (check one): [ ] Temporary  [ ] Ongoing  [ ] Not sure\nDate accommodation is needed from (if known): ______________________________\n[ ] I am willing to provide supporting documentation if asked.\n\nWhat happens next\n1. Interactive process: Management will meet with you to discuss your limitation, the essential duties of your position, and possible accommodations. The Company may consider alternatives to the accommodation requested.\n2. Supporting documentation: You may be asked for limited supporting documentation about the work limitation and the need for accommodation. A diagnosis is not required on this form.\n3. Confidentiality: Information you provide will be shared only with those who need to know in order to evaluate or implement an accommodation.\n4. Decision: You will be told the decision and, if an accommodation is provided, when it will be reviewed.\n5. No retaliation: You will not be retaliated against for requesting an accommodation or participating in this process (Handbook Section 22, Speaking Up). Employment remains at-will as described in Handbook Section 9, subject to applicable law.\n\nFor management use (review stage)\nMeeting date: ______________________________\nOptions considered: ____________________________________________________________\nDecision detail: ____________________________________________________________\nReview date: ______________________________\n\nEmployee signature: ______________________________  Date: ______________\n',
+        "fields": [{'key': 'employee_name', 'label': 'Employee name', 'type': 'text', 'required': True}, {'key': 'position', 'label': 'Position', 'type': 'text', 'required': True}, {'key': 'date', 'label': 'Date', 'type': 'date', 'required': True}, {'key': 'requested_accommodation', 'label': 'Requested accommodation', 'type': 'longtext', 'required': True}, {'key': 'limitation', 'label': 'Work limitation the accommodation addresses (do not list a diagnosis)', 'type': 'longtext', 'required': True}, {'key': 'duration', 'label': 'Duration', 'type': 'select', 'required': True, 'options': ['Temporary', 'Ongoing', 'Not sure']}, {'key': 'start_needed', 'label': 'Date accommodation is needed from', 'type': 'date', 'required': False}, {'key': 'supporting_docs', 'label': 'I am willing to provide supporting documentation if asked', 'type': 'checkbox', 'required': False}, {'key': 'employee_signature', 'label': 'Employee signature', 'type': 'signature', 'required': False}, {'key': 'meeting_date', 'label': 'Meeting date', 'type': 'date', 'required': False, 'stage': 'review'}, {'key': 'options_considered', 'label': 'Options considered', 'type': 'longtext', 'required': False, 'stage': 'review'}, {'key': 'decision_detail', 'label': 'Decision detail', 'type': 'longtext', 'required': False, 'stage': 'review'}, {'key': 'review_date', 'label': 'Review date', 'type': 'date', 'required': False, 'stage': 'review'}],
+    },
+    {
+        "code": 'HR-20',
+        "title": 'Harassment / Discrimination / Retaliation Complaint',
+        "version": 1,
+        "starter": 'staff',
+        "terminal": ['decided'],
+        "instructions": 'Form HR-20\nHarassment / Discrimination / Retaliation Complaint\n\nPop-A-Licious (legal entity FUDGETOPIA LLC)\n6290 McLeod Dr Ste 120, Las Vegas, NV 89120\n\nPurpose\nUse this form to report harassment, discrimination, retaliation, or another conduct concern, as described in Handbook Section 22, Speaking Up. You may also raise a concern verbally with a manager; this form helps record the facts. Please be as specific as you can and attach additional pages if needed.\n\nEmployee name: ______________________________\nPosition: ______________________________\nDate: ______________________________\n\nComplaint type (check all that apply):\n[ ] Harassment\n[ ] Discrimination\n[ ] Retaliation\n[ ] Other conduct concern\n\nPersons involved (names and roles, if known):\n____________________________________________________________\n____________________________________________________________\n\nWhat happened (facts, dates, times, and places; include exact words or actions where you can):\n____________________________________________________________\n____________________________________________________________\n____________________________________________________________\n\nWitnesses (optional; names of anyone who saw or heard what happened):\n____________________________________________________________\n\nPrior reports (optional; whether you reported this before, to whom, and what happened):\n____________________________________________________________\n\nDesired outcome (optional; what you would like the Company to consider):\n____________________________________________________________\n\nWhat happens next\n1. Review and investigation: The complaint will be reviewed and investigated as appropriate to the facts. You may be asked for additional information.\n2. Confidentiality: Information will be kept as limited as the investigation allows. Complete confidentiality cannot be guaranteed, because the Company may need to share information with those involved in reviewing, investigating, or resolving the complaint.\n3. Interim measures: Where appropriate, interim measures may be put in place while the complaint is reviewed.\n4. No retaliation: Retaliation for making a good-faith complaint or participating in an investigation is prohibited (Handbook Section 22, Speaking Up). Report any retaliation promptly. Discipline, where warranted, is handled under Handbook Section 9.\n5. Outside agencies: You may also contact the appropriate government agencies about a concern. Using this form is not required before doing so.\n\nFor management use (review stage)\nReceived date: ______________________________\nInvestigator: ______________________________\nFindings: ____________________________________________________________\nOutcome: ____________________________________________________________\nClosed date: ______________________________\n\nEmployee signature: ______________________________  Date: ______________\n',
+        "fields": [{'key': 'employee_name', 'label': 'Employee name', 'type': 'text', 'required': True}, {'key': 'position', 'label': 'Position', 'type': 'text', 'required': True}, {'key': 'date', 'label': 'Date', 'type': 'date', 'required': True}, {'key': 'complaint_type', 'label': 'Complaint type', 'type': 'checkbox_group', 'required': True, 'options': ['Harassment', 'Discrimination', 'Retaliation', 'Other conduct concern']}, {'key': 'persons_involved', 'label': 'Persons involved', 'type': 'longtext', 'required': True}, {'key': 'what_happened', 'label': 'What happened (facts, dates, times, and places)', 'type': 'longtext', 'required': True}, {'key': 'witnesses', 'label': 'Witnesses', 'type': 'longtext', 'required': False}, {'key': 'prior_reports', 'label': 'Prior reports', 'type': 'longtext', 'required': False}, {'key': 'desired_outcome', 'label': 'Desired outcome', 'type': 'longtext', 'required': False}, {'key': 'employee_signature', 'label': 'Employee signature', 'type': 'signature', 'required': False}, {'key': 'received_date', 'label': 'Received date', 'type': 'date', 'required': False, 'stage': 'review'}, {'key': 'investigator', 'label': 'Investigator', 'type': 'text', 'required': False, 'stage': 'review'}, {'key': 'findings', 'label': 'Findings', 'type': 'longtext', 'required': False, 'stage': 'review'}, {'key': 'outcome', 'label': 'Outcome', 'type': 'longtext', 'required': False, 'stage': 'review'}, {'key': 'closed_date', 'label': 'Closed date', 'type': 'date', 'required': False, 'stage': 'review'}],
+    },
+    {
+        "code": 'HR-21',
+        "title": 'Leave of Absence Request',
+        "version": 1,
+        "starter": 'staff',
+        "terminal": ['decided'],
+        "instructions": 'Form HR-21\nLeave of Absence Request\n\nPop-A-Licious (legal entity FUDGETOPIA LLC)\n6290 McLeod Dr Ste 120, Las Vegas, NV 89120\n\nPurpose\nUse this form to request a leave of absence. Submit it as early as possible so scheduling can be planned. Eligibility for any particular leave, and whether leave is paid or unpaid, will be determined by management or Human Resources based on Company policy and applicable law.\n\nEmployee name: ______________________________\nPosition: ______________________________\nDate: ______________________________\n\nLeave type (check one):\n[ ] Medical (own health)\n[ ] Family care\n[ ] Personal\n[ ] Other\n\nReason detail (briefly describe the reason for the leave; do not list a diagnosis):\n____________________________________________________________\n____________________________________________________________\n\nFirst day off requested: ______________________________\nExpected return date: ______________________________\nLeave pattern (check one): [ ] Continuous leave  [ ] Intermittent / reduced schedule\n[ ] I will provide certification or other documentation if asked.\nContact during leave (optional; phone or email where you can be reached about the leave):\n____________________________________________________________\n\nWhat to expect\n1. Eligibility: Management or Human Resources will determine eligibility and will tell you the decision, the approved dates, and any conditions. Submitting this form does not by itself approve the leave.\n2. Certification: You may be asked to provide certification or other documentation supporting the leave.\n3. Updates: Tell your manager promptly if your dates change, if you need to extend the leave, or if you are able to return sooner. Follow the call-in expectations in Handbook Section 3 for any absence not covered by an approved leave.\n4. Return to work: For medical leave, return-to-work clearance may be required before you resume duties. You will be told if clearance is needed.\n5. Job protection: Job protection during leave applies only as provided by applicable law and Company policy.\n6. No retaliation: You will not be retaliated against for requesting leave or for raising a concern about leave (Handbook Section 22, Speaking Up). Employment remains at-will as described in Handbook Section 9, subject to applicable law.\n\nFor management use (review stage)\nEligibility note: ____________________________________________________________\nDecision detail: ____________________________________________________________\nReturn-to-work requirements: ____________________________________________________________\nApproved first day: ______________________________\nApproved return date: ______________________________\n\nEmployee signature: ______________________________  Date: ______________\n',
+        "fields": [{'key': 'employee_name', 'label': 'Employee name', 'type': 'text', 'required': True}, {'key': 'position', 'label': 'Position', 'type': 'text', 'required': True}, {'key': 'date', 'label': 'Date', 'type': 'date', 'required': True}, {'key': 'leave_type', 'label': 'Leave type', 'type': 'select', 'required': True, 'options': ['Medical (own health)', 'Family care', 'Personal', 'Other']}, {'key': 'reason_detail', 'label': 'Reason detail', 'type': 'longtext', 'required': True}, {'key': 'first_day_off', 'label': 'First day off requested', 'type': 'date', 'required': True}, {'key': 'expected_return', 'label': 'Expected return date', 'type': 'date', 'required': True}, {'key': 'intermittent', 'label': 'Leave pattern', 'type': 'select', 'required': True, 'options': ['Continuous leave', 'Intermittent / reduced schedule']}, {'key': 'certification', 'label': 'I will provide certification or other documentation if asked', 'type': 'checkbox', 'required': False}, {'key': 'contact_during_leave', 'label': 'Contact during leave', 'type': 'text', 'required': False}, {'key': 'employee_signature', 'label': 'Employee signature', 'type': 'signature', 'required': False}, {'key': 'eligibility_note', 'label': 'Eligibility note', 'type': 'longtext', 'required': False, 'stage': 'review'}, {'key': 'decision_detail', 'label': 'Decision detail', 'type': 'longtext', 'required': False, 'stage': 'review'}, {'key': 'return_to_work_requirements', 'label': 'Return-to-work requirements', 'type': 'longtext', 'required': False, 'stage': 'review'}, {'key': 'approved_first_day', 'label': 'Approved first day', 'type': 'date', 'required': False, 'stage': 'review'}, {'key': 'approved_return_date', 'label': 'Approved return date', 'type': 'date', 'required': False, 'stage': 'review'}],
+    },
+    {
+        "code": 'HR-22',
+        "title": 'Cash Handling & Register Accountability Acknowledgement',
+        "version": 1,
+        "starter": 'admin',
+        "terminal": ['acknowledged'],
+        "instructions": "Form HR-22\nCash Handling & Register Accountability Acknowledgement\n\nPop-A-Licious (FUDGETOPIA LLC)\n6290 McLeod Dr Ste 120, Las Vegas, NV 89120\n\nEmployee name: ______\nPosition: ______\nDate: ______\nManager issuing: ______\nDrawer assignment (if any): ______\n\nPurpose\nThis form records the expectations that apply when you handle cash, operate a register, or are assigned a cash drawer at Pop-A-Licious. Please read each statement, check the boxes to acknowledge them, and sign below. Ask your manager if anything is unclear before you sign.\n\nAcknowledgements\n[ ] I will use only my own login and PIN. I will not share my login or PIN with anyone, and I will not use another employee's login or PIN.\n[ ] I will count my drawer at the start and at the end of my shift as directed, and I will report any overage or shortage to my manager during the same shift.\n[ ] I will not make personal purchases from the drawer, take loans from the drawer, or leave IOUs or personal notes in place of cash.\n[ ] I will make safe drops as directed and follow the safe drop procedure recorded below, if one is stated.\n\nSafe drop procedure (manager to complete, if applicable):\n______\n______\n\nHow shortages are handled\nOverages and shortages will be investigated on the facts. A shortage by itself does not establish that any individual employee is responsible for it. Any deduction from wages related to a shortage or other amount will be made only with written authorization on Form HR-17, Wage Deduction Authorization, and only where lawful. Nothing in this form authorizes a wage deduction.\n\nReporting concerns\nIf you suspect theft, fraud, or misuse of cash or a register, report it promptly to your manager. You may also raise concerns as described in Handbook §22, Speaking Up. Retaliation for raising a concern in good faith is prohibited.\n\nDiscipline\nFailure to follow cash-handling and register procedures may result in corrective action, documented on Form HR-11, in accordance with Handbook §9. Employment remains at-will as described in Handbook §9.\n\nBy signing below, I acknowledge that I have read and understand this form, that I have had the opportunity to ask questions, and that I will follow the expectations stated above.\n\nEmployee signature: ______  Date: ______\nManager signature: ______  Date: ______\n",
+        "fields": [{'key': 'employee_name', 'label': 'Employee name', 'type': 'text', 'required': True}, {'key': 'position', 'label': 'Position', 'type': 'text', 'required': True}, {'key': 'date', 'label': 'Date', 'type': 'date', 'required': True}, {'key': 'manager_issuing', 'label': 'Manager issuing', 'type': 'text', 'required': True}, {'key': 'drawer_assignment', 'label': 'Drawer assignment', 'type': 'text', 'required': False}, {'key': 'ack_own_login', 'label': "I will use only my own login/PIN and will never share it or use another employee's login/PIN", 'type': 'checkbox', 'required': True}, {'key': 'ack_counts', 'label': 'I will count my drawer at the start and end of my shift and report any overage or shortage during the same shift', 'type': 'checkbox', 'required': True}, {'key': 'ack_no_personal', 'label': 'I will not make personal purchases, take loans, or leave IOUs from the drawer', 'type': 'checkbox', 'required': True}, {'key': 'ack_drops', 'label': 'I will make safe drops as directed and follow the stated safe drop procedure', 'type': 'checkbox', 'required': True}, {'key': 'safe_drop_procedure', 'label': 'Safe drop procedure (manager to complete)', 'type': 'longtext', 'required': False}, {'key': 'employee_signature', 'label': 'Employee signature', 'type': 'signature', 'required': False}, {'key': 'manager_signature', 'label': 'Manager signature', 'type': 'signature', 'required': False}],
+    },
+    {
+        "code": 'HR-23',
+        "title": 'Key & Alarm Code Acknowledgement',
+        "version": 1,
+        "starter": 'admin',
+        "terminal": ['acknowledged'],
+        "instructions": 'Form HR-23\nKey & Alarm Code Acknowledgement\n\nPop-A-Licious (FUDGETOPIA LLC)\n6290 McLeod Dr Ste 120, Las Vegas, NV 89120\n\nEmployee name: ______\nPosition: ______\nDate: ______\nManager issuing: ______\n\nKey issued\nKey ID / description (never the alarm code): ______\nAlarm code issued: ______ (Yes — code issued separately, not recorded here / No)\nLocations this access covers: ______\n______\n\nImportant: The actual alarm code must never be written on this form, and it must never be stored in the ERP. If an alarm code is issued to you, it will be provided to you separately. Do not record the code on this form or in any ERP field.\n\nAcknowledgements\n[ ] I will not copy any key issued to me, and I will not lend my key or share my alarm code with anyone, including other employees.\n[ ] I will report a lost, stolen, or misplaced key, or a compromised alarm code, to my manager the same day I become aware of it.\n[ ] I will return all keys issued to me when my employment ends or when my role changes so that I no longer need them. I understand that alarm codes may be changed at offboarding or when access is removed.\n\nUse of access\nKeys and alarm access are provided for authorized business purposes only, for the locations listed above. Do not use your access to enter areas or premises outside your authorized duties or schedule without manager approval.\n\nReturn record (to be completed when keys are returned)\nReturn date: ______\nCondition on return: ______\n\nFailure to follow these expectations may result in corrective action, documented on Form HR-11, in accordance with Handbook §9. Employment remains at-will as described in Handbook §9.\n\nBy signing below, I acknowledge that I have received the key and access described above, that I understand the alarm code is not recorded on this form or in the ERP, and that I will follow the expectations stated above.\n\nEmployee signature: ______  Date: ______\nManager signature: ______  Date: ______\n',
+        "fields": [{'key': 'employee_name', 'label': 'Employee name', 'type': 'text', 'required': True}, {'key': 'position', 'label': 'Position', 'type': 'text', 'required': True}, {'key': 'date', 'label': 'Date', 'type': 'date', 'required': True}, {'key': 'manager_issuing', 'label': 'Manager issuing', 'type': 'text', 'required': True}, {'key': 'key_id', 'label': 'Key ID / description (never the alarm code)', 'type': 'text', 'required': True}, {'key': 'alarm_code_issued', 'label': 'Alarm code issued', 'type': 'select', 'required': True, 'options': ['Yes — code issued separately, not recorded here', 'No']}, {'key': 'locations_access', 'label': 'Locations this access covers', 'type': 'longtext', 'required': True}, {'key': 'ack_no_copy', 'label': 'I will not copy my key, lend my key, or share my alarm code with anyone', 'type': 'checkbox', 'required': True}, {'key': 'ack_report_loss', 'label': 'I will report a lost, stolen, or misplaced key, or a compromised alarm code, to my manager the same day', 'type': 'checkbox', 'required': True}, {'key': 'ack_return', 'label': 'I will return all keys on separation or role change, and I understand alarm codes may be changed at offboarding', 'type': 'checkbox', 'required': True}, {'key': 'return_date', 'label': 'Return date', 'type': 'date', 'required': False}, {'key': 'returned_condition', 'label': 'Condition on return', 'type': 'text', 'required': False}, {'key': 'employee_signature', 'label': 'Employee signature', 'type': 'signature', 'required': False}, {'key': 'manager_signature', 'label': 'Manager signature', 'type': 'signature', 'required': False}],
+    },
+    {
+        "code": 'HR-24',
+        "title": 'Uniform & Equipment Issue Receipt',
+        "version": 1,
+        "starter": 'admin',
+        "terminal": ['acknowledged'],
+        "instructions": 'Form HR-24\nUniform & Equipment Issue Receipt\n\nPop-A-Licious (FUDGETOPIA LLC)\n6290 McLeod Dr Ste 120, Las Vegas, NV 89120\n\nEmployee name: ______\nPosition: ______\nDate: ______\nManager issuing: ______\n\nItems issued\nItem 1: ______  Quantity: ______  Condition: ______ (New / Good / Worn)\n  Expected return condition: ______\nItem 2: ______  Quantity: ______  Condition: ______ (New / Good / Worn)\n  Expected return condition: ______\nItem 3: ______  Quantity: ______  Condition: ______ (New / Good / Worn)\n  Expected return condition: ______\nItem 4: ______  Quantity: ______  Condition: ______ (New / Good / Worn)\n  Expected return condition: ______\n\nCare and use\nUniforms and equipment issued to you remain the property of Pop-A-Licious. Please keep issued items clean, in good repair, and available for your scheduled shifts. Tell your manager promptly if an issued item is lost, damaged, or no longer fits or functions, so that a replacement or repair can be arranged.\n\nAcknowledgements\n[ ] I will return all items listed above when my employment ends, and I will return any item that is replaced to me when the replacement is issued.\n[ ] I understand that any charge for an unreturned item will be made only under a signed Form HR-17, Wage Deduction Authorization, and only where lawful. Nothing in this form authorizes a wage deduction.\n\nBy signing below, I acknowledge that I have received the items listed above in the condition noted, and that I understand the return expectations stated above.\n\nEmployee signature: ______  Date: ______\nManager signature: ______  Date: ______\n',
+        "fields": [{'key': 'employee_name', 'label': 'Employee name', 'type': 'text', 'required': True}, {'key': 'position', 'label': 'Position', 'type': 'text', 'required': True}, {'key': 'date', 'label': 'Date', 'type': 'date', 'required': True}, {'key': 'manager_issuing', 'label': 'Manager issuing', 'type': 'text', 'required': True}, {'key': 'item_1_name', 'label': 'Item 1 name', 'type': 'text', 'required': True}, {'key': 'item_1_qty', 'label': 'Item 1 quantity', 'type': 'number', 'required': False}, {'key': 'item_1_condition', 'label': 'Item 1 condition', 'type': 'select', 'required': False, 'options': ['New', 'Good', 'Worn']}, {'key': 'item_1_return_condition', 'label': 'Item 1 expected return condition', 'type': 'text', 'required': False}, {'key': 'item_2_name', 'label': 'Item 2 name', 'type': 'text', 'required': False}, {'key': 'item_2_qty', 'label': 'Item 2 quantity', 'type': 'number', 'required': False}, {'key': 'item_2_condition', 'label': 'Item 2 condition', 'type': 'select', 'required': False, 'options': ['New', 'Good', 'Worn']}, {'key': 'item_2_return_condition', 'label': 'Item 2 expected return condition', 'type': 'text', 'required': False}, {'key': 'item_3_name', 'label': 'Item 3 name', 'type': 'text', 'required': False}, {'key': 'item_3_qty', 'label': 'Item 3 quantity', 'type': 'number', 'required': False}, {'key': 'item_3_condition', 'label': 'Item 3 condition', 'type': 'select', 'required': False, 'options': ['New', 'Good', 'Worn']}, {'key': 'item_3_return_condition', 'label': 'Item 3 expected return condition', 'type': 'text', 'required': False}, {'key': 'item_4_name', 'label': 'Item 4 name', 'type': 'text', 'required': False}, {'key': 'item_4_qty', 'label': 'Item 4 quantity', 'type': 'number', 'required': False}, {'key': 'item_4_condition', 'label': 'Item 4 condition', 'type': 'select', 'required': False, 'options': ['New', 'Good', 'Worn']}, {'key': 'item_4_return_condition', 'label': 'Item 4 expected return condition', 'type': 'text', 'required': False}, {'key': 'ack_return', 'label': 'I will return all issued items on separation, and return any item that is replaced', 'type': 'checkbox', 'required': True}, {'key': 'ack_charge', 'label': 'I understand charges for unreturned items will be made only under a signed Form HR-17 authorization', 'type': 'checkbox', 'required': True}, {'key': 'employee_signature', 'label': 'Employee signature', 'type': 'signature', 'required': False}, {'key': 'manager_signature', 'label': 'Manager signature', 'type': 'signature', 'required': False}],
+    },
+    {
+        "code": 'HR-25',
+        "title": 'Resignation Notice',
+        "version": 1,
+        "starter": 'staff',
+        "terminal": ['signed'],
+        "instructions": "Form HR-25\nResignation Notice\n\nPop-A-Licious (FUDGETOPIA LLC)\n6290 McLeod Dr Ste 120, Las Vegas, NV 89120\n\nEmployee name: ______\nPosition: ______\nDate of this notice: ______\nLast day of employment: ______\n\nReason for leaving (optional):\n______\n______\n\nNotice\nTwo weeks' notice is appreciated, as described in Handbook §9, but it is not required. Employment is at-will, and either you or Pop-A-Licious may end the employment relationship at any time, with or without notice, as described in Handbook §9. Please continue to follow the attendance and call-in procedures in Handbook §3 for any scheduled shifts through your last day.\n\nForwarding address\nPlease provide a forwarding address so that any final documents can be sent to you:\n______\n______\n\nFinal pay\nFinal pay will be provided as Nevada law requires. Please select how you would like to receive your final pay:\n[ ] Direct deposit on file\n[ ] Paper check pickup\n[ ] Mail to forwarding address\n\nBenefits\nManagement will provide information about when any benefits end and about any options that may be available to you after your last day.\n\nCompany property\n[ ] I will return all company property in my possession, including keys, uniform items, and equipment, by my last day of employment.\n\nReferences\nUnless you authorize otherwise in writing, Pop-A-Licious will confirm only your dates of employment and job title in response to reference inquiries.\n\nThank you for your work at Pop-A-Licious. If you have questions about your last day, final pay, or benefits, please ask your manager.\n\nEmployee signature: ______  Date: ______\n",
+        "fields": [{'key': 'employee_name', 'label': 'Employee name', 'type': 'text', 'required': True}, {'key': 'position', 'label': 'Position', 'type': 'text', 'required': True}, {'key': 'date', 'label': 'Date', 'type': 'date', 'required': True}, {'key': 'last_day', 'label': 'Last day of employment', 'type': 'date', 'required': True}, {'key': 'reason', 'label': 'Reason for leaving (optional)', 'type': 'longtext', 'required': False}, {'key': 'forwarding_address', 'label': 'Forwarding address', 'type': 'longtext', 'required': True}, {'key': 'final_pay_delivery', 'label': 'Final pay delivery', 'type': 'select', 'required': True, 'options': ['Direct deposit on file', 'Paper check pickup', 'Mail to forwarding address']}, {'key': 'ack_property', 'label': 'I will return keys, uniform, and equipment by my last day', 'type': 'checkbox', 'required': True}, {'key': 'employee_signature', 'label': 'Employee signature', 'type': 'signature', 'required': False}],
+    },
+    {
+        "code": 'HR-26',
+        "title": 'Termination Letter',
+        "version": 1,
+        "starter": 'admin',
+        "terminal": ['complete'],
+        "instructions": 'Form HR-26\nTermination Letter\n\nPop-A-Licious (FUDGETOPIA LLC)\n6290 McLeod Dr Ste 120, Las Vegas, NV 89120\n\nEmployee name: ______\nPosition: ______\nDate: ______\nManager issuing: ______\nLast day of employment: ______\n\nDear ______,\n\nThis letter confirms that your employment with Pop-A-Licious (FUDGETOPIA LLC) will end on the last day stated above. Employment at Pop-A-Licious is at-will, as described in Handbook §9, meaning that either you or the company may end the employment relationship at any time, with or without cause or notice, subject to applicable law.\n\nReason\nReason category: ______ (Performance / Conduct / policy violation / Attendance / Position elimination / Other)\nReason detail:\n______\n______\n\nFinal pay\nFinal pay will be provided as Nevada law requires.\nFinal pay timing (as management states it): ______\nFinal pay method: ______ (Direct deposit on file / Paper check pickup / Mail to address on file)\n\nCompany property\nPlease return the following company property as directed below:\n______\n______\n\nBenefits\nBenefits end information (if applicable):\n______\n______\n\nUnemployment insurance\nYou may apply for unemployment insurance benefits through the state. The state, not Pop-A-Licious, decides whether benefits are payable.\n\nEmployee response (optional)\nYou may record a response below. Providing a response is optional.\n______\n______\n\nAcknowledgement of receipt\nYour signature below confirms only that you received this letter and that it was discussed with you. It does not mean that you agree with its contents.\n\n[ ] Employee declined to sign.\nWitness initials (if the employee declined to sign): ______\n\nEmployee signature: ______  Date: ______\nManager signature: ______  Date: ______\n',
+        "fields": [{'key': 'employee_name', 'label': 'Employee name', 'type': 'text', 'required': True}, {'key': 'position', 'label': 'Position', 'type': 'text', 'required': True}, {'key': 'date', 'label': 'Date', 'type': 'date', 'required': True}, {'key': 'manager_issuing', 'label': 'Manager issuing', 'type': 'text', 'required': True}, {'key': 'last_day', 'label': 'Last day of employment', 'type': 'date', 'required': True}, {'key': 'reason_category', 'label': 'Reason category', 'type': 'select', 'required': True, 'options': ['Performance', 'Conduct / policy violation', 'Attendance', 'Position elimination', 'Other']}, {'key': 'reason_detail', 'label': 'Reason detail', 'type': 'longtext', 'required': True}, {'key': 'final_pay_timing', 'label': 'Final pay timing (as management states it)', 'type': 'text', 'required': True}, {'key': 'final_pay_method', 'label': 'Final pay method', 'type': 'select', 'required': True, 'options': ['Direct deposit on file', 'Paper check pickup', 'Mail to address on file']}, {'key': 'property_return', 'label': 'Company property to return', 'type': 'longtext', 'required': True}, {'key': 'benefits_end_info', 'label': 'Benefits end information', 'type': 'longtext', 'required': False}, {'key': 'employee_response', 'label': 'Employee response (optional)', 'type': 'longtext', 'required': False}, {'key': 'declined_to_sign', 'label': 'Employee declined to sign', 'type': 'checkbox', 'required': False}, {'key': 'witness_initials', 'label': 'Witness initials', 'type': 'text', 'required': False}, {'key': 'employee_signature', 'label': 'Employee signature', 'type': 'signature', 'required': False}, {'key': 'manager_signature', 'label': 'Manager signature', 'type': 'signature', 'required': False}],
+    },
+    {
+        "code": 'HR-27',
+        "title": 'Nevada Employee Injury Notice (C-1 information)',
+        "version": 1,
+        "starter": 'staff',
+        "terminal": ['reviewed'],
+        "instructions": "Form HR-27\nNevada Employee Injury Notice (C-1 information)\n\nPop-A-Licious (legal entity FUDGETOPIA LLC)\n6290 McLeod Dr Ste 120, Las Vegas, NV 89120\n\nPurpose: This form records the information Nevada's employee injury notice (C-1) asks for when an employee is injured at work. This ERP form records the notice for company records and does NOT replace the official state form or process. The employee must be given the official state form, and the official form and process must still be followed.\n\nGet medical care first. If you need urgent care, get it right away and complete this form as soon as you reasonably can afterward. Tell your supervisor about the injury as soon as possible.\n\nTiming: Nevada's employee injury notice has a 7-day filing window from the date of injury. Complete this form promptly so the official form can be provided and filed within that window. If you are unsure about timing, ask your supervisor or management right away.\n\nComplete every required field as accurately as you can. Describe what happened in your own words. Do not include a diagnosis; describe the body part affected and the care you received or plan to receive. If a related HR-10 incident report was completed, note its ID if you know it.\n\nReporting an injury will not be held against you. Retaliation for reporting an injury or for speaking up about safety is prohibited, consistent with Handbook Section 22 (Speaking Up). If you believe you have been treated unfairly for reporting, raise it through the channels described in that section.\n\nEmployee name: ______________________________\nPosition: ______________________________\nDate of this notice: ______________________________\nDate of injury: ______________________________\nTime of injury: ______________________________\nLocation where the injury happened: ______________________________\nBody part affected: ______________________________\nHow it happened: ____________________________________________________________\n______________________________________________________________________________\nWitnesses (names, if any): ____________________________________________________\nMedical care received / where (or care planned): ______________________________\n______________________________________________________________________________\nWork missed because of the injury (if any): __________________________________\nLinked HR-10 incident report ID (if any): ______________________________\n\nBy signing, I confirm that the information above is true and complete to the best of my knowledge, and I understand that this form does not replace the official state form or process.\n\nEmployee signature: ______________________________  Date: ____________________\nSupervisor signature: ______________________________  Date: ____________________\n",
+        "fields": [{'key': 'employee_name', 'label': 'Employee name', 'type': 'text', 'required': True}, {'key': 'position', 'label': 'Position', 'type': 'text', 'required': True}, {'key': 'date', 'label': 'Date of this notice', 'type': 'date', 'required': True}, {'key': 'injury_date', 'label': 'Date of injury', 'type': 'date', 'required': True}, {'key': 'injury_time', 'label': 'Time of injury', 'type': 'time', 'required': True}, {'key': 'location', 'label': 'Location where the injury happened', 'type': 'text', 'required': True}, {'key': 'body_part', 'label': 'Body part affected', 'type': 'text', 'required': True}, {'key': 'how_it_happened', 'label': 'How it happened', 'type': 'longtext', 'required': True}, {'key': 'witnesses', 'label': 'Witnesses (names, if any)', 'type': 'longtext', 'required': False}, {'key': 'medical_care', 'label': 'Medical care received / where (or care planned)', 'type': 'longtext', 'required': True}, {'key': 'missed_work', 'label': 'Work missed because of the injury (if any)', 'type': 'text', 'required': False}, {'key': 'linked_hr10_id', 'label': 'Linked HR-10 incident report ID (if any)', 'type': 'number', 'required': False}, {'key': 'employee_signature', 'label': 'Employee signature', 'type': 'signature', 'required': False}, {'key': 'supervisor_signature', 'label': 'Supervisor signature', 'type': 'signature', 'required': False}],
+    },
+    {
+        "code": 'HR-28',
+        "title": 'Photo & Social Media Release',
+        "version": 1,
+        "starter": 'staff',
+        "terminal": ['signed'],
+        "instructions": 'Form HR-28\nPhoto & Social Media Release\n\nPop-A-Licious (legal entity FUDGETOPIA LLC)\n6290 McLeod Dr Ste 120, Las Vegas, NV 89120\n\nPurpose: This form records whether you allow Pop-A-Licious to use photos, video, or recordings of you taken at work or at company events, and where that material may be used. This form is for adults only; it does not cover minors.\n\nCheck each use you allow. Only the uses you check are authorized by this release. You may note any restrictions below, and the company will follow the restrictions you state.\n\nNo pay or royalties will be paid for use of your image under this release. Signing is voluntary. Declining to sign, checking fewer uses, or adding restrictions will have no effect on your employment.\n\nYou may revoke this release in writing at any time. Revocation stops future use. Material already published before revocation will be handled reasonably; the company cannot always retrieve copies that others have already shared or printed.\n\nEmployee name: ______________________________\nPosition: ______________________________\nDate: ______________________________\n\nI allow use of my image for the following (check all that apply):\n[ ] Internal communications\n[ ] Company website\n[ ] Social media (e.g. Instagram)\n[ ] Advertising / promotions\n\n[ ] I understand that no pay or royalties will be paid for use of my image under this release.\n[ ] I understand that I may revoke this release in writing; revocation stops future use, and already-published material will be handled reasonably.\n[ ] I understand that signing is voluntary and declining has no employment consequence.\n\nRestrictions (if any): ________________________________________________________\n______________________________________________________________________________\n\nEmployee signature: ______________________________  Date: ____________________\n',
+        "fields": [{'key': 'employee_name', 'label': 'Employee name', 'type': 'text', 'required': True}, {'key': 'position', 'label': 'Position', 'type': 'text', 'required': True}, {'key': 'date', 'label': 'Date', 'type': 'date', 'required': True}, {'key': 'scope', 'label': 'I allow use of my image for the following (check all that apply)', 'type': 'checkbox_group', 'required': True, 'options': ['Internal communications', 'Company website', 'Social media (e.g. Instagram)', 'Advertising / promotions']}, {'key': 'ack_no_pay', 'label': 'I understand that no pay or royalties will be paid for use of my image under this release', 'type': 'checkbox', 'required': True}, {'key': 'ack_revoke', 'label': 'I understand that I may revoke this release in writing; revocation stops future use, and already-published material will be handled reasonably', 'type': 'checkbox', 'required': True}, {'key': 'ack_voluntary', 'label': 'I understand that signing is voluntary and declining has no employment consequence', 'type': 'checkbox', 'required': True}, {'key': 'restrictions', 'label': 'Restrictions (if any)', 'type': 'longtext', 'required': False}, {'key': 'employee_signature', 'label': 'Employee signature', 'type': 'signature', 'required': False}],
+    },
+    {
+        "code": 'HR-29',
+        "title": 'Electronic Pay Stub Consent',
+        "version": 1,
+        "starter": 'staff',
+        "terminal": ['signed'],
+        "instructions": 'Form HR-29\nElectronic Pay Stub Consent\n\nPop-A-Licious (legal entity FUDGETOPIA LLC)\n6290 McLeod Dr Ste 120, Las Vegas, NV 89120\n\nPurpose: This form records your choice about how you receive your pay stubs. The default is paper pay stubs until you consent to electronic-only delivery.\n\nIf you consent, your pay stubs will be delivered electronically through My HR instead of on paper. Whether you consent or not, your pay stubs remain viewable and printable in My HR at any time, and a paper copy is available on request.\n\nYou may revoke consent at any time by submitting a new HR-29 choosing paper stubs, or by using the toggle in My HR. Revoking returns you to paper stubs going forward.\n\nKeep your My HR login private and do not share your password. Tell payroll right away if you lose access to My HR or to the email address you list below, so your access can be restored and your stubs remain available to you.\n\nEmployee name: ______________________________\nPosition: ______________________________\nDate: ______________________________\n\nMy choice (check one):\n[ ] I consent to electronic-only pay stubs (paperless)\n[ ] I revoke consent - return me to paper stubs\n\nEmail for notices (optional): ______________________________\n\n[ ] I understand that I can view and print my pay stubs at any time in My HR.\n[ ] I understand that a paper copy of my pay stub is available on request.\n[ ] I understand that I can revoke consent at any time with a new HR-29 or the My HR toggle.\n\nEmployee signature: ______________________________  Date: ____________________\n',
+        "fields": [{'key': 'employee_name', 'label': 'Employee name', 'type': 'text', 'required': True}, {'key': 'position', 'label': 'Position', 'type': 'text', 'required': True}, {'key': 'date', 'label': 'Date', 'type': 'date', 'required': True}, {'key': 'choice', 'label': 'My choice', 'type': 'select', 'required': True, 'options': ['I consent to electronic-only pay stubs (paperless)', 'I revoke consent — return me to paper stubs']}, {'key': 'email_for_notices', 'label': 'Email for notices (optional)', 'type': 'text', 'required': False}, {'key': 'ack_access', 'label': 'I understand that I can view and print my pay stubs at any time in My HR', 'type': 'checkbox', 'required': True}, {'key': 'ack_paper_copy', 'label': 'I understand that a paper copy of my pay stub is available on request', 'type': 'checkbox', 'required': True}, {'key': 'ack_revoke_method', 'label': 'I understand that I can revoke consent at any time with a new HR-29 or the My HR toggle', 'type': 'checkbox', 'required': True}, {'key': 'employee_signature', 'label': 'Employee signature', 'type': 'signature', 'required': False}],
+    },
+    {
+        "code": 'HR-30',
+        "title": 'Paycard Enrollment Acknowledgement',
+        "version": 1,
+        "starter": 'admin',
+        "terminal": ['acknowledged'],
+        "instructions": "Form HR-30\nPaycard Enrollment Acknowledgement\n\nPop-A-Licious (legal entity FUDGETOPIA LLC)\n6290 McLeod Dr Ste 120, Las Vegas, NV 89120\n\nPurpose: This form records that an employee was issued a paycard for receiving pay, that other payment methods were offered, and that the employee received and reviewed the provider's fee schedule.\n\nUsing a paycard is voluntary. Other payment methods, such as direct deposit or a paper check, were offered as alternatives. The employee may switch to another payment method by telling management or payroll.\n\nOnly the last 4 digits of the card are recorded on this form. The full card number is never stored on this form or in the ERP, and it should never be written down here.\n\nFees, if any, are set by the card provider and are stated in the provider's fee schedule. Management records below where the current fee schedule is attached or filed; no fee amounts are stated on this form. The employee should review that schedule and ask management about anything unclear before using the card.\n\nIf the card is lost or stolen, the employee should report it to the card provider right away and also tell their manager.\n\nEmployee name: ______________________________\nPosition: ______________________________\nDate: ______________________________\nManager issuing the card: ______________________________\nPaycard program name: ______________________________\nCard last 4 digits only (never the full number): ______________________________\nProvider fee schedule reference (where the current fee schedule is attached/filed):\n______________________________________________________________________________\n______________________________________________________________________________\n\n[ ] Other payment methods, such as direct deposit or a paper check, were offered to me.\n[ ] I received and reviewed the provider fee schedule.\n\nEmployee signature: ______________________________  Date: ____________________\nManager signature: ______________________________  Date: ____________________\n",
+        "fields": [{'key': 'employee_name', 'label': 'Employee name', 'type': 'text', 'required': True}, {'key': 'position', 'label': 'Position', 'type': 'text', 'required': True}, {'key': 'date', 'label': 'Date', 'type': 'date', 'required': True}, {'key': 'manager_issuing', 'label': 'Manager issuing the card', 'type': 'text', 'required': True}, {'key': 'program_name', 'label': 'Paycard program name', 'type': 'text', 'required': True}, {'key': 'card_last4', 'label': 'Card last 4 digits only (never the full number)', 'type': 'text', 'required': True}, {'key': 'fee_schedule_reference', 'label': 'Provider fee schedule reference (admin: where the current fee schedule is attached/filed — do not invent fees)', 'type': 'longtext', 'required': True}, {'key': 'ack_alternatives', 'label': 'Other payment methods, such as direct deposit or a paper check, were offered to me', 'type': 'checkbox', 'required': True}, {'key': 'ack_fees', 'label': 'I received and reviewed the provider fee schedule', 'type': 'checkbox', 'required': True}, {'key': 'employee_signature', 'label': 'Employee signature', 'type': 'signature', 'required': False}, {'key': 'manager_signature', 'label': 'Manager signature', 'type': 'signature', 'required': False}],
+    },
+    {
+        "code": 'HR-31',
+        "title": 'Earned Wage Access Acknowledgement',
+        "version": 1,
+        "starter": 'staff',
+        "terminal": ['signed'],
+        "instructions": 'Form HR-31\nEarned Wage Access Acknowledgement\n\nPop-A-Licious (legal entity FUDGETOPIA LLC)\n6290 McLeod Dr Ste 120, Las Vegas, NV 89120\n\nPurpose: This form records your acknowledgement of the earned wage access program, which lets participating employees access wages they have already earned before the regular payday, under the program terms given to you by management.\n\nOnly earned wages may be accessed. Any advance you take will be repaid by payroll deduction from your next paycheck, and by signing this form you authorize that repayment deduction for advances you take under the program.\n\nProgram limits and any fees are as shown in the program terms given to you by management. No limits or fee amounts are stated on this form; management may record a reference to those terms below. Read the program terms before taking an advance, and ask management about anything unclear.\n\nParticipation is voluntary. You may stop participating at any time; stopping does not cancel repayment of advances already taken, which will still be deducted as described above. Choosing not to participate, or stopping participation, will not be held against you, consistent with Handbook Section 22 (Speaking Up) and its anti-retaliation protection. Questions about the program go to management.\n\nEmployee name: ______________________________\nPosition: ______________________________\nDate: ______________________________\n\n[ ] I understand that advances are repaid by payroll deduction from my next paycheck, and I authorize that deduction for advances I take.\n[ ] I understand that program limits and fees are as shown in the program terms given to me by management.\n[ ] I understand that participation is voluntary, I may stop participating at any time, and stopping does not cancel repayment of advances already taken.\n\nProgram terms reference (limits/fees as provided by management):\n______________________________________________________________________________\n______________________________________________________________________________\n\nEmployee signature: ______________________________  Date: ____________________\n',
+        "fields": [{'key': 'employee_name', 'label': 'Employee name', 'type': 'text', 'required': True}, {'key': 'position', 'label': 'Position', 'type': 'text', 'required': True}, {'key': 'date', 'label': 'Date', 'type': 'date', 'required': True}, {'key': 'ack_repayment', 'label': 'I understand that advances are repaid by payroll deduction from my next paycheck, and I authorize that deduction for advances I take', 'type': 'checkbox', 'required': True}, {'key': 'ack_limits', 'label': 'I understand that program limits and fees are as shown in the program terms given to me by management', 'type': 'checkbox', 'required': True}, {'key': 'program_terms_reference', 'label': 'Program terms reference (limits/fees as provided by management)', 'type': 'longtext', 'required': False}, {'key': 'ack_voluntary', 'label': 'I understand that participation is voluntary, I may stop participating at any time, and stopping does not cancel repayment of advances already taken', 'type': 'checkbox', 'required': True}, {'key': 'employee_signature', 'label': 'Employee signature', 'type': 'signature', 'required': False}],
     },
 ]
 
@@ -49014,13 +49156,19 @@ HR_FORM_STATUSES = ("draft", "submitted", "in_review", "sent",
                     "declined", "acknowledged", "decided")
 # Forms a staff member may start themselves (admin may start any).
 HR_FORM_STAFF_STARTABLE = ("HR-04", "HR-05", "HR-06", "HR-07",
-                           "HR-09", "HR-10")
+                           "HR-09", "HR-10", "HR-18", "HR-19",
+                           "HR-20", "HR-21", "HR-25", "HR-27",
+                           "HR-28", "HR-29", "HR-31")
 # Form codes where the person filling it in is an employee of ours
 # (staff-only forms + HR-08/HR-11/HR-12 admin forms). HR-02 is the
 # only form whose subject is a candidate, not an employee.
 HR_FORM_EMPLOYEE_FORMS = ("HR-03", "HR-04", "HR-05", "HR-06", "HR-07",
                           "HR-08", "HR-09", "HR-10", "HR-11", "HR-12",
-                          "HR-13", "HR-14", "HR-15", "HR-16")
+                          "HR-13", "HR-14", "HR-15", "HR-16",
+                          "HR-17", "HR-18", "HR-19", "HR-20",
+                          "HR-21", "HR-22", "HR-23", "HR-24",
+                          "HR-25", "HR-26", "HR-27", "HR-28",
+                          "HR-29", "HR-30", "HR-31")
 # Department values that mark a role as food-handling by default
 # (user decision 6): Production, Event, Store.
 HR_FORM_FOOD_HANDLING_DEPARTMENTS = ("production", "event", "store")
@@ -49033,6 +49181,14 @@ _HR_FORM_SUBMIT_NEXT = {
     "HR-09": "in_review", "HR-10": "in_review", "HR-11": "in_review",
     "HR-12": "in_review", "HR-13": "in_review", "HR-14": "in_review",
     "HR-15": "in_review", "HR-16": "in_review",
+    "HR-17": "in_review", "HR-18": "signed",
+    "HR-19": "in_review", "HR-20": "in_review",
+    "HR-21": "in_review", "HR-22": "in_review",
+    "HR-23": "in_review", "HR-24": "in_review",
+    "HR-25": "signed", "HR-26": "in_review",
+    "HR-27": "in_review", "HR-28": "signed",
+    "HR-29": "signed", "HR-30": "in_review",
+    "HR-31": "signed",
 }
 # Roles that may sign a form at submit time, by form code.
 # ("employee" = the staff member the form is about; "manager" =
@@ -49044,6 +49200,14 @@ _HR_FORM_SUBMIT_SIGNERS = {
     "HR-10": ("employee",), "HR-11": ("manager",),
     "HR-12": ("manager",), "HR-14": ("manager",),
     "HR-15": ("manager",), "HR-16": ("interviewer",),
+    "HR-17": ("manager",), "HR-18": ("employee",),
+    "HR-19": ("employee",), "HR-20": ("employee",),
+    "HR-21": ("employee",), "HR-22": ("manager",),
+    "HR-23": ("manager",), "HR-24": ("manager",),
+    "HR-25": ("employee",), "HR-26": ("manager",),
+    "HR-27": ("employee",), "HR-28": ("employee",),
+    "HR-29": ("employee",), "HR-30": ("manager",),
+    "HR-31": ("employee",),
 }
 # Roles the /sign endpoint accepts, by form code.
 _HR_FORM_SIGN_ROLES = {
@@ -49055,6 +49219,16 @@ _HR_FORM_SIGN_ROLES = {
     "HR-13": ("employee",), "HR-14": ("employee", "manager"),
     "HR-15": ("employee", "manager"),
     "HR-16": ("employee", "interviewer"),
+    "HR-17": ("employee", "manager"),
+    "HR-19": ("employee", "manager"),
+    "HR-20": ("employee", "manager"),
+    "HR-21": ("employee", "manager"),
+    "HR-22": ("employee", "manager"),
+    "HR-23": ("employee", "manager"),
+    "HR-24": ("employee", "manager"),
+    "HR-26": ("employee", "manager"),
+    "HR-27": ("employee", "supervisor"),
+    "HR-30": ("employee", "manager"),
 }
 # Roles that may be recorded by paper-sign, by form code (the
 # person signed on paper; an admin records the fact). The
@@ -49067,7 +49241,14 @@ _HR_FORM_PAPER_SIGN_ROLES = {
     "HR-10": ("employee",), "HR-11": ("employee",),
     "HR-12": ("employee",), "HR-13": ("employee",),
     "HR-14": ("employee",), "HR-15": ("employee",),
-    "HR-16": ("employee",),
+    "HR-16": ("employee",), "HR-17": ("employee",),
+    "HR-18": ("employee",), "HR-19": ("employee",),
+    "HR-20": ("employee",), "HR-21": ("employee",),
+    "HR-22": ("employee",), "HR-23": ("employee",),
+    "HR-24": ("employee",), "HR-25": ("employee",),
+    "HR-26": ("employee",), "HR-27": ("employee",),
+    "HR-28": ("employee",), "HR-29": ("employee",),
+    "HR-30": ("employee",), "HR-31": ("employee",),
 }
 # The full text of each signature. The typed name is the employee
 # or manager typing their own name; the admin never types a name
@@ -49093,6 +49274,38 @@ _HR_FORM_SIGNATURE_TEXTS = {
     "HR-15": ("Employee signature means: I have discussed this"
               " performance improvement plan with my manager. It"
               " does not mean I agree with it."),
+    "HR-17": ("By signing, I authorize the itemized deductions"
+              " on this form, within the caps shown. I may revoke"
+              " this authorization in writing for future"
+              " deductions."),
+    "HR-18": ("By signing, I acknowledge the meal and rest"
+              " break practice on this form and that I will report"
+              " any missed or interrupted break to my manager."),
+    "HR-22": ("By signing, I acknowledge the cash handling and"
+              " register accountability rules on this form."),
+    "HR-23": ("By signing, I acknowledge receipt of the key"
+              " listed and the key and alarm code rules on this"
+              " form. The alarm code itself is never recorded"
+              " here."),
+    "HR-24": ("By signing, I acknowledge receipt of the items"
+              " listed and that I will return them as this form"
+              " states."),
+    "HR-26": ("Employee signature means: I received and"
+              " discussed this termination letter with my manager."
+              " It does not mean I agree with the decision."),
+    "HR-28": ("By signing, I give the photo and social media"
+              " release described on this form, for the uses I"
+              " checked. I may revoke it in writing."),
+    "HR-29": ("By signing, I make the electronic pay stub"
+              " choice marked on this form. I can view and print"
+              " my stubs in My HR either way, and a paper copy is"
+              " available on request."),
+    "HR-30": ("By signing, I acknowledge paycard enrollment as"
+              " described on this form and that other payment"
+              " methods were offered to me."),
+    "HR-31": ("By signing, I acknowledge the earned wage access"
+              " terms on this form, including repayment of"
+              " advances by payroll deduction."),
 }
 _HR_FORM_DATA_MAX = 5000
 
@@ -49520,6 +49733,37 @@ def _hr_form_cross_check(form_code, clean):
             if not goal and (measure or due):
                 return ("Goal %d is required when a measure or due"
                         " date is given" % n)
+    if form_code == "HR-17":
+        for key in ("per_paycheck_cap_cents", "total_cap_cents"):
+            v = clean.get(key)
+            if v is not None and v <= 0:
+                return "Deduction caps must be greater than zero"
+    if form_code == "HR-21":
+        first = _hr_form_valid_date(clean.get("first_day_off") or "")
+        ret = _hr_form_valid_date(clean.get("expected_return") or "")
+        if first and ret and ret < first:
+            return "Expected return cannot be before the first day off"
+    if form_code == "HR-24":
+        for n in (1, 2, 3, 4):
+            name = (clean.get("item_%d_name" % n) or "").strip()
+            qty = clean.get("item_%d_qty" % n)
+            if qty is not None and qty <= 0:
+                return "Item %d quantity must be greater than zero" % n
+            if qty and not name:
+                return "Item %d needs a name" % n
+    if form_code == "HR-27":
+        injury = _hr_form_valid_date(clean.get("injury_date") or "")
+        if injury and injury > date.today():
+            return "Injury date cannot be in the future"
+    if form_code == "HR-29":
+        email = clean.get("email_for_notices") or ""
+        if email and not EMAIL_RE.match(email):
+            return "Email for notices is not a valid email address"
+    if form_code == "HR-30":
+        last4 = clean.get("card_last4") or ""
+        if not (isinstance(last4, str) and len(last4) == 4
+                and last4.isdigit()):
+            return "Card last 4 must be exactly 4 digits"
     if form_code == "HR-16":
         # The answer fields are required only while the interview
         # is happening (HR-09 reason pattern): a declined interview
@@ -49746,6 +49990,18 @@ def _hr_form_next_action(sub):
             return "Needs employee signature, then review"
         if code == "HR-16":
             return "Needs interview"
+        if code in ("HR-17", "HR-22", "HR-23", "HR-24", "HR-30"):
+            return "Needs employee acknowledgement"
+        if code == "HR-19":
+            return "Needs accommodation review"
+        if code == "HR-20":
+            return "Needs investigation"
+        if code == "HR-21":
+            return "Needs leave decision"
+        if code == "HR-26":
+            return "Needs employee acknowledgement"
+        if code == "HR-27":
+            return "Needs supervisor review"
         return "Needs review"
     if status in ("approved", "approved_with_changes", "denied",
                   "countersigned", "signed", "verified", "reviewed",
@@ -50009,6 +50265,19 @@ def _hr_form_maybe_complete(conn, sub, actor):
                 (_hr_form_has_signature(conn, sub["id"], "employee")
                  or _hr_form_declined_interview(conn, sub["id"])):
             new_status = "complete"
+    elif code in ("HR-17", "HR-22", "HR-23", "HR-24", "HR-30") \
+            and status == "in_review":
+        if _hr_form_has_signature(conn, sub["id"], "manager") and \
+                _hr_form_has_signature(conn, sub["id"], "employee"):
+            new_status = "acknowledged"
+    elif code == "HR-26" and status == "in_review":
+        if _hr_form_has_signature(conn, sub["id"], "manager") and \
+                (_hr_form_has_signature(conn, sub["id"], "employee")
+                 or _hr_form_has_signature(conn, sub["id"], "witness")):
+            new_status = "complete"
+    elif code == "HR-27" and status == "in_review":
+        if _hr_form_has_signature(conn, sub["id"], "supervisor"):
+            new_status = "reviewed"
     elif code == "HR-02" and status == "candidate_signed":
         if _hr_form_has_signature(conn, sub["id"], "company"):
             new_status = "countersigned"
@@ -50046,6 +50315,85 @@ def _hr_form_create_version(conn, submission_id, data, note,
         (submission_id, version, _hr_form_json_dumps(data), note,
          created_by, _now_iso()))
     return version
+
+
+
+# ---- Paperless pay stubs (HR-29, SOP 12.89) ----
+# Default delivery is paper. A signed HR-29 consent sets
+# electronic; a signed HR-29 revocation (or the My HR toggle)
+# returns to paper. Switching TO electronic from My HR requires
+# a signed consent HR-29 on file -- the toggle alone is not the
+# consent record. Stubs stay viewable/printable in My HR either
+# way; a paper copy is available on request. Every change is
+# audited. No stub-available email is sent (deliberate: the stub
+# is in My HR on payday; email adds a failure mode for no gain).
+
+def _hr_stub_delivery(conn, employee_id):
+    row = conn.execute(
+        "SELECT * FROM erp_stub_delivery_prefs WHERE employee_id = ?",
+        (employee_id,)).fetchone()
+    if not row:
+        return {"delivery": "paper", "source_form_id": None,
+                "updated_by": "", "updated_at": ""}
+    return {"delivery": row["delivery"],
+            "source_form_id": row["source_form_id"],
+            "updated_by": row["updated_by"] or "",
+            "updated_at": row["updated_at"] or ""}
+
+
+def _hr_set_stub_delivery(conn, employee_id, delivery, actor,
+                          source_form_id=None, via=""):
+    now = _now_iso()
+    conn.execute(
+        "INSERT INTO erp_stub_delivery_prefs (employee_id, delivery,"
+        " source_form_id, updated_by, updated_at) VALUES (?, ?, ?, ?, ?)"
+        " ON CONFLICT(employee_id) DO UPDATE SET"
+        " delivery = excluded.delivery,"
+        " source_form_id = excluded.source_form_id,"
+        " updated_by = excluded.updated_by,"
+        " updated_at = excluded.updated_at",
+        (employee_id, delivery, source_form_id, actor, now))
+    _erp_staff_audit(
+        conn, actor, "hr.stub_delivery_changed", "hr_employee",
+        employee_id,
+        "pay stub delivery set to %s%s" % (
+            delivery, (" via " + via) if via else ""))
+
+
+def _hr_apply_stub_consent(conn, sub, actor):
+    """HR-29 submitted+signed: apply the marked choice. Idempotent
+    per form: re-applying the same form changes nothing."""
+    if not sub["employee_id"]:
+        return
+    current = _hr_stub_delivery(conn, sub["employee_id"])
+    if current["source_form_id"] == sub["id"]:
+        return
+    plain = _hr_form_json_loads(sub["data_json"])
+    choice = plain.get("choice") or ""
+    if choice.startswith("I consent"):
+        delivery = "electronic"
+    elif choice.startswith("I revoke"):
+        delivery = "paper"
+    else:
+        return
+    _hr_set_stub_delivery(conn, sub["employee_id"], delivery, actor,
+                          source_form_id=sub["id"], via="HR-29")
+
+
+def _hr_has_stub_consent(conn, employee_id):
+    rows = conn.execute(
+        "SELECT data_json FROM erp_hr_form_submissions"
+        " WHERE form_code = 'HR-29' AND employee_id = ?"
+        " AND status = 'signed' ORDER BY id DESC",
+        (employee_id,)).fetchall()
+    for r in rows:
+        choice = (_hr_form_json_loads(r["data_json"])
+                  .get("choice") or "")
+        if choice.startswith("I consent"):
+            return True
+        if choice.startswith("I revoke"):
+            return False
+    return False
 
 
 # ---- HR Forms endpoints (admin) ----
@@ -50381,6 +50729,8 @@ def _hr_form_do_submit(conn, sub, actor, body, member,
     # are already terminal via SUBMIT_NEXT, and every other form
     # needs a second signature that cannot exist yet.
     _hr_form_maybe_complete(conn, sub, actor)
+    if code == "HR-29":
+        _hr_apply_stub_consent(conn, sub, actor)
     conn.commit()
     sub = _hr_form_get_submission(conn, sub["id"])
     return _hr_form_detail_payload(conn, sub, viewer), None
@@ -50808,12 +51158,12 @@ def hr_forms_decline_sign(submission_id):
     if _hr_form_hidden_from_admin(sub):
         conn.close()
         return jsonify(error="form not found"), 404
-    if sub["form_code"] not in ("HR-11", "HR-15"):
+    if sub["form_code"] not in ("HR-11", "HR-15", "HR-26"):
         conn.close()
         return jsonify(
-            error="only a disciplinary form or a performance"
-                  " improvement plan records a declined"
-                  " signature"), 400
+            error="only a disciplinary form, a performance"
+                  " improvement plan, or a termination letter"
+                  " records a declined signature"), 400
     if sub["status"] != "in_review":
         conn.close()
         return jsonify(
@@ -50873,11 +51223,12 @@ def hr_forms_decide(submission_id):
         conn.close()
         return jsonify(error="form not found"), 404
     code = sub["form_code"]
-    if code not in ("HR-09", "HR-15"):
+    if code not in ("HR-09", "HR-15", "HR-19", "HR-20", "HR-21"):
         conn.close()
-        return jsonify(error="only a time-off request or a"
-                             " performance improvement plan is decided"
-                             " here"), 400
+        return jsonify(error="only a time-off request, a performance"
+                             " improvement plan, an accommodation"
+                             " request, a complaint, or a leave"
+                             " request is decided here"), 400
     if sub["status"] != "in_review":
         conn.close()
         return jsonify(
@@ -50886,6 +51237,7 @@ def hr_forms_decide(submission_id):
     notes = ""
     extended_to = None
     next_step = ""
+    review_fields = {}
     if code == "HR-09":
         if decision not in ("approved", "approved_with_changes",
                             "denied"):
@@ -50902,6 +51254,56 @@ def hr_forms_decide(submission_id):
             conn.close()
             return jsonify(error="notes must be 5000 characters or"
                                  " fewer"), 400
+    elif code in ("HR-19", "HR-20", "HR-21"):
+        allowed = {
+            "HR-19": ("granted", "granted_with_alternative",
+                      "denied"),
+            "HR-20": ("substantiated", "not_substantiated",
+                      "inconclusive"),
+            "HR-21": ("approved", "approved_with_changes",
+                      "denied"),
+        }[code]
+        if decision not in allowed:
+            conn.close()
+            return jsonify(
+                error="decision must be one of: %s"
+                      % ", ".join(allowed)), 400
+        notes = (body.get("notes") or "").strip()
+        if len(notes) > 5000:
+            conn.close()
+            return jsonify(error="notes must be 5000 characters or"
+                                 " fewer"), 400
+        # Admin review fields (stage 'review' in the def) land on
+        # the live form, HR-15 outcome pattern. Only declared
+        # review keys are accepted; dates must be dates.
+        spec = {f["key"]: f for f in _hr_form_fields(code)
+                if f.get("stage") == "review"}
+        incoming = body.get("review_fields") or {}
+        if not isinstance(incoming, dict):
+            conn.close()
+            return jsonify(error="review_fields must be an object"), 400
+        for key, value in incoming.items():
+            if key not in spec:
+                conn.close()
+                return jsonify(error="unknown review field: %s"
+                                     % key), 400
+            if value in (None, ""):
+                continue
+            if spec[key]["type"] == "date":
+                d = _hr_form_valid_date(value)
+                if d is None:
+                    conn.close()
+                    return jsonify(
+                        error="%s must be a date (YYYY-MM-DD)"
+                              % spec[key]["label"]), 400
+                review_fields[key] = d.isoformat()
+            else:
+                if not isinstance(value, str) or len(value) > 10000:
+                    conn.close()
+                    return jsonify(
+                        error="%s must be text (10000 characters or"
+                              " fewer)" % spec[key]["label"]), 400
+                review_fields[key] = value.strip()
     else:
         if decision not in ("goals_met", "partly_met", "not_met"):
             conn.close()
@@ -50949,7 +51351,8 @@ def hr_forms_decide(submission_id):
         return jsonify(
             error="typed name must match your account name"), 400
     now = _now_iso()
-    new_status = "decided" if code == "HR-15" else decision
+    new_status = ("decided" if code in ("HR-15", "HR-19", "HR-20",
+                                        "HR-21") else decision)
     conn.execute(
         "UPDATE erp_hr_form_submissions SET status = ?, decision = ?,"
         " decision_notes = ?, decided_by = ?, decided_at = ?,"
@@ -50970,6 +51373,14 @@ def hr_forms_decide(submission_id):
             (_hr_form_json_dumps(stored), now, submission_id))
         sig_note = ("Performance improvement plan review outcome:"
                     " %s" % decision)
+    elif code in ("HR-19", "HR-20", "HR-21"):
+        stored = _hr_form_json_loads(sub["data_json"])
+        stored.update(review_fields)
+        conn.execute(
+            "UPDATE erp_hr_form_submissions SET data_json = ?,"
+            " updated_at = ? WHERE id = ?",
+            (_hr_form_json_dumps(stored), now, submission_id))
+        sig_note = "%s decision: %s" % (code, decision)
     else:
         sig_note = "Time-off decision: %s" % decision
     _hr_form_record_signature(conn, submission_id, "manager", "admin",
@@ -119219,6 +119630,7 @@ POPPY_EXCLUDED = {
     'erp_atp_holds': 'allocation hold rows; shown in Order hub Availability (ATP), not a findable record',
     'erp_attendance_events': 'per-person attendance points/discipline rows; shown in HR Attendance, never searchable',
     'erp_attendance_policy': 'attendance points policy config; shown in HR Attendance, never searchable',
+    'erp_stub_delivery_prefs': 'per-person pay stub delivery preference; shown in My HR pay stubs and payroll, never searchable',
     'erp_audit_changes': 'audit/log rows, not a findable record',
     'erp_benefits_elections': 'per-person benefit elections; shown in HR Benefits administration, never searchable',
     'erp_batch_ingredients': 'line rows of a production batch',
@@ -142392,8 +142804,74 @@ def hr_my_pay_stubs():
         conn.close()
         return err_resp
     out = _hr_pay_stubs_for(conn, emp)
+    out["stub_delivery"] = _hr_stub_delivery(conn, emp["id"])
+    out["stub_consent_on_file"] = _hr_has_stub_consent(conn, emp["id"])
     conn.close()
     return jsonify(out)
+
+
+@app.post("/api/erp/hr/me/stub-delivery")
+def hr_my_stub_delivery():
+    """Own stub-delivery toggle. Returning to paper is always
+    allowed; switching to electronic requires a signed HR-29
+    consent on file (the form is the consent record)."""
+    actor, err = _require_erp()
+    if err:
+        return err
+    body = request.get_json(silent=True) or {}
+    delivery = (body.get("delivery") or "").strip()
+    if delivery not in ("paper", "electronic"):
+        return jsonify(
+            error="delivery must be paper or electronic"), 400
+    conn = db()
+    emp, err_resp = _hr_me_resolve(conn)
+    if err_resp:
+        conn.close()
+        return err_resp
+    if delivery == "electronic" and not _hr_has_stub_consent(
+            conn, emp["id"]):
+        conn.close()
+        return jsonify(
+            error="sign Form HR-29 (Electronic Pay Stub Consent)"
+                  " in My HR Forms first -- the signed form is the"
+                  " consent record"), 400
+    _hr_set_stub_delivery(conn, emp["id"], delivery, actor,
+                          via="My HR toggle")
+    conn.commit()
+    out = {"stub_delivery": _hr_stub_delivery(conn, emp["id"])}
+    conn.close()
+    return jsonify(out)
+
+
+@app.get("/api/erp/hr/payroll/stub-delivery")
+def hr_payroll_stub_delivery():
+    """Admin/payroll: who is paperless vs paper, so payroll knows
+    who still needs a printed stub. Default paper until consent."""
+    _, err = _erp_check_perm("payroll.read")
+    if err:
+        return err
+    conn = db()
+    rows = conn.execute(
+        "SELECT e.id, e.name, e.department, e.active,"
+        " COALESCE(p.delivery, 'paper') AS delivery,"
+        " p.updated_at AS pref_updated_at"
+        " FROM erp_hr_employees e"
+        " LEFT JOIN erp_stub_delivery_prefs p"
+        " ON p.employee_id = e.id"
+        " WHERE e.active = 1 ORDER BY e.name").fetchall()
+    employees = [{
+        "employee_id": r["id"], "name": r["name"],
+        "department": r["department"] or "",
+        "delivery": r["delivery"],
+        "pref_updated_at": r["pref_updated_at"] or "",
+    } for r in rows]
+    conn.close()
+    return jsonify(
+        employees=employees,
+        electronic_count=sum(1 for e in employees
+                             if e["delivery"] == "electronic"),
+        paper_count=sum(1 for e in employees
+                        if e["delivery"] != "electronic"))
 
 
 @app.get("/api/erp/hr/me/pay-stubs/<int:payrun_id>")
