@@ -13574,6 +13574,45 @@ document.getElementById("logoutBtn").addEventListener("click", function () { doL
           var payrollRunsTable = erpAcctPayrollRunsTable();
           wrap.appendChild(payrollRunsTable);
           erpAddTableSearch(payrollRunsTable, "Search pay runs…");
+          wrap.appendChild(erpSectionTitle("Pay stub delivery (paperless)"));
+          var stubDelivNote = document.createElement("p");
+          stubDelivNote.textContent = "Paper is the default until an employee signs Form HR-29 (Electronic Pay Stub Consent). Employees below marked paper still need a printed stub each payday; electronic employees view and print their own in My HR. A paper copy stays available on request either way.";
+          wrap.appendChild(stubDelivNote);
+          var stubDelivBody = document.createElement("div");
+          stubDelivBody.textContent = "Loading stub delivery…";
+          wrap.appendChild(stubDelivBody);
+          erpGet("/api/erp/hr/payroll/stub-delivery").then(function (data) {
+            stubDelivBody.replaceChildren();
+            var summary = document.createElement("p");
+            summary.textContent = data.electronic_count + " paperless · " + data.paper_count + " paper";
+            stubDelivBody.appendChild(summary);
+            var t = document.createElement("table");
+            t.className = "admin-orders-table";
+            var thead = document.createElement("thead");
+            var htr = document.createElement("tr");
+            ["Employee", "Department", "Stub delivery", "Since"].forEach(function (h) {
+              var th = document.createElement("th");
+              th.textContent = h;
+              htr.appendChild(th);
+            });
+            thead.appendChild(htr);
+            t.appendChild(thead);
+            var tbody = document.createElement("tbody");
+            (data.employees || []).forEach(function (e) {
+              var tr = document.createElement("tr");
+              [e.name, e.department || "—", e.delivery === "electronic" ? "Electronic (paperless)" : "Paper", (e.pref_updated_at || "").slice(0, 10) || "—"].forEach(function (c) {
+                var td = document.createElement("td");
+                td.textContent = c;
+                tr.appendChild(td);
+              });
+              tbody.appendChild(tr);
+            });
+            t.appendChild(tbody);
+            stubDelivBody.appendChild(t);
+            erpAddTableSearch(t, "Search stub delivery…", 5);
+          }).catch(function (error) {
+            stubDelivBody.textContent = error.message;
+          });
           if (erpState.selectedPayrollRunId) {
             var _run = erpPayrollRunById(erpState.selectedPayrollRunId);
             if (_run) wrap.appendChild(erpAcctPayrollRunDetail(_run));
@@ -62470,6 +62509,27 @@ function erpShowPrintPayStub(stub) {
 }
 function hrPayStubsInto(card, data) {
   if (data.note) hrMeNote(card, data.note);
+  if (data.stub_delivery) {
+    var pref = data.stub_delivery.delivery === "electronic" ? "electronic (paperless)" : "paper";
+    hrMeNote(card, "Pay stub delivery: " + pref + ". Your stubs stay viewable and printable here either way, and a paper copy is available on request. Paper is the default until you sign Form HR-29 (Electronic Pay Stub Consent) in Forms.");
+    var toggle = document.createElement("button");
+    toggle.type = "button";
+    toggle.textContent = data.stub_delivery.delivery === "electronic"
+      ? "Switch back to paper stubs"
+      : "Go paperless (electronic stubs)";
+    toggle.addEventListener("click", function () {
+      var target = data.stub_delivery.delivery === "electronic" ? "paper" : "electronic";
+      erpPost("/api/erp/hr/me/stub-delivery", { delivery: target }).then(function () {
+        toggle.textContent = target === "electronic"
+          ? "Paperless on — reload to see the change"
+          : "Paper stubs on — reload to see the change";
+        toggle.disabled = true;
+      }).catch(function (error) {
+        hrMeNote(card, error.message);
+      });
+    });
+    card.appendChild(toggle);
+  }
   var stubs = data.pay_stubs || [];
   if (!stubs.length) {
     hrMeNote(card, data.payroll_linked
@@ -82757,7 +82817,12 @@ var HR_FORM_SUBMIT_SIGNERS = {
   "HR-04": ["employee"], "HR-05": ["employee"], "HR-06": ["employee"],
   "HR-07": ["employee"], "HR-08": ["manager"], "HR-09": ["employee"],
   "HR-10": ["employee"], "HR-11": ["manager"], "HR-12": ["manager"],
-  "HR-14": ["manager"], "HR-15": ["manager"], "HR-16": ["interviewer"]
+  "HR-14": ["manager"], "HR-15": ["manager"], "HR-16": ["interviewer"],
+  "HR-17": ["manager"], "HR-18": ["employee"], "HR-19": ["employee"],
+  "HR-20": ["employee"], "HR-21": ["employee"], "HR-22": ["manager"],
+  "HR-23": ["manager"], "HR-24": ["manager"], "HR-25": ["employee"],
+  "HR-26": ["manager"], "HR-27": ["employee"], "HR-28": ["employee"],
+  "HR-29": ["employee"], "HR-30": ["manager"], "HR-31": ["employee"]
 };
 // Roles the /sign endpoint accepts, by form code -- mirrors
 // _HR_FORM_SIGN_ROLES in the backend.
@@ -82767,11 +82832,16 @@ var HR_FORM_SIGN_ROLES = {
   "HR-09": ["employee"], "HR-10": ["employee", "supervisor"],
   "HR-11": ["employee", "manager"], "HR-12": ["employee", "manager"],
   "HR-13": ["employee"], "HR-14": ["employee", "manager"],
-  "HR-15": ["employee", "manager"], "HR-16": ["employee", "interviewer"]
+  "HR-15": ["employee", "manager"], "HR-16": ["employee", "interviewer"],
+  "HR-17": ["employee", "manager"], "HR-19": ["employee", "manager"],
+  "HR-20": ["employee", "manager"], "HR-21": ["employee", "manager"],
+  "HR-22": ["employee", "manager"], "HR-23": ["employee", "manager"],
+  "HR-24": ["employee", "manager"], "HR-26": ["employee", "manager"],
+  "HR-27": ["employee", "supervisor"], "HR-30": ["employee", "manager"]
 };
 // Forms a staff member may start themselves -- mirrors
 // HR_FORM_STAFF_STARTABLE in the backend.
-var HR_FORM_STAFF_STARTABLE = ["HR-04", "HR-05", "HR-06", "HR-07", "HR-09", "HR-10"];
+var HR_FORM_STAFF_STARTABLE = ["HR-04", "HR-05", "HR-06", "HR-07", "HR-09", "HR-10", "HR-18", "HR-19", "HR-20", "HR-21", "HR-25", "HR-27", "HR-28", "HR-29", "HR-31"];
 function hrFormDisplayValue(f, value) {
   if (value === null || value === undefined || value === "") return "—";
   if (f.type === "money") return erpMoney(value);
@@ -83602,7 +83672,7 @@ function renderErpHrFormsSection(reload, employees) {
   wrap.appendChild(title);
   var note = document.createElement("p");
   note.className = "admin-orders-empty";
-  note.textContent = "Admin-only. Fill-in HR forms for HR-02 through HR-16 (HR-01, the Employment Application, is not here — hiring goes through a future careers website). A form is a draft until submitted; the submitted data is frozen as version 1, and any later correction creates a new version and supersedes every signature, so the form must be re-signed. Drafts can be deleted; submitted records are never deleted — the paper packet stays the printable fallback. HR-03 is a tracking sheet only: the federal I-9 and W-4 stay official paper, and no I-9 document details are ever stored.";
+  note.textContent = "Admin-only. Fill-in HR forms for HR-02 through HR-31 (HR-01, the Employment Application, is not here — hiring goes through a future careers website). A form is a draft until submitted; the submitted data is frozen as version 1, and any later correction creates a new version and supersedes every signature, so the form must be re-signed. Drafts can be deleted; submitted records are never deleted — the paper packet stays the printable fallback. HR-03 is a tracking sheet only: the federal I-9 and W-4 stay official paper, and no I-9 document details are ever stored.";
   wrap.appendChild(note);
   var packet = document.createElement("p");
   packet.className = "admin-orders-empty";
@@ -84065,8 +84135,8 @@ function renderErpHrFormsSection(reload, employees) {
           }).catch(function (error) { status.textContent = error.message; });
         });
       }
-      // HR-11 / HR-15: record a declined signature with a witness.
-      if ((d.form_code === "HR-11" || d.form_code === "HR-15") && d.status === "in_review") {
+      // HR-11 / HR-15 / HR-26: record a declined signature with a witness.
+      if ((d.form_code === "HR-11" || d.form_code === "HR-15" || d.form_code === "HR-26") && d.status === "in_review") {
         var witInput = document.createElement("input");
         witInput.type = "text";
         witInput.placeholder = "Witness initials";
@@ -84107,6 +84177,57 @@ function renderErpHrFormsSection(reload, employees) {
           status.textContent = "Deciding…";
           erpPost("/api/erp/hr/forms/" + d.id + "/decide", {
             decision: decSel.value, notes: decNotes.value, typed_name: decTyped.value
+          }).then(function () {
+            if (typeof reload === "function") reload();
+          }).catch(function (error) { status.textContent = error.message; });
+        });
+      }
+      // HR-19 / HR-20 / HR-21: record the review decision and
+      // the admin review fields (stage "review" in the def).
+      if ((d.form_code === "HR-19" || d.form_code === "HR-20" || d.form_code === "HR-21") && d.status === "in_review") {
+        var revWrap = document.createElement("div");
+        var revOptions = d.form_code === "HR-19"
+          ? [["granted", "Granted"], ["granted_with_alternative", "Granted with alternative"], ["denied", "Denied"]]
+          : d.form_code === "HR-20"
+          ? [["substantiated", "Substantiated"], ["not_substantiated", "Not substantiated"], ["inconclusive", "Inconclusive"]]
+          : [["approved", "Approve"], ["approved_with_changes", "Approve with changes"], ["denied", "Deny"]];
+        var revSel = document.createElement("select");
+        revOptions.forEach(function (p) {
+          var o = document.createElement("option");
+          o.value = p[0];
+          o.textContent = p[1];
+          revSel.appendChild(o);
+        });
+        revWrap.appendChild(erpField("Decision", revSel));
+        var revInputs = {};
+        var revDef = hrFormDefByCode(d.form_code);
+        ((revDef && revDef.fields) || []).forEach(function (f) {
+          if (f.stage !== "review") return;
+          var inp = f.type === "longtext" ? document.createElement("textarea") : document.createElement("input");
+          if (f.type !== "longtext") inp.type = "text";
+          if (f.type === "date") inp.placeholder = "YYYY-MM-DD";
+          revInputs[f.key] = inp;
+          revWrap.appendChild(erpField(f.label, inp));
+        });
+        var revNotes = document.createElement("textarea");
+        revNotes.placeholder = "Decision notes";
+        revWrap.appendChild(erpField("Notes", revNotes));
+        var revTyped = document.createElement("input");
+        revTyped.type = "text";
+        revTyped.placeholder = "Type your name";
+        revTyped.value = myName;
+        revWrap.appendChild(erpField("Your typed name", revTyped));
+        revWrap.appendChild(hrFormAttestNote());
+        actions.appendChild(revWrap);
+        addAction("Decide", function () {
+          status.textContent = "Deciding…";
+          var reviewFields = {};
+          Object.keys(revInputs).forEach(function (k) {
+            if (revInputs[k].value.trim()) reviewFields[k] = revInputs[k].value.trim();
+          });
+          erpPost("/api/erp/hr/forms/" + d.id + "/decide", {
+            decision: revSel.value, notes: revNotes.value,
+            review_fields: reviewFields, typed_name: revTyped.value
           }).then(function () {
             if (typeof reload === "function") reload();
           }).catch(function (error) { status.textContent = error.message; });
