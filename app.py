@@ -88,6 +88,9 @@ SHIP_FROM = {
     # 'address_from.email must not be empty' because this dict had no
     # email at all). dj@fudgetopia.net is the standing contact email.
     "email": os.environ.get("SHIP_FROM_EMAIL", "dj@fudgetopia.net"),
+    # Shippo also requires a sender phone on address_from (Dec 15, 2026:
+    # order #1003 label failed 'address_from.phone must not be empty').
+    "phone": os.environ.get("SHIP_FROM_PHONE", "+1 725-200-7300"),
     "street1": os.environ.get("SHIP_FROM_STREET1", "2013 Angel Falls Dr."),
     "city": os.environ.get("SHIP_FROM_CITY", "Henderson"),
     "state": os.environ.get("SHIP_FROM_STATE", "NV"),
@@ -12200,6 +12203,59 @@ def _log_webhook_delivery(event_id, event_type, session_id, outcome, error=""):
     except Exception:
         pass
 
+def _stripe_field(obj, key):
+    """Read key from a dict or a Stripe object (which supports both
+    .get and attribute access); None when absent."""
+    if obj is None:
+        return None
+    if isinstance(obj, dict):
+        return obj.get(key)
+    getter = getattr(obj, "get", None)
+    if callable(getter):
+        try:
+            value = getter(key)
+        except Exception:
+            value = None
+        if value is not None:
+            return value
+    return getattr(obj, key, None)
+
+
+def _session_shipping(session):
+    """(name, address dict) the customer entered for SHIPPING at
+    checkout. Current Stripe API returns it under
+    collected_information.shipping_details; older sessions carried it
+    at the top level as shipping_details -- check both, in that order.
+    This is NOT customer_details.address, which is the billing address
+    (wallet checkout often gives only postal_code + country there, and
+    gift orders ship to someone else entirely -- Dec 15, 2026, order
+    #1003 stored '80547, US' and could not get a label). Tolerates
+    plain dicts and Stripe objects. Address keys: line1, line2, city,
+    state, postal_code, country ('' when missing)."""
+    ship = None
+    collected = _stripe_field(session, "collected_information")
+    if collected is not None:
+        ship = _stripe_field(collected, "shipping_details")
+    if not ship:
+        ship = _stripe_field(session, "shipping_details")
+    if not ship:
+        return "", {}
+    addr = _stripe_field(ship, "address") or {}
+    address = {k: (_stripe_field(addr, k) or "")
+               for k in ("line1", "line2", "city", "state",
+                         "postal_code", "country")}
+    return (_stripe_field(ship, "name") or ""), address
+
+
+def _format_shipping_address(name, addr):
+    """'Name, line1, line2, city, state, postal, country' for the
+    orders.shipping_address display string; empty parts skipped."""
+    parts = [name, addr.get("line1", ""), addr.get("line2", ""),
+             addr.get("city", ""), addr.get("state", ""),
+             addr.get("postal_code", ""), addr.get("country", "")]
+    return ", ".join(str(x) for x in parts if x)
+
+
 def fulfill_order(session, meta):
     # Accept a raw Stripe object as well as a plain dict (the webhook
     # converts first, but reconcile / direct callers may not).
@@ -12246,11 +12302,18 @@ def fulfill_order(session, meta):
         amount_total = 0
     items_summary = meta.get("items_summary", "")
     promo = meta.get("promo_code", "")
-    # Shipping address for the admin order view.
-    addr = details.get("address") or {}
-    ship_parts = [addr.get("line1", ""), addr.get("line2", ""), addr.get("city", ""),
-                  addr.get("state", ""), addr.get("postal_code", ""), addr.get("country", "")]
-    shipping_address = ", ".join(p for p in ship_parts if p)
+    # Ship-to for the admin order view: the address entered at
+    # checkout (may differ from the buyer on gift orders), NOT the
+    # billing address in customer_details. Billing is only the
+    # fallback when the session carries no shipping address at all.
+    ship_name, ship_addr = _session_shipping(session)
+    if any(ship_addr.values()):
+        shipping_address = _format_shipping_address(ship_name, ship_addr)
+    else:
+        addr = details.get("address") or {}
+        ship_parts = [addr.get("line1", ""), addr.get("line2", ""), addr.get("city", ""),
+                      addr.get("state", ""), addr.get("postal_code", ""), addr.get("country", "")]
+        shipping_address = ", ".join(p for p in ship_parts if p)
     rcode = meta.get("reward_code", "")
     # Campaign attribution (Dept 8, SOP 8.30): last-click on the stamped key
     # only. An invalid key is dropped -- the order is unattributed.
@@ -12282,8 +12345,6 @@ def fulfill_order(session, meta):
         # #1001 has total_qty 0 with a correct items_summary); derive it
         # from the summary so the row is correct at the source.
         total_qty = sum(q for q, _ in _erp_parse_summary_flavors(items_summary))
-    ship = session.get("shipping_details") or {}
-    ship_addr = ship.get("address") or {}
     # Shippo label: never blocks the order -- _create_shippo_label_detailed
     # itself never raises, and this guard covers _shippo_address_to too.
     # A failure is recorded on the order (shippo_label_error) so it shows
@@ -12291,7 +12352,7 @@ def fulfill_order(session, meta):
     try:
         label_url, tracking_number, _rate_cents, label_error = _create_shippo_label_detailed(
             _shippo_address_to(
-                name=ship.get("name") or name,
+                name=ship_name or name,
                 street1=ship_addr.get("line1", ""),
                 street2=ship_addr.get("line2", ""),
                 city=ship_addr.get("city", ""),
@@ -12340,7 +12401,7 @@ def fulfill_order(session, meta):
     printful_order_id, printful_error = "", ""
     if merch_items:
         pf_recipient = {
-            "name": ship.get("name") or name,
+            "name": ship_name or name,
             "address1": ship_addr.get("line1", ""),
             "address2": ship_addr.get("line2", ""),
             "city": ship_addr.get("city", ""),
@@ -12374,7 +12435,7 @@ def fulfill_order(session, meta):
     printify_order_id, printify_error = "", ""
     if printify_items:
         pr_recipient = {
-            "name": ship.get("name") or name,
+            "name": ship_name or name,
             "address1": ship_addr.get("line1", ""),
             "address2": ship_addr.get("line2", ""),
             "city": ship_addr.get("city", ""),
@@ -12435,16 +12496,7 @@ def fulfill_order(session, meta):
                        "items_summary": items_summary,
                        "created_at": now})
 
-    ship = session.get("shipping_details") or {}
-    ship_addr = ship.get("address") or {}
-    shipping = ", ".join(
-        x for x in [
-            ship.get("name"),
-            ship_addr.get("line1"), ship_addr.get("line2"),
-            ship_addr.get("city"), ship_addr.get("state"),
-            ship_addr.get("postal_code"), ship_addr.get("country"),
-        ] if x
-    )
+    shipping = _format_shipping_address(ship_name, ship_addr)
     notify_merchant_of_order(session_id, name, email, items_summary,
                              amount_total, code, discount, promo, shipping,
                              label_url or "", tracking_number or "")
@@ -17771,19 +17823,28 @@ def admin_order_detail(order_id):
     name = r["customer_name"] or ""
     address = r["shipping_address"] or ""
     stripe_id = r["stripe_session_id"]
-    # Backfill from Stripe for orders placed before the detail fields existed.
-    if (not name or not address) and not stripe_id.startswith("paypal:"):
+    # Backfill from Stripe for orders placed before the detail fields
+    # existed, or whose stored address is only a fragment (wallet
+    # billing '80547, US' -- order #1003, Dec 15, 2026). The checkout
+    # SHIPPING address wins; billing only fills a still-empty address,
+    # and a fetched fragment never overwrites what is stored.
+    address_incomplete = len([p for p in address.split(",") if p.strip()]) < 3
+    if (not name or address_incomplete) and not stripe_id.startswith("paypal:"):
         try:
             session = stripe.checkout.Session.retrieve(stripe_id)
             details = session.get("customer_details") or {}
             if not name:
                 name = details.get("name") or ""
-            if not address:
-                addr = details.get("address") or {}
-                parts = [addr.get("line1", ""), addr.get("line2", ""),
-                         addr.get("city", ""), addr.get("state", ""),
-                         addr.get("postal_code", ""), addr.get("country", "")]
-                address = ", ".join(p for p in parts if p)
+            if address_incomplete:
+                ship_name, ship_addr = _session_shipping(session)
+                if ship_addr.get("line1") and ship_addr.get("city"):
+                    address = _format_shipping_address(ship_name, ship_addr)
+                elif not address:
+                    addr = details.get("address") or {}
+                    parts = [addr.get("line1", ""), addr.get("line2", ""),
+                             addr.get("city", ""), addr.get("state", ""),
+                             addr.get("postal_code", ""), addr.get("country", "")]
+                    address = ", ".join(p for p in parts if p)
             if name or address:
                 conn.execute(
                     "UPDATE orders SET customer_name = ?, shipping_address = ?"
@@ -17866,10 +17927,17 @@ def _erp_label_address_for_order(conn, r):
     if address_to is None and not stripe_id.startswith("paypal:"):
         try:
             session = stripe.checkout.Session.retrieve(stripe_id)
-            ship = session.get("shipping_details") or {}
-            saddr = ship.get("address") or {}
+            ship_name, saddr = _session_shipping(session)
+            # Backfill the stored ship-to so the Order hub shows the
+            # real address -- only from a complete fetched address,
+            # never overwrite with emptier data.
+            if saddr.get("line1") and saddr.get("city"):
+                conn.execute(
+                    "UPDATE orders SET shipping_address = ? WHERE id = ?",
+                    (_format_shipping_address(ship_name, saddr), r["id"]))
+                conn.commit()
             address_to = _shippo_address_to(
-                name=ship.get("name") or r["customer_name"] or "",
+                name=ship_name or r["customer_name"] or "",
                 street1=saddr.get("line1", ""), street2=saddr.get("line2", ""),
                 city=saddr.get("city", ""), state=saddr.get("state", ""),
                 zip_code=saddr.get("postal_code", ""),
