@@ -12667,6 +12667,301 @@ def erp_admin_stripe_reconcile():
                    skipped=skipped, failed=failed)
 
 
+@app.post("/api/erp/admin/stripe/payout-sync")
+def erp_admin_stripe_payout_sync():
+    """Book Stripe marketplace payouts and merchant fees into the ledger.
+
+    Auth: ERP admin session OR X-Cron-Secret (same dual-auth block as
+    stripe/reconcile). Body: {"dry_run": bool (default True), "days":
+    int (default 14, cap 60)}.
+
+    Why: Made in Nevada marketplace payments arrive in Stripe as py_
+    charges with no ERP order, so nothing ever booked them; and website
+    sales auto-post gross, so Stripe/Radar fees were never booked. This
+    sync pulls Stripe balance transactions for the window (fully, before
+    any write -- a Stripe failure is a 502 with no partial writes) and
+    books, per transaction:
+      (a) type=payment with a py_ source (marketplace payout):
+          Dr 1011 Bank of America (7569) / Cr 4000 Sales -- Retail,
+          memo "Made in Nevada payout via Stripe (<date>)";
+      (b) the fee on a type=charge (website order charge; the gross is
+          already booked by the order auto-post, so only the fee books):
+          Dr 6400 Merchant Fees / Cr the bank GL the matching sale entry
+          debited (matched by amount + date within 3 days against
+          "Online sale (Stripe)" journal entries; 1011 when no unique
+          match -- older sales debited 1010);
+      (c) standalone stripe_fee / radar_fee / application_fee charges:
+          Dr 6400 / Cr 1011.
+    Payouts (bank transfers), refunds and every other type are skipped
+    and reported, never booked.
+
+    Idempotent: journal source="bank", source_id="stripe-bt:<txn id>"
+    (":fee" suffix for a charge/payment fee) -- a second run books
+    nothing. Items already booked by hand (the Dec 15, 2026 catch-up:
+    four "Made in Nevada payout via Stripe" entries and one bundled
+    "Stripe merchant fees" entry) are also skipped, conservatively:
+    a marketplace payment matches a manual entry of the same amount
+    dated within 2 days, each manual entry consumed once; fees consume
+    the manual fee entry's total as a budget (charge fees first, then
+    standalone fees, oldest first) when dated no later than 2 days
+    after it and no earlier than 21 days before it. Anything beyond
+    that budget is genuinely unbooked and books normally. Dates are the
+    UTC date of the balance transaction. Period locks are respected:
+    locked items are skipped as blocked_locked. SOP 9.59.
+    """
+    actor, err = _require_erp_admin()
+    if err:
+        if _mkt_cron_auth() is not None:
+            return err
+    actor = actor or "stripe-payout-sync"
+    data = request.get_json(force=True, silent=True) or {}
+    try:
+        days = int(data.get("days", 14))
+    except (TypeError, ValueError):
+        return jsonify(error="days must be an integer"), 400
+    days = max(1, min(60, days))
+    dry_run = bool(data.get("dry_run", True))
+    # ---- Fetch phase: complete before any write. ----
+    try:
+        txns = []
+        starting_after = None
+        while len(txns) < 1000:
+            kwargs = {"created": {"gte": int(time.time() - days * 86400)},
+                      "limit": 100, "expand": ["data.source"]}
+            if starting_after:
+                kwargs["starting_after"] = starting_after
+            page = stripe.BalanceTransaction.list(**kwargs)
+            if hasattr(page, "to_dict_recursive"):
+                page = page.to_dict_recursive()
+            batch = page.get("data", []) if isinstance(page, dict) else (getattr(page, "data", None) or [])
+            has_more = page.get("has_more", False) if isinstance(page, dict) else bool(getattr(page, "has_more", False))
+            if not batch:
+                break
+            txns.extend(batch)
+            if not has_more:
+                break
+            last = batch[-1]
+            starting_after = last.get("id") if isinstance(last, dict) else getattr(last, "id", None)
+            if not starting_after:
+                break
+    except Exception:
+        return jsonify(error="stripe balance transaction list failed"), 502
+    # ---- Classify into booking items (oldest first). ----
+    def _txn_dict(t):
+        if not isinstance(t, dict) and hasattr(t, "to_dict_recursive"):
+            t = t.to_dict_recursive()
+        return t if isinstance(t, dict) else {}
+    items = []      # dicts: kind, txn_id, date, amount_cents, source_id, memo, charge_amount
+    skipped = []
+    for raw in sorted((_txn_dict(t) for t in txns),
+                      key=lambda t: t.get("created") or 0):
+        txn_id = raw.get("id") or ""
+        ttype = raw.get("type") or ""
+        amount = raw.get("amount") or 0
+        fee = raw.get("fee") or 0
+        created = raw.get("created") or 0
+        try:
+            date = datetime.fromtimestamp(int(created), timezone.utc).date().isoformat()
+        except (TypeError, ValueError, OSError):
+            date = datetime.now(timezone.utc).date().isoformat()
+        source = raw.get("source")
+        source_id_str = source.get("id") if isinstance(source, dict) else (source or "")
+        if not txn_id:
+            skipped.append({"txn_id": "", "type": ttype, "reason": "missing txn id"})
+            continue
+        if ttype == "payment" and isinstance(source_id_str, str) \
+                and source_id_str.startswith("py_"):
+            if amount > 0:
+                items.append({
+                    "kind": "marketplace_payout", "txn_id": txn_id,
+                    "date": date, "amount_cents": int(amount),
+                    "source_id": "stripe-bt:" + txn_id,
+                    "memo": "Made in Nevada payout via Stripe (%s)" % date,
+                    "charge_amount": None})
+            else:
+                skipped.append({"txn_id": txn_id, "type": ttype,
+                                "reason": "non-positive marketplace amount"})
+            if fee > 0:
+                items.append({
+                    "kind": "charge_fee", "txn_id": txn_id, "date": date,
+                    "amount_cents": int(fee),
+                    "source_id": "stripe-bt:" + txn_id + ":fee",
+                    "memo": "Stripe merchant fee — marketplace payment %s (%s)"
+                            % (source_id_str, date),
+                    "charge_amount": None})
+        elif ttype == "charge":
+            if fee > 0:
+                items.append({
+                    "kind": "charge_fee", "txn_id": txn_id, "date": date,
+                    "amount_cents": int(fee),
+                    "source_id": "stripe-bt:" + txn_id + ":fee",
+                    "memo": "Stripe merchant fee — charge %s (%s)"
+                            % (source_id_str or txn_id, date),
+                    "charge_amount": int(amount)})
+            else:
+                skipped.append({"txn_id": txn_id, "type": ttype,
+                                "reason": "charge with no fee; gross booked by order auto-post"})
+        elif ttype in ("stripe_fee", "radar_fee", "application_fee"):
+            if amount < 0:
+                label = "Stripe Radar fee" if ttype == "radar_fee" else "Stripe merchant fee"
+                items.append({
+                    "kind": "standalone_fee", "txn_id": txn_id, "date": date,
+                    "amount_cents": int(-amount),
+                    "source_id": "stripe-bt:" + txn_id,
+                    "memo": "%s (%s)" % (label, date),
+                    "charge_amount": None})
+            else:
+                skipped.append({"txn_id": txn_id, "type": ttype,
+                                "reason": "non-negative standalone fee"})
+        else:
+            skipped.append({"txn_id": txn_id, "type": ttype,
+                            "reason": "type not booked by payout-sync"})
+    conn = db()
+    try:
+        bank_id = _acct_account_id_by_code(conn, ERP_ACCT_CASH_CODE)
+        income_id = _acct_account_id_by_code(conn, ERP_ACCT_RETAIL_INCOME_CODE)
+        fees_id = _acct_account_id_by_code(conn, "6400")
+        if not bank_id or not income_id or not fees_id:
+            return jsonify(error="chart of accounts is missing 1011, 4000 or 6400"), 500
+        existing = {r[0] for r in conn.execute(
+            "SELECT source_id FROM erp_acct_journal WHERE source = 'bank'"
+            " AND source_id LIKE 'stripe-bt:%'").fetchall()}
+        # Manual catch-up entries available to absorb matching items.
+        manual_min = [dict(r) for r in conn.execute(
+            "SELECT j.id, j.date,"
+            " (SELECT COALESCE(SUM(debit_cents),0) FROM erp_acct_journal_lines"
+            "  WHERE entry_id = j.id) AS total_cents"
+            " FROM erp_acct_journal j"
+            " WHERE j.memo LIKE '%Made in Nevada%' AND j.reversed_by IS NULL"
+            " AND j.source != 'bank' ORDER BY j.date, j.id").fetchall()]
+        manual_fees = [dict(r) for r in conn.execute(
+            "SELECT j.id, j.date,"
+            " (SELECT COALESCE(SUM(debit_cents),0) FROM erp_acct_journal_lines"
+            "  WHERE entry_id = j.id) AS total_cents"
+            " FROM erp_acct_journal j"
+            " WHERE j.memo LIKE '%Stripe merchant fees%'"
+            " AND j.reversed_by IS NULL AND j.source != 'bank'"
+            " ORDER BY j.date, j.id").fetchall()]
+        for mf in manual_fees:
+            mf["remaining_cents"] = mf["total_cents"]
+
+        def _date_delta(a, b):
+            try:
+                return abs((datetime.strptime(a, "%Y-%m-%d").date()
+                            - datetime.strptime(b, "%Y-%m-%d").date()).days)
+            except ValueError:
+                return 9999
+
+        def _manual_min_match(item):
+            for idx, entry in enumerate(manual_min):
+                if entry["total_cents"] == item["amount_cents"] \
+                        and _date_delta(entry["date"], item["date"]) <= 2:
+                    return manual_min.pop(idx)
+            return None
+
+        def _manual_fee_match(item):
+            # Charge fees consume the budget before standalone fees; the
+            # caller orders items that way. Window: fee dated within
+            # [manual - 21d, manual + 2d].
+            for entry in manual_fees:
+                try:
+                    delta = (datetime.strptime(entry["date"], "%Y-%m-%d").date()
+                             - datetime.strptime(item["date"], "%Y-%m-%d").date()).days
+                except ValueError:
+                    continue
+                if -2 <= delta <= 21 \
+                        and entry["remaining_cents"] >= item["amount_cents"]:
+                    entry["remaining_cents"] -= item["amount_cents"]
+                    return entry
+            return None
+
+        def _fee_bank_id(item):
+            """Bank GL the matching website sale debited, else 1011."""
+            if item["charge_amount"]:
+                rows = conn.execute(
+                    "SELECT DISTINCT a.code FROM erp_acct_journal j"
+                    " JOIN erp_acct_journal_lines l ON l.entry_id = j.id"
+                    " JOIN erp_acct_accounts a ON a.id = l.account_id"
+                    " WHERE j.memo LIKE 'Online sale (Stripe)%'"
+                    " AND l.debit_cents = ?"
+                    " AND a.code IN ('1010','1011','1030','1040','1050')"
+                    " AND ABS(julianday(j.date) - julianday(?)) <= 3",
+                    (item["charge_amount"], item["date"])).fetchall()
+                codes = [r[0] for r in rows]
+                if len(codes) == 1:
+                    found = _acct_account_id_by_code(conn, codes[0])
+                    if found:
+                        return found, codes[0]
+            return bank_id, ERP_ACCT_CASH_CODE
+
+        # Marketplace + charge fees first (chronological within kind),
+        # standalone fees last so manual budget covers charge fees first.
+        ordered = [i for i in items if i["kind"] != "standalone_fee"] \
+            + [i for i in items if i["kind"] == "standalone_fee"]
+        booked = []
+        would_book = []
+        for item in ordered:
+            view = {"kind": item["kind"], "txn_id": item["txn_id"],
+                    "date": item["date"], "amount_cents": item["amount_cents"],
+                    "memo": item["memo"]}
+            if item["source_id"] in existing:
+                skipped.append(dict(view, reason="already_booked"))
+                continue
+            if item["kind"] == "marketplace_payout":
+                manual = _manual_min_match(item)
+                if manual:
+                    skipped.append(dict(view, reason="already_booked_manually",
+                                        manual_entry_id=manual["id"]))
+                    continue
+                raw_lines = [
+                    {"account_id": bank_id, "debit_cents": item["amount_cents"],
+                     "credit_cents": 0, "memo": item["memo"]},
+                    {"account_id": income_id, "debit_cents": 0,
+                     "credit_cents": item["amount_cents"], "memo": item["memo"]}]
+                view["bank_gl"] = ERP_ACCT_CASH_CODE
+            else:
+                manual = _manual_fee_match(item)
+                if manual:
+                    skipped.append(dict(view, reason="already_booked_manually",
+                                        manual_entry_id=manual["id"]))
+                    continue
+                fee_bank_id, fee_bank_code = _fee_bank_id(item)
+                raw_lines = [
+                    {"account_id": fees_id, "debit_cents": item["amount_cents"],
+                     "credit_cents": 0, "memo": item["memo"]},
+                    {"account_id": fee_bank_id, "debit_cents": 0,
+                     "credit_cents": item["amount_cents"], "memo": item["memo"]}]
+                view["bank_gl"] = fee_bank_code
+            lock_error = _acct_lock_error(conn, item["date"])
+            if lock_error:
+                skipped.append(dict(view, reason="blocked_locked",
+                                    detail=lock_error))
+                continue
+            if dry_run:
+                would_book.append(view)
+                continue
+            entry_id, error = _acct_post_entry(
+                conn, actor, item["date"], item["memo"], "bank",
+                item["source_id"], raw_lines)
+            if error:
+                conn.rollback()
+                return jsonify(error="booking failed for %s: %s"
+                               % (item["txn_id"], error)), 500
+            existing.add(item["source_id"])
+            booked.append(dict(view, entry_id=entry_id))
+        if not dry_run:
+            conn.commit()
+    finally:
+        conn.close()
+    return jsonify(
+        dry_run=dry_run, days=days, checked=len(txns),
+        booked=booked, would_book=would_book, skipped=skipped,
+        summary={
+            "booked": len(booked), "would_book": len(would_book),
+            "skipped": len(skipped),
+            "booked_cents": sum(b["amount_cents"] for b in booked),
+            "would_book_cents": sum(b["amount_cents"] for b in would_book)})
+
 @app.get("/api/gift-cards/balance")
 def balance():
     code = (request.args.get("code") or "").strip().upper()
