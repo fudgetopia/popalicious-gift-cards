@@ -9387,6 +9387,7 @@ def init_db():
                 ("3100", "Retained Earnings", "equity", None),
                 ("4000", "Sales — Retail", "income", None),
                 ("4100", "Sales — Wholesale", "income", None),
+                ("4150", "Sales Discounts — Faire Promotions", "income", None),
                 ("4200", "Shipping Income", "income", None),
                 ("4300", "Other Income", "income", None),
                 ("5000", "Cost of Goods Sold", "expense", None),
@@ -9398,6 +9399,7 @@ def init_db():
                 ("6200", "Marketing and Advertising", "expense", None),
                 ("6300", "Shipping Expense", "expense", None),
                 ("6400", "Merchant Fees", "expense", None),
+                ("6410", "Faire Fees", "expense", None),
                 ("6500", "Payroll Expense", "expense", None),
                 ("6600", "Payroll Tax Expense", "expense", None),
                 ("6700", "Supplies", "expense", None),
@@ -9418,6 +9420,18 @@ def init_db():
         " parent_id, qb_id, active, created_at) VALUES"
         " ('2350', 'Gift Card Liability', 'liability', NULL, NULL, 1, ?)",
         (datetime.now(timezone.utc).isoformat(),))
+    # Faire payout booking (Dec 18, 2026): contra-revenue for brand-funded
+    # Faire promotions and a Faire Fees expense (commission + processing),
+    # kept apart from 6400 Merchant Fees (Stripe) so each channel's cost
+    # reads on its own P&L line. INSERT OR IGNORE for existing DBs.
+    for _code, _name, _type in (
+            ("4150", "Sales Discounts — Faire Promotions", "income"),
+            ("6410", "Faire Fees", "expense")):
+        conn.execute(
+            "INSERT OR IGNORE INTO erp_acct_accounts (code, name, type,"
+            " parent_id, qb_id, active, created_at) VALUES"
+            " (?, ?, ?, NULL, NULL, 1, ?)",
+            (_code, _name, _type, datetime.now(timezone.utc).isoformat()))
     # Dept 9 (Nov 25, 2026): Deferred Revenue (2360) for revenue
     # recognition (SOP 9.37). INSERT OR IGNORE so pre-existing DBs
     # gain it without touching the seeded accounts. It is a different
@@ -138479,7 +138493,9 @@ def _faire_resolve_retailer(order, token, is_oauth):
 
 def _faire_match_or_create_account(conn, retailer, customer, payment_terms, actor):
     """Match a Faire retailer to a wholesale account by name (case-insensitive);
-    create it with the $4/$4 defaults when new. Returns (account_row, created)."""
+    create it at Faire's $3.00/$3.00 when new (Dec 18, 2026: Faire listing
+    stays $3.00, direct wholesale $4.00 -- a Faire-sourced account showing
+    $4/$4 misstates what Faire charges). Returns (account_row, created)."""
     name = ((retailer or {}).get("name") or "").strip()
     if not name:
         return None, False
@@ -138495,10 +138511,10 @@ def _faire_match_or_create_account(conn, retailer, customer, payment_terms, acto
         "INSERT INTO erp_wholesale_accounts (name, contact_name, email, phone, address,"
         " price_per_bag_cents, savory_price_cents, sweet_price_cents, payment_terms,"
         " notes, active, staff_managed, created_by, created_at)"
-        " VALUES (?, ?, '', '', ?, 400, 400, 400, ?, ?, 1, 1, ?, ?)",
+        " VALUES (?, ?, '', '', ?, 300, 300, 300, ?, ?, 1, 1, ?, ?)",
         (name, contact, _faire_format_address((retailer or {}).get("address") or {}),
          _faire_payment_terms(payment_terms),
-         "Created by Faire auto-import", actor, now))
+         "Created by Faire auto-import; priced at Faire $3.00/bag", actor, now))
     acct = conn.execute("SELECT * FROM erp_wholesale_accounts WHERE id = ?",
                         (cur.lastrowid,)).fetchone()
     return acct, True
@@ -139106,6 +139122,364 @@ def erp_faire_reprice_order():
         return jsonify(out)
     finally:
         conn.close()
+
+
+def _faire_payout_components(order):
+    """Payout breakdown from a Faire order's payout_costs (External API v2).
+
+    Faire sends actuals, so nothing is estimated from percentages:
+    total_brand_discounts (brand-funded promo), commission (+ flat fee),
+    payout_fee (processing, + flat fee), payout_protection_fee,
+    damaged_and_missing_items, net_tax, shipping_subsidy, total_payout.
+    Returns dict of integer cents; missing fields read 0. total_payout is
+    None when Faire has not sent it (payout not computed yet)."""
+    pc = order.get("payout_costs") or {}
+    if not isinstance(pc, dict):
+        pc = {}
+    def _m(key):
+        return _faire_money_cents(pc.get(key))
+    total = pc.get("total_payout")
+    return {
+        "brand_discount_cents": _m("total_brand_discounts"),
+        "commission_cents": _m("commission") + _m("commission_flat_fee"),
+        "payout_fee_cents": _m("payout_fee") + _m("payout_flat_fee"),
+        "protection_fee_cents": _m("payout_protection_fee"),
+        "damaged_cents": _m("damaged_and_missing_items"),
+        "net_tax_cents": _m("net_tax"),
+        "shipping_subsidy_cents": _m("shipping_subsidy"),
+        "subtotal_after_discounts_cents": _m("subtotal_after_brand_discounts"),
+        "total_payout_cents": (_faire_money_cents(total)
+                               if isinstance(total, dict) else None),
+    }
+
+
+
+@app.post("/api/erp/faire/fix-account-pricing")
+def erp_faire_fix_account_pricing():
+    """Set Faire-sourced wholesale accounts to Faire's $3.00/bag.
+
+    Dec 18, 2026: accounts auto-created by Faire import carried the
+    $4/$4 direct-wholesale defaults while Faire charges $3.00 (Nicki
+    Kendrick, Mitch Duca, Benjy Levit). New imports create at $3/$3;
+    this corrects existing accounts. Dual auth admin/cron, dry_run
+    default true. Only accounts verified Faire-sourced are touched:
+    they have at least one via_faire order, NO non-Faire wholesale
+    orders, and still carry a $4.00 price -- a direct account that
+    also orders on Faire, or one already repriced by hand, is left
+    alone and reported. Audited per account; idempotent."""
+    actor, err = _require_erp_admin()
+    if err:
+        if _mkt_cron_auth() is not None:
+            return err
+    actor = actor or "faire-account-pricing"
+    data = request.get_json(force=True, silent=True) or {}
+    dry_run = bool(data.get("dry_run", True))
+    conn = db()
+    try:
+        rows = conn.execute(
+            "SELECT a.*,"
+            " (SELECT COUNT(*) FROM erp_wholesale_orders o"
+            "   WHERE o.account_id = a.id AND o.via_faire = 1) AS faire_orders,"
+            " (SELECT COUNT(*) FROM erp_wholesale_orders o"
+            "   WHERE o.account_id = a.id AND o.via_faire = 0) AS direct_orders"
+            " FROM erp_wholesale_accounts a"
+            " WHERE EXISTS (SELECT 1 FROM erp_wholesale_orders o"
+            "               WHERE o.account_id = a.id AND o.via_faire = 1)"
+            " ORDER BY a.id").fetchall()
+        changed, would_change, skipped = [], [], []
+        for a in rows:
+            view = {"account_id": a["id"], "name": a["name"],
+                    "faire_orders": a["faire_orders"],
+                    "direct_orders": a["direct_orders"],
+                    "old_savory_cents": a["savory_price_cents"],
+                    "old_sweet_cents": a["sweet_price_cents"],
+                    "old_price_per_bag_cents": a["price_per_bag_cents"]}
+            if a["direct_orders"]:
+                skipped.append(dict(view, reason="has direct (non-Faire) "
+                                                 "orders -- left alone"))
+                continue
+            if (a["savory_price_cents"] == 300
+                    and a["sweet_price_cents"] == 300
+                    and a["price_per_bag_cents"] == 300):
+                skipped.append(dict(view, reason="already $3.00"))
+                continue
+            if 400 not in (a["savory_price_cents"], a["sweet_price_cents"],
+                           a["price_per_bag_cents"]):
+                skipped.append(dict(view, reason="price set by hand (not "
+                                                 "$4.00 default) -- left alone"))
+                continue
+            if dry_run:
+                would_change.append(view)
+                continue
+            conn.execute(
+                "UPDATE erp_wholesale_accounts SET price_per_bag_cents = 300,"
+                " savory_price_cents = 300, sweet_price_cents = 300"
+                " WHERE id = ?", (a["id"],))
+            _erp_staff_audit(
+                conn, actor, "faire.account_repriced", "wholesale_account",
+                a["id"], "%s Faire-sourced account repriced $4.00 -> $3.00/bag"
+                % a["name"])
+            changed.append(view)
+        if not dry_run:
+            conn.commit()
+    finally:
+        conn.close()
+    return jsonify(dry_run=dry_run, changed=changed,
+                   would_change=would_change, skipped=skipped,
+                   summary={"changed": len(changed),
+                            "would_change": len(would_change),
+                            "skipped": len(skipped)})
+
+@app.post("/api/erp/faire/payout-sync")
+def erp_faire_payout_sync():
+    """Book Faire payouts (net + promo + fees) into the ledger.
+
+    Dec 18, 2026 (user approved): Faire gross sits in the ERP at Faire's
+    $3.00/bag (W-1004 $1,080) but the bank receives the net payout after
+    the brand-funded promotion, Faire commission and payment processing
+    (~$703.86 on W-1004) -- without this booking the deposit never matches
+    the books. SOP 5.19 step 11.
+
+    Auth: admin session OR X-Cron-Secret. Body: {"dry_run": bool (default
+    true), "days": int (default 60, cap 180)} -- Faire orders updated in
+    the window are fetched fully before any write (Faire failure = 502,
+    zero writes; a 429 stops and reports, booking nothing).
+
+    Only orders Faire has actually paid (payment_initiated_at set) book;
+    unpaid orders report as pending with Faire's estimated total_payout
+    when sent. Per paid order, one journal entry dated payment_initiated_at:
+      Dr 1011 Bank of America (7569)        net total_payout
+      Dr 4150 Sales Discounts -- Faire Promotions   brand-funded promo
+      Dr 6410 Faire Fees                    commission + processing +
+                                            protection + damaged/missing
+      Cr 1100 Accounts Receivable           invoice balance (gross)
+    with a residual line to 6410 (debit or credit) for anything Faire's
+    components do not explain (net tax, shipping subsidy, rounding), so
+    the entry always foots to Faire's total_payout. Revenue is never
+    re-booked: the invoice already posted Dr AR / Cr 4100. An order with
+    no ERP invoice yet gets one first through _acct_post_wholesale_sale
+    when shipped/accepted; if it cannot invoice (not shipped, QB-only),
+    the order is skipped needs_review rather than booking revenue twice
+    or guessing. The invoice is marked paid (balance 0) and a payment
+    row (method "faire", amount = net payout) records the cash.
+
+    Idempotent: journal source="bank", source_id="faire-payout:<faire id>"
+    -- a second run books nothing. Period-locked payouts skip as
+    blocked_locked. An invoice whose balance no longer equals the ERP
+    order total (part-paid, credited beyond the price fix) is skipped
+    needs_review for a human, never forced."""
+    actor, err = _require_erp_admin()
+    if err:
+        if _mkt_cron_auth() is not None:
+            return err
+    actor = actor or "faire-payout-sync"
+    data = request.get_json(force=True, silent=True) or {}
+    try:
+        days = int(data.get("days", 60))
+    except (TypeError, ValueError):
+        return jsonify(error="days must be an integer"), 400
+    days = max(1, min(180, days))
+    dry_run = bool(data.get("dry_run", True))
+    token, auth_err, is_oauth = _faire_authenticate()
+    if auth_err:
+        return jsonify(error=auth_err), 503
+    # ---- Fetch phase: complete before any write. ----
+    since = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+    orders = []
+    cursor = None
+    while True:
+        params = {"updated_at_min": since, "sort_by": "UPDATED_AT",
+                  "limit": 50}
+        if cursor:
+            params["cursor"] = cursor
+        status, payload = _faire_request("GET", "/orders", params=params,
+                                         access_token=token,
+                                         is_oauth=is_oauth)
+        if status == 429:
+            return jsonify(error="Faire rate limited (429) -- stopping, "
+                                 "nothing booked; next run resumes",
+                           stopped_on_429=True), 502
+        if status != 200:
+            return jsonify(error="Faire orders request failed (HTTP %s)"
+                                 % status), 502
+        orders.extend(o for o in (payload.get("orders") or [])
+                      if isinstance(o, dict) and o.get("id"))
+        cursor = payload.get("cursor") or None
+        if not cursor:
+            break
+    conn = db()
+    try:
+        bank_id = _acct_account_id_by_code(conn, ERP_ACCT_CASH_CODE)
+        ar_id = _acct_account_id_by_code(conn, ERP_ACCT_AR_CODE)
+        promo_id = _acct_account_id_by_code(conn, "4150")
+        fees_id = _acct_account_id_by_code(conn, "6410")
+        if not bank_id or not ar_id or not promo_id or not fees_id:
+            return jsonify(error="chart of accounts is missing 1011, 1100, "
+                                 "4150 or 6410"), 500
+        existing = {r[0] for r in conn.execute(
+            "SELECT source_id FROM erp_acct_journal WHERE source = 'bank'"
+            " AND source_id LIKE 'faire-payout:%'").fetchall()}
+        booked, would_book, pending, skipped = [], [], [], []
+        for order in orders:
+            faire_id = str(order.get("id") or "")
+            display_id = str(order.get("display_id") or faire_id)
+            comp = _faire_payout_components(order)
+            paid_at = str(order.get("payment_initiated_at") or "")
+            erp = conn.execute(
+                "SELECT * FROM erp_wholesale_orders WHERE faire_order_id = ?",
+                (faire_id,)).fetchone()
+            view = {"faire_order_id": faire_id, "display_id": display_id,
+                    "order_number": erp["order_number"] if erp else "",
+                    "state": str(order.get("state") or ""),
+                    "gross_cents": None,
+                    "brand_discount_cents": comp["brand_discount_cents"],
+                    "commission_cents": comp["commission_cents"],
+                    "payout_fee_cents": comp["payout_fee_cents"],
+                    "net_payout_cents": comp["total_payout_cents"],
+                    "payment_initiated_at": paid_at or None,
+                    "estimated_payout_at":
+                        str(order.get("estimated_payout_at") or "") or None}
+            if erp:
+                view["gross_cents"] = conn.execute(
+                    "SELECT COALESCE(SUM(line_total_cents),0) FROM "
+                    "erp_wholesale_order_lines WHERE order_id = ?",
+                    (erp["id"],)).fetchone()[0]
+            if not paid_at:
+                pending.append(dict(view, reason="payout not initiated yet"))
+                continue
+            if not erp:
+                skipped.append(dict(view, reason="no ERP order imported"))
+                continue
+            if comp["total_payout_cents"] is None:
+                skipped.append(dict(view, reason="Faire sent no total_payout"))
+                continue
+            source_id = "faire-payout:" + faire_id
+            if source_id in existing:
+                skipped.append(dict(view, reason="already_booked"))
+                continue
+            gross = view["gross_cents"]
+            inv_ref = _acct_wholesale_order_invoice(conn, erp["id"])
+            inv = None
+            if inv_ref:
+                inv = conn.execute(
+                    "SELECT * FROM erp_acct_invoices WHERE id = ?",
+                    (inv_ref["id"],)).fetchone()
+            if inv is None and not dry_run:
+                # No invoice yet: create it the normal way (shipped or
+                # accepted orders only) so revenue posts exactly once,
+                # then settle it below. Dry run never writes, so it
+                # reports would_invoice instead.
+                _iid, _st, _err = _acct_post_wholesale_sale(
+                    conn, actor, erp["id"],
+                    at_verify=(erp["status"] == "accepted"))
+                if _iid:
+                    inv = conn.execute(
+                        "SELECT * FROM erp_acct_invoices WHERE id = ?",
+                        (_iid,)).fetchone()
+            if inv is None:
+                if dry_run and erp["status"] in ("shipped", "picked_up",
+                                                 "accepted"):
+                    view["would_invoice"] = True
+                else:
+                    skipped.append(dict(
+                        view, reason="no ERP invoice and order status %s "
+                                     "cannot invoice yet -- needs review"
+                                     % erp["status"]))
+                    continue
+            else:
+                view["invoice_id"] = inv["id"]
+                view["invoice_balance_cents"] = inv["balance_cents"]
+                if inv["status"] != "open":
+                    skipped.append(dict(view, reason="invoice #%d is %s"
+                                        % (inv["id"], inv["status"])))
+                    continue
+                if inv["balance_cents"] != gross:
+                    skipped.append(dict(
+                        view, reason="invoice #%d balance %d != order total "
+                                     "%d -- needs review"
+                                     % (inv["id"], inv["balance_cents"],
+                                        gross)))
+                    continue
+            net = comp["total_payout_cents"]
+            promo = comp["brand_discount_cents"]
+            fees = (comp["commission_cents"] + comp["payout_fee_cents"]
+                    + comp["protection_fee_cents"] + comp["damaged_cents"])
+            residual = gross - net - promo - fees
+            view.update({"fees_cents": fees, "residual_cents": residual,
+                         "date": paid_at[:10]})
+            lock_error = _acct_lock_error(conn, paid_at[:10])
+            if lock_error:
+                skipped.append(dict(view, reason="blocked_locked",
+                                    detail=lock_error))
+                continue
+            if dry_run:
+                would_book.append(view)
+                continue
+            memo = "Faire payout %s (%s)" % (display_id, erp["order_number"])
+            raw = []
+            if net > 0:
+                raw.append({"account_id": bank_id, "debit_cents": net,
+                            "credit_cents": 0, "memo": memo})
+            if promo > 0:
+                raw.append({"account_id": promo_id, "debit_cents": promo,
+                            "credit_cents": 0,
+                            "memo": "Faire brand promotion %s" % display_id})
+            fee_total = fees + residual
+            if fee_total > 0:
+                raw.append({"account_id": fees_id,
+                            "debit_cents": fee_total, "credit_cents": 0,
+                            "memo": "Faire commission/processing %s"
+                                    % display_id})
+            elif fee_total < 0:
+                raw.append({"account_id": fees_id, "debit_cents": 0,
+                            "credit_cents": -fee_total,
+                            "memo": "Faire payout adjustments %s" % display_id})
+            raw.append({"account_id": ar_id, "debit_cents": 0,
+                        "credit_cents": gross, "memo": memo})
+            if len(raw) < 2:
+                skipped.append(dict(view, reason="nothing to book"))
+                continue
+            entry_id, error = _acct_post_entry(
+                conn, actor, paid_at[:10], memo, "bank", source_id, raw)
+            if error:
+                conn.rollback()
+                return jsonify(error="booking failed for %s: %s"
+                                     % (display_id, error)), 500
+            now = datetime.now(timezone.utc).isoformat()
+            cur = conn.execute(
+                "INSERT INTO erp_acct_payments (invoice_id, bill_id, date,"
+                " amount_cents, method, bank_account_id, journal_entry_id,"
+                " approval_note, qb_id, created_at) VALUES (?, NULL, ?, ?,"
+                " 'faire', NULL, ?, ?, NULL, ?)",
+                (inv["id"], paid_at[:10], net, entry_id,
+                 "Faire payout %s: gross $%.2f, promo $%.2f, fees $%.2f"
+                 % (display_id, gross / 100.0, promo / 100.0,
+                    fee_total / 100.0), now))
+            conn.execute(
+                "UPDATE erp_acct_invoices SET balance_cents = 0,"
+                " status = 'paid' WHERE id = ?", (inv["id"],))
+            _acct_audit(conn, actor, "faire.payout_booked", "invoice",
+                        inv["id"],
+                        "%s %s gross %d promo %d fees %d net %d entry #%d"
+                        % (display_id, erp["order_number"], gross, promo,
+                           fee_total, net, entry_id))
+            existing.add(source_id)
+            booked.append(dict(view, entry_id=entry_id,
+                               payment_id=cur.lastrowid))
+        if not dry_run:
+            conn.commit()
+    finally:
+        conn.close()
+    return jsonify(
+        dry_run=dry_run, days=days, checked=len(orders),
+        booked=booked, would_book=would_book, pending=pending,
+        skipped=skipped,
+        summary={"booked": len(booked), "would_book": len(would_book),
+                 "pending": len(pending), "skipped": len(skipped),
+                 "booked_net_cents": sum(b["net_payout_cents"] or 0
+                                         for b in booked),
+                 "would_book_net_cents": sum(b["net_payout_cents"] or 0
+                                             for b in would_book)})
 
 @app.get("/api/erp/faire/status")
 def erp_faire_status():
