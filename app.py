@@ -138348,6 +138348,25 @@ def _faire_money_cents(price):
     return 0
 
 
+def _faire_line_unit_price(conn, acct, flavor, qty, item):
+    """Unit price for one Faire line: Faire's charged price wins.
+
+    Dec 18, 2026 (user: "Leave Faire alone and fix the erp to match
+    Faire"): the Faire listing is $3.00/bag while wholesale is $4.00,
+    and imports priced at wholesale overstated W-1004 by $360
+    ($1,440 vs Faire's $1,080). So a present Faire item price is the
+    line price. Guard: a price more than 3x the wholesale unit price
+    cannot be a per-bag price (it would be a case price), so fall
+    back to wholesale rather than book $36/bag. Missing/zero Faire
+    price also falls back. Returns (unit_cents, faire_cents,
+    wholesale_cents)."""
+    wholesale, _cat = _wholesale_flavor_price(conn, acct, flavor, qty)
+    faire = _faire_money_cents((item or {}).get("price"))
+    if faire > 0 and faire <= 3 * wholesale:
+        return faire, faire, wholesale
+    return wholesale, faire, wholesale
+
+
 def _faire_match_flavor(conn, sku, product_name, variant_name):
     """Match a Faire line to a Pop-A-Licious flavor name. Returns the flavor
     name or None. Never invents a flavor. Order: exact SKU against POP-*
@@ -138544,7 +138563,8 @@ def _faire_backfill_lines(conn, wholesale_order_id, order):
         add_qty = qty - covered.get(flavor, 0)
         if add_qty <= 0:
             continue
-        unit, _cat = _wholesale_flavor_price(conn, acct, flavor, add_qty)
+        unit, faire_cents, wholesale_cents = _faire_line_unit_price(
+            conn, acct, flavor, add_qty, it)
         conn.execute(
             "INSERT INTO erp_wholesale_order_lines (order_id, flavor_name, qty_bags,"
             " unit_price_cents, line_total_cents) VALUES (?, ?, ?, ?, ?)",
@@ -138553,7 +138573,8 @@ def _faire_backfill_lines(conn, wholesale_order_id, order):
         added.append({"flavor_name": flavor, "qty_bags": add_qty,
                       "unit_price_cents": unit,
                       "line_total_cents": int(round(add_qty * unit)),
-                      "faire_price_cents": _faire_money_cents(it.get("price"))})
+                      "faire_price_cents": faire_cents,
+                      "wholesale_price_cents": wholesale_cents})
     if added:
         note = "dropped lines backfilled %s: %s" % (
             datetime.now(timezone.utc).strftime("%Y-%m-%d"),
@@ -138662,11 +138683,13 @@ def _faire_import_order(conn, order, actor, token=None, is_oauth=False):
                               "variant_name": it.get("variant_name") or "",
                               "qty": qty})
             continue
-        unit, _cat = _wholesale_flavor_price(conn, acct, flavor, qty)
+        unit, faire_cents, wholesale_cents = _faire_line_unit_price(
+            conn, acct, flavor, qty, it)
         matched.append({"flavor_name": flavor, "qty_bags": qty,
                         "unit_price_cents": unit,
                         "line_total_cents": int(round(qty * unit)),
-                        "faire_price_cents": _faire_money_cents(it.get("price"))})
+                        "faire_price_cents": faire_cents,
+                        "wholesale_price_cents": wholesale_cents})
     if not matched:
         _faire_log(conn, faire_id, display_id, state, "no_matched_lines",
                    [], unmatched, "", "no lines matched a flavor")
@@ -138688,6 +138711,13 @@ def _faire_import_order(conn, order, actor, token=None, is_oauth=False):
         needs_review = True
         notes.append("unmatched lines skipped: %s" % ", ".join(
             (u.get("sku") or u.get("product_name") or "?") for u in unmatched))
+    _diff = sorted({(li["faire_price_cents"], li["wholesale_price_cents"])
+                    for li in matched
+                    if li["unit_price_cents"] == li["faire_price_cents"]
+                    and li["faire_price_cents"] != li["wholesale_price_cents"]})
+    for _f, _w in _diff:
+        notes.append("priced at Faire $%.2f/bag (wholesale $%.2f)"
+                     % (_f / 100.0, _w / 100.0))
     if state == "BACKORDERED":
         needs_review = True
         notes.append("Faire state BACKORDERED — check stock before fulfilling")
@@ -138915,6 +138945,82 @@ def erp_faire_sync():
     conn.close()
     return jsonify(summary)
 
+
+
+@app.post("/api/erp/faire/reprice-order")
+def erp_faire_reprice_order():
+    """Re-price one Faire wholesale order's lines to Faire's price.
+
+    One-time correction path (Dec 18, 2026): orders imported before
+    the Faire-price fix carry wholesale $4.00 where Faire charged
+    $3.00 (W-1004: $1,440 vs $1,080). Body: {"order_number": "W-1004",
+    "unit_price_cents": 300, "dry_run": bool (default true)}.
+    Dual auth: admin session OR X-Cron-Secret. Refuses when the order
+    is not via Faire, already has an ERP invoice, or was pushed to
+    QuickBooks — those need a human decision, not a silent re-price.
+    Audited; note appended to the order."""
+    actor, err = _require_erp_admin()
+    if err:
+        if _mkt_cron_auth() is not None:
+            return err
+    actor = actor or "faire-reprice"
+    data = request.get_json(force=True, silent=True) or {}
+    order_number = (data.get("order_number") or "").strip()
+    try:
+        unit = int(data.get("unit_price_cents"))
+    except (TypeError, ValueError):
+        return jsonify(error="unit_price_cents must be an integer"), 400
+    if not order_number or unit <= 0:
+        return jsonify(error="order_number and a positive "
+                             "unit_price_cents are required"), 400
+    dry_run = bool(data.get("dry_run", True))
+    conn = db()
+    try:
+        orow = conn.execute(
+            "SELECT * FROM erp_wholesale_orders WHERE order_number = ?",
+            (order_number,)).fetchone()
+        if not orow:
+            return jsonify(error="order not found"), 404
+        if not orow["via_faire"]:
+            return jsonify(error="order is not a Faire order"), 400
+        inv = _acct_wholesale_order_invoice(conn, orow["id"])
+        if inv:
+            return jsonify(error="order already invoiced as #%d (%s) — "
+                                 "correct by hand" % (inv["id"], inv["status"])), 409
+        if _qb_pushed(conn, "wholesale_order", orow["id"], "invoice"):
+            return jsonify(error="order already pushed to QuickBooks — "
+                                 "correct by hand"), 409
+        lines = conn.execute(
+            "SELECT * FROM erp_wholesale_order_lines WHERE order_id = ?",
+            (orow["id"],)).fetchall()
+        old_total = sum(li["line_total_cents"] for li in lines)
+        new_total = sum(int(round(float(li["qty_bags"]) * unit)) for li in lines)
+        out = {"order_number": order_number, "dry_run": dry_run,
+               "lines": len(lines), "unit_price_cents": unit,
+               "old_total_cents": old_total, "new_total_cents": new_total}
+        if dry_run:
+            return jsonify(out)
+        for li in lines:
+            conn.execute(
+                "UPDATE erp_wholesale_order_lines SET unit_price_cents = ?,"
+                " line_total_cents = ? WHERE id = ?",
+                (unit, int(round(float(li["qty_bags"]) * unit)), li["id"]))
+        note = ("re-priced to Faire $%.2f/bag %s (was $%.2f total, now $%.2f)"
+                % (unit / 100.0,
+                   datetime.now(timezone.utc).strftime("%Y-%m-%d"),
+                   old_total / 100.0, new_total / 100.0))
+        conn.execute(
+            "UPDATE erp_wholesale_orders SET notes = CASE WHEN notes IS NULL"
+            " OR notes = '' THEN ? ELSE notes || '; ' || ? END WHERE id = ?",
+            (note, note, orow["id"]))
+        _erp_staff_audit(conn, actor, "faire.order_repriced",
+                         "wholesale_order", orow["id"],
+                         "%s %s" % (order_number, note))
+        conn.commit()
+        out["note"] = note
+        return jsonify(out)
+    finally:
+        conn.close()
 
 @app.get("/api/erp/faire/status")
 def erp_faire_status():
