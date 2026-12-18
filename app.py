@@ -138956,8 +138956,15 @@ def erp_faire_reprice_order():
     $3.00 (W-1004: $1,440 vs $1,080). Body: {"order_number": "W-1004",
     "unit_price_cents": 300, "dry_run": bool (default true)}.
     Dual auth: admin session OR X-Cron-Secret. Refuses when the order
-    is not via Faire, already has an ERP invoice, or was pushed to
-    QuickBooks — those need a human decision, not a silent re-price.
+    is not via Faire or was pushed to QuickBooks. An invoiced order
+    (Nov 2026 W-1001/W-1002) is corrected in the same transaction:
+    order lines re-priced AND a credit note for the difference issued
+    against the linked invoice via _acct_insert_credit_note (Dr 4100
+    Sales — Wholesale / Cr AR), so order total, invoice balance, and
+    journal agree; the invoice row itself is never edited. That path
+    requires the invoice open, unpaid (balance == total, no payment
+    or credit rows), untaxed, total equal to the order's old total,
+    and not in QuickBooks — anything else refuses 409 for a human.
     Audited; note appended to the order."""
     actor, err = _require_erp_admin()
     if err:
@@ -138983,10 +138990,6 @@ def erp_faire_reprice_order():
             return jsonify(error="order not found"), 404
         if not orow["via_faire"]:
             return jsonify(error="order is not a Faire order"), 400
-        inv = _acct_wholesale_order_invoice(conn, orow["id"])
-        if inv:
-            return jsonify(error="order already invoiced as #%d (%s) — "
-                                 "correct by hand" % (inv["id"], inv["status"])), 409
         if _qb_pushed(conn, "wholesale_order", orow["id"], "invoice"):
             return jsonify(error="order already pushed to QuickBooks — "
                                  "correct by hand"), 409
@@ -138995,9 +138998,65 @@ def erp_faire_reprice_order():
             (orow["id"],)).fetchall()
         old_total = sum(li["line_total_cents"] for li in lines)
         new_total = sum(int(round(float(li["qty_bags"]) * unit)) for li in lines)
+        delta = old_total - new_total
         out = {"order_number": order_number, "dry_run": dry_run,
                "lines": len(lines), "unit_price_cents": unit,
                "old_total_cents": old_total, "new_total_cents": new_total}
+        inv_ref = _acct_wholesale_order_invoice(conn, orow["id"])
+        inv = None
+        if inv_ref:
+            inv = conn.execute(
+                "SELECT * FROM erp_acct_invoices WHERE id = ?",
+                (inv_ref["id"],)).fetchone()
+        if inv:
+            out["invoice_id"] = inv["id"]
+            out["invoice_status"] = inv["status"]
+            out["invoice_total_cents"] = inv["total_cents"]
+            out["invoice_balance_cents"] = inv["balance_cents"]
+            out["credit_note_cents"] = delta
+            if delta == 0 and inv["balance_cents"] == new_total:
+                out["no_change"] = True
+                return jsonify(out)
+            if delta <= 0:
+                return jsonify(error="re-price would not reduce the "
+                                     "invoiced total — correct by hand"), 409
+            if inv["status"] != "open":
+                return jsonify(error="invoice #%d is %s, not open — "
+                                     "correct by hand"
+                                     % (inv["id"], inv["status"])), 409
+            if inv["balance_cents"] != inv["total_cents"]:
+                return jsonify(error="invoice #%d balance %d != total %d "
+                                     "(paid or credited in part) — "
+                                     "correct by hand"
+                                     % (inv["id"], inv["balance_cents"],
+                                        inv["total_cents"])), 409
+            if inv["total_cents"] != old_total:
+                return jsonify(error="invoice #%d total %d != order total "
+                                     "%d — they already disagree, correct "
+                                     "by hand" % (inv["id"],
+                                                  inv["total_cents"],
+                                                  old_total)), 409
+            if inv["tax_cents"]:
+                return jsonify(error="invoice #%d carries tax — correct "
+                                     "by hand" % inv["id"]), 409
+            if (inv["qb_id"] or "").strip():
+                return jsonify(error="invoice #%d is in QuickBooks — "
+                                     "correct by hand" % inv["id"]), 409
+            if conn.execute(
+                    "SELECT 1 FROM erp_acct_payments WHERE invoice_id = ?",
+                    (inv["id"],)).fetchone():
+                return jsonify(error="invoice #%d has payments — correct "
+                                     "by hand" % inv["id"]), 409
+            if conn.execute(
+                    "SELECT 1 FROM erp_acct_credit_notes "
+                    "WHERE invoice_id = ? AND status = 'issued'",
+                    (inv["id"],)).fetchone():
+                return jsonify(error="invoice #%d already has a credit "
+                                     "note — correct by hand"
+                                     % inv["id"]), 409
+        elif delta == 0:
+            out["no_change"] = True
+            return jsonify(out)
         if dry_run:
             return jsonify(out)
         for li in lines:
@@ -139009,6 +139068,32 @@ def erp_faire_reprice_order():
                 % (unit / 100.0,
                    datetime.now(timezone.utc).strftime("%Y-%m-%d"),
                    old_total / 100.0, new_total / 100.0))
+        if inv:
+            today = datetime.now(timezone.utc).date().isoformat()
+            lock_error = _acct_lock_error(conn, today)
+            if lock_error:
+                conn.rollback()
+                return jsonify(error=lock_error), 400
+            gate_error, gate_approved = _approval_gate(
+                conn, "credit_note", 0, delta, actor,
+                data.get("approval_id"))
+            if gate_error:
+                conn.rollback()
+                return jsonify(error=gate_error), 409
+            note_id, cn_error, cn_status = _acct_insert_credit_note(
+                conn, actor, inv, delta, today,
+                "Faire price correction: %s re-priced to Faire "
+                "$%.2f/bag (order was $%.2f, Faire charged $%.2f)"
+                % (order_number, unit / 100.0, old_total / 100.0,
+                   new_total / 100.0))
+            if cn_error:
+                conn.rollback()
+                return jsonify(error=cn_error), cn_status
+            _approval_consume_placeholder(conn, gate_approved, note_id)
+            out["credit_note_id"] = note_id
+            out["invoice_new_balance_cents"] = new_total
+            note += ("; credit note #%d for $%.2f on invoice #%d"
+                     % (note_id, delta / 100.0, inv["id"]))
         conn.execute(
             "UPDATE erp_wholesale_orders SET notes = CASE WHEN notes IS NULL"
             " OR notes = '' THEN ? ELSE notes || '; ' || ? END WHERE id = ?",
