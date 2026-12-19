@@ -82822,7 +82822,11 @@ var HR_FORM_SUBMIT_SIGNERS = {
   "HR-20": ["employee"], "HR-21": ["employee"], "HR-22": ["manager"],
   "HR-23": ["manager"], "HR-24": ["manager"], "HR-25": ["employee"],
   "HR-26": ["manager"], "HR-27": ["employee"], "HR-28": ["employee"],
-  "HR-29": ["employee"], "HR-30": ["manager"], "HR-31": ["employee"]
+  "HR-29": ["employee"], "HR-30": ["manager"], "HR-31": ["employee"],
+  "HR-32": ["employee"], "HR-33": ["employee"], "HR-34": ["employee"],
+  "HR-35": ["employee"], "HR-36": ["employee"], "HR-37": ["employee"],
+  "HR-38": ["manager"], "HR-39": ["employee"], "HR-40": ["employee"],
+  "HR-41": ["manager"]
 };
 // Roles the /sign endpoint accepts, by form code -- mirrors
 // _HR_FORM_SIGN_ROLES in the backend.
@@ -82837,11 +82841,14 @@ var HR_FORM_SIGN_ROLES = {
   "HR-20": ["employee", "manager"], "HR-21": ["employee", "manager"],
   "HR-22": ["employee", "manager"], "HR-23": ["employee", "manager"],
   "HR-24": ["employee", "manager"], "HR-26": ["employee", "manager"],
-  "HR-27": ["employee", "supervisor"], "HR-30": ["employee", "manager"]
+  "HR-27": ["employee", "supervisor"], "HR-30": ["employee", "manager"],
+  "HR-33": ["manager"], "HR-35": ["manager"], "HR-36": ["manager"],
+  "HR-38": ["employee"], "HR-39": ["manager"], "HR-40": ["manager"],
+  "HR-41": ["employee"]
 };
 // Forms a staff member may start themselves -- mirrors
 // HR_FORM_STAFF_STARTABLE in the backend.
-var HR_FORM_STAFF_STARTABLE = ["HR-04", "HR-05", "HR-06", "HR-07", "HR-09", "HR-10", "HR-18", "HR-19", "HR-20", "HR-21", "HR-25", "HR-27", "HR-28", "HR-29", "HR-31"];
+var HR_FORM_STAFF_STARTABLE = ["HR-04", "HR-05", "HR-06", "HR-07", "HR-09", "HR-10", "HR-18", "HR-19", "HR-20", "HR-21", "HR-25", "HR-27", "HR-28", "HR-29", "HR-31", "HR-32", "HR-33", "HR-34", "HR-35", "HR-36", "HR-37", "HR-39", "HR-40"];
 function hrFormDisplayValue(f, value) {
   if (value === null || value === undefined || value === "") return "—";
   if (f.type === "money") return erpMoney(value);
@@ -83672,7 +83679,7 @@ function renderErpHrFormsSection(reload, employees) {
   wrap.appendChild(title);
   var note = document.createElement("p");
   note.className = "admin-orders-empty";
-  note.textContent = "Admin-only. Fill-in HR forms for HR-02 through HR-31 (HR-01, the Employment Application, is not here — hiring goes through a future careers website). A form is a draft until submitted; the submitted data is frozen as version 1, and any later correction creates a new version and supersedes every signature, so the form must be re-signed. Drafts can be deleted; submitted records are never deleted — the paper packet stays the printable fallback. HR-03 is a tracking sheet only: the federal I-9 and W-4 stay official paper, and no I-9 document details are ever stored.";
+  note.textContent = "Admin-only. Fill-in HR forms for HR-02 through HR-41 (HR-01, the Employment Application, is not here — hiring goes through a future careers website). A form is a draft until submitted; the submitted data is frozen as version 1, and any later correction creates a new version and supersedes every signature, so the form must be re-signed. Drafts can be deleted; submitted records are never deleted — the paper packet stays the printable fallback. HR-03 is a tracking sheet only: the federal I-9 and W-4 stay official paper, and no I-9 document details are ever stored.";
   wrap.appendChild(note);
   var packet = document.createElement("p");
   packet.className = "admin-orders-empty";
@@ -84184,7 +84191,7 @@ function renderErpHrFormsSection(reload, employees) {
       }
       // HR-19 / HR-20 / HR-21: record the review decision and
       // the admin review fields (stage "review" in the def).
-      if ((d.form_code === "HR-19" || d.form_code === "HR-20" || d.form_code === "HR-21") && d.status === "in_review") {
+      if ((d.form_code === "HR-19" || d.form_code === "HR-20" || d.form_code === "HR-21" || d.form_code === "HR-32" || d.form_code === "HR-34") && d.status === "in_review") {
         var revWrap = document.createElement("div");
         var revOptions = d.form_code === "HR-19"
           ? [["granted", "Granted"], ["granted_with_alternative", "Granted with alternative"], ["denied", "Denied"]]
@@ -84223,7 +84230,12 @@ function renderErpHrFormsSection(reload, employees) {
           status.textContent = "Deciding…";
           var reviewFields = {};
           Object.keys(revInputs).forEach(function (k) {
-            if (revInputs[k].value.trim()) reviewFields[k] = revInputs[k].value.trim();
+            var v = revInputs[k].value.trim();
+            if (!v) return;
+            var spec = ((revDef && revDef.fields) || []).filter(function (f) { return f.key === k; })[0];
+            if (spec && spec.type === "money") reviewFields[k] = Math.round(parseFloat(v.replace(/[$,]/g, "")) * 100);
+            else if (spec && spec.type === "checkbox") reviewFields[k] = /^(y|yes|true|1)$/i.test(v);
+            else reviewFields[k] = v;
           });
           erpPost("/api/erp/hr/forms/" + d.id + "/decide", {
             decision: revSel.value, notes: revNotes.value,
