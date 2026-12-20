@@ -34042,8 +34042,11 @@ def _hr_role_row(conn, role_id):
 # added at the job posting / hiring stage, not on the role.
 HR_ROLE_SHIFTS = ("Day", "Evening", "Night", "Weekend")
 HR_ROLE_EMPLOYMENT_TYPES = ("Full-time", "Part-time")
-HR_ROLE_CATEGORIES = ("Production", "Event", "Store", "Drivers",
-                      "Management", "Corporate")
+# A-Z (Dec 20, 2026: Warehouse added -- warehouse postings had no
+# category to pick; the whole list is alphabetical everywhere it
+# shows: this enum, the form dropdown, and the error below).
+HR_ROLE_CATEGORIES = ("Corporate", "Drivers", "Event", "Management",
+                      "Production", "Store", "Warehouse")
 
 
 def _hr_role_shifts_parse(value):
@@ -34177,11 +34180,13 @@ def _hr_role_fields(data, current=None):
             if isinstance(data.get("job_category"), str) \
             else data.get("job_category")
         if not isinstance(category, str):
-            return None, ("job_category must be Production, Event,"
-                          " Store, Drivers, Management, Corporate or blank")
+            return None, ("job_category must be Corporate, Drivers,"
+                          " Event, Management, Production, Store,"
+                          " Warehouse or blank")
         if category and category not in HR_ROLE_CATEGORIES:
-            return None, ("job_category must be Production, Event,"
-                          " Store, Drivers, Management, Corporate or blank")
+            return None, ("job_category must be Corporate, Drivers,"
+                          " Event, Management, Production, Store,"
+                          " Warehouse or blank")
         values["job_category"] = category
     current_active = True
     if current is not None:
@@ -37437,7 +37442,8 @@ def hr_create_role():
     applicants), shift (one or more of Day/Evening/Night/Weekend),
     employment_type (Full-time/Part-time, single choice),
     job_category
-    (Production/Event/Store/Drivers/Management), reports_to (<=100,
+    (Corporate/Drivers/Event/Management/Production/Store/Warehouse,
+    A-Z), reports_to (<=100,
     free-text supervisor title -- no link to another role), and the
     three sections whats_in_it_for_you / what_you_bring / job_duties
     (<=5000 each). Status defaults to Active; "status" or "active"
