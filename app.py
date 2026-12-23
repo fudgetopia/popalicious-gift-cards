@@ -86957,13 +86957,15 @@ def erp_acct_update_invoice(invoice_id):
 
 @app.post("/api/erp/accounting/invoices/<int:invoice_id>/send")
 def erp_acct_send_invoice(invoice_id):
-    """Send a wholesale order invoice to the billing person, by hand
-    (Nov 17, 2026). The verify step creates the invoice but never
+    """Send a wholesale invoice to the billing person, by hand
+    (Nov 17, 2026). The verify step creates an order invoice but never
     emails it; the employee sends it from Accounting -> Invoices when
-    they are ready. Only an open invoice linked to a wholesale order
-    can be sent: the billing email comes from the account (billing
-    email, else the account email), the lines from the order. A failed
-    mail send returns 502 and records nothing -- the employee retries.
+    they are ready. An open invoice linked to a wholesale order uses
+    the order lines. A manually created wholesale invoice (Dec 22,
+    2026) uses its own invoice lines and the wholesale account saved
+    on the invoice. Either way, the billing email comes from the
+    account (billing email, else the account email). A failed mail
+    send returns 502 and records nothing -- the employee retries.
     A re-send is allowed and overwrites sent_at."""
     actor, err = _erp_check_perm("accounting.write")
     if err:
@@ -86981,17 +86983,23 @@ def erp_acct_send_invoice(invoice_id):
         "SELECT source_key, ref_id FROM erp_acct_sale_posts"
         " WHERE invoice_id = ? AND kind = 'wholesale'",
         (invoice_id,)).fetchone()
-    if not post:
+    order = None
+    if post:
+        order = conn.execute(
+            "SELECT * FROM erp_wholesale_orders WHERE id = ?",
+            (post["ref_id"],)).fetchone()
+        if not order:
+            conn.close()
+            return jsonify(error="wholesale order not found"), 404
+        account_id = order["account_id"]
+    elif inv["customer_type"] == "wholesale" and inv["customer_id"]:
+        account_id = inv["customer_id"]
+    else:
         conn.close()
         return jsonify(
-            error="only a wholesale order invoice can be sent from here"), 400
-    order = conn.execute("SELECT * FROM erp_wholesale_orders WHERE id = ?",
-                         (post["ref_id"],)).fetchone()
-    if not order:
-        conn.close()
-        return jsonify(error="wholesale order not found"), 404
+            error="this invoice has no wholesale account email to send to"), 400
     acct = conn.execute("SELECT * FROM erp_wholesale_accounts WHERE id = ?",
-                        (order["account_id"],)).fetchone()
+                        (account_id,)).fetchone()
     if not acct:
         conn.close()
         return jsonify(error="wholesale account not found"), 404
@@ -87001,23 +87009,34 @@ def erp_acct_send_invoice(invoice_id):
         conn.close()
         return jsonify(
             error="account has no billing email to send to"), 400
-    lines = conn.execute(
-        "SELECT * FROM erp_wholesale_order_lines WHERE order_id = ?"
-        " ORDER BY id", (order["id"],)).fetchall()
-    if not lines:
-        conn.close()
-        return jsonify(error="wholesale order has no lines"), 400
-    total = sum(li["line_total_cents"] for li in lines)
+    if order:
+        lines = conn.execute(
+            "SELECT * FROM erp_wholesale_order_lines WHERE order_id = ?"
+            " ORDER BY id", (order["id"],)).fetchall()
+        if not lines:
+            conn.close()
+            return jsonify(error="wholesale order has no lines"), 400
+        total = sum(li["line_total_cents"] for li in lines)
+    else:
+        lines = _acct_invoice_dict(inv)["lines"]
+        if not lines:
+            conn.close()
+            return jsonify(error="invoice has no lines"), 400
     # Online payment: mint the pay token (if missing) so the email can
     # carry the no-login pay link. The mint rides on this connection
     # and commits with sent_at below; a failed email rolls it back.
     pay_url = _acct_invoice_pay_url(
         _acct_ensure_invoice_pay_token(conn, inv))
     try:
-        _send_wholesale_invoice_email(
-            (acct["billing_name"] or "").strip(), billing_email,
-            order["order_number"], invoice_id, lines, total,
-            order["po_number"], inv["due_date"], pay_url)
+        if order:
+            _send_wholesale_invoice_email(
+                (acct["billing_name"] or "").strip(), billing_email,
+                order["order_number"], invoice_id, lines, total,
+                order["po_number"], inv["due_date"], pay_url)
+        else:
+            _send_manual_wholesale_invoice_email(
+                (acct["billing_name"] or "").strip(), billing_email,
+                inv, lines, pay_url)
     except Exception as e:
         conn.close()
         return jsonify(error="invoice email failed: %s" % e), 502
@@ -87025,8 +87044,10 @@ def erp_acct_send_invoice(invoice_id):
     conn.execute("UPDATE erp_acct_invoices SET sent_at = ? WHERE id = ?",
                  (now, invoice_id))
     _acct_audit(conn, actor, "invoice.send", "invoice", invoice_id,
-                "#%d sent to %s (order %s)"
-                % (invoice_id, billing_email, order["order_number"]))
+                "#%d sent to %s (%s)"
+                % (invoice_id, billing_email,
+                   "order %s" % order["order_number"] if order
+                   else "manual wholesale invoice"))
     conn.commit()
     row = conn.execute("SELECT * FROM erp_acct_invoices WHERE id = ?",
                        (invoice_id,)).fetchone()
@@ -124168,6 +124189,42 @@ def _send_wholesale_invoice_email(billing_name, billing_email, order_number,
         % (", " + billing_name if billing_name else "", order_number,
            invoice_id, line_rows, dollars(total_cents),
            po_number or "—", due_date or "Net 30", pay_url, pay_url))
+
+
+def _send_manual_wholesale_invoice_email(billing_name, billing_email, inv,
+                                         lines, pay_url):
+    """Invoice created by hand in Accounting for a wholesale account.
+
+    Unlike an order invoice, there is no wholesale order or PO behind
+    it, so the email uses the invoice's own lines and totals and does
+    not claim an order was verified or is going into production. The
+    pay link charges the invoice's current balance."""
+    dollars = lambda c: "$%s" % "{:,.2f}".format(c / 100)
+    line_rows = "".join(
+        "<li>%s &times; %s — %s</li>"
+        % (html.escape(str(line.get("qty", ""))),
+           html.escape(str(line.get("description") or "")),
+           dollars(line.get("amount_cents") or 0))
+        for line in lines if isinstance(line, dict))
+    totals = "Subtotal: %s<br>" % dollars(inv["subtotal_cents"])
+    if inv["tax_cents"]:
+        totals += "Tax: %s<br>" % dollars(inv["tax_cents"])
+    totals += "Total: <strong>%s</strong><br>" % dollars(inv["total_cents"])
+    if inv["balance_cents"] != inv["total_cents"]:
+        totals += "Balance due: <strong>%s</strong><br>" \
+            % dollars(inv["balance_cents"])
+    send_email(
+        billing_email,
+        "Invoice #%d — Pop-A-Licious" % inv["id"],
+        "<p>Hi%s,</p>"
+        "<p>Here is your Pop-A-Licious invoice <strong>#%d</strong>.</p>"
+        "<ul>%s</ul>"
+        "<p>%sDue: %s</p>"
+        "<p>Pay online by card or bank: <a href=\"%s\">%s</a></p>"
+        "<p>Questions? Reply to this email or call us.<br>— Pop-A-Licious</p>"
+        % (", " + html.escape(billing_name) if billing_name else "",
+           inv["id"], line_rows, totals, inv["due_date"] or "Net 30",
+           html.escape(pay_url, quote=True), html.escape(pay_url)))
 
 
 def _send_order_declined_email(to_email, order_number, business_name, note):
