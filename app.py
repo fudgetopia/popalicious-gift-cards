@@ -7340,6 +7340,7 @@ def init_db():
         """
         CREATE TABLE IF NOT EXISTS erp_acct_invoices (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
+            invoice_number TEXT NOT NULL DEFAULT '',
             customer_name TEXT NOT NULL,
             customer_id INTEGER,
             customer_type TEXT NOT NULL DEFAULT 'wholesale',
@@ -9559,6 +9560,19 @@ def init_db():
         if _col not in _invpay_cols:
             conn.execute("ALTER TABLE erp_acct_invoices ADD COLUMN %s %s"
                          % (_col, _ddl))
+    # Migration: full invoice number (Dec 22, 2026) -- QuickBooks doc
+    # number for imported invoices (for example 10407), then the ERP
+    # continues that sequence for new invoices. The internal id stays
+    # the database key and the fallback display for older ERP-native
+    # invoices that predate full numbering.
+    _invnum_cols = [r["name"] for r in conn.execute(
+        "PRAGMA table_info(erp_acct_invoices)").fetchall()]
+    if "invoice_number" not in _invnum_cols:
+        conn.execute("ALTER TABLE erp_acct_invoices ADD COLUMN"
+                     " invoice_number TEXT NOT NULL DEFAULT ''")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_erp_acct_invoices_number"
+        " ON erp_acct_invoices(invoice_number)")
     _paycols = [r["name"] for r in conn.execute(
         "PRAGMA table_info(erp_acct_payments)").fetchall()]
     if "stripe_session_id" not in _paycols:
@@ -86082,8 +86096,45 @@ def erp_acct_backup_restore():
             pass
 
 
+ERP_ACCT_INVOICE_NUMBER_FLOOR = 10423
+
+
+def _acct_invoice_display_number(row):
+    """Full customer-facing invoice number: the QuickBooks doc number
+    for imported invoices and the continued sequence for new ERP
+    invoices. Older ERP-native invoices without a full number fall
+    back to the internal id, marked with # so the two never blur."""
+    try:
+        number = str(row["invoice_number"] or "").strip()
+    except (KeyError, IndexError, TypeError):
+        number = ""
+    if number:
+        return number
+    try:
+        return "#%s" % row["id"]
+    except (KeyError, IndexError, TypeError):
+        return ""
+
+
+def _acct_next_invoice_number(conn):
+    """Next full invoice number in the QuickBooks sequence. The floor
+    is the highest QuickBooks doc number known when full numbering
+    started (10423 on Dec 22, 2026); QuickBooks reconcile backfills
+    doc numbers, so later QuickBooks invoices raise the sequence too."""
+    highest = ERP_ACCT_INVOICE_NUMBER_FLOOR
+    for row in conn.execute(
+            "SELECT invoice_number FROM erp_acct_invoices"
+            " WHERE invoice_number != ''").fetchall():
+        value = str(row["invoice_number"] or "").strip()
+        if value.isdigit():
+            highest = max(highest, int(value))
+    return str(highest + 1)
+
+
 def _acct_invoice_dict(row):
     d = dict(row)
+    d["invoice_number"] = str(d.get("invoice_number") or "")
+    d["display_invoice_number"] = _acct_invoice_display_number(row)
     try:
         d["lines"] = json.loads(row["lines"] or "[]")
     except (ValueError, TypeError):
@@ -86277,7 +86328,8 @@ def erp_acct_list_invoices():
 def _acct_create_invoice_record(conn, actor, customer_name, customer_id,
                                 customer_type, date, due_date, lines,
                                 tax_cents, tax_jurisdiction, qb_id,
-                                allow_credits=False):
+                                allow_credits=False, invoice_number=None,
+                                auto_number=False):
     """Shared invoice creation: validate lines, compute tax when
     tax_cents is None (wholesale auto-post passes 0 explicitly),
     insert the invoice row, post Dr AR / Cr income (+ Cr 2100) via
@@ -86321,15 +86373,19 @@ def _acct_create_invoice_record(conn, actor, customer_name, customer_id,
     if not ar_id or not income_id or (tax and not tax_id):
         return None, "chart of accounts is missing a required account", 500
     now = datetime.now(timezone.utc).isoformat()
+    full_number = str(invoice_number or "").strip()
+    if not full_number and auto_number:
+        full_number = _acct_next_invoice_number(conn)
     conn.execute("SAVEPOINT acct_invoice_create")
     cur = conn.execute(
-        "INSERT INTO erp_acct_invoices (customer_name, customer_id,"
+        "INSERT INTO erp_acct_invoices (invoice_number, customer_name, customer_id,"
         " customer_type, date, due_date, lines, subtotal_cents, tax_cents,"
         " total_cents, balance_cents, status, journal_entry_id, qb_id, tax_jurisdiction, created_at)"
-        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', NULL, ?, ?, ?)",
-        (customer_name, customer_id, customer_type, date, due_date,
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', NULL, ?, ?, ?)",
+        (full_number, customer_name, customer_id, customer_type, date, due_date,
          json.dumps(lines), subtotal, tax, total, total,
-         (qb_id or "").strip() or None, tax_jurisdiction, now))
+         (str(qb_id).strip() if qb_id is not None else "") or None,
+         tax_jurisdiction, now))
     inv_id = cur.lastrowid
     raw = [{"account_id": ar_id, "debit_cents": total, "credit_cents": 0,
             "memo": "Invoice #%d" % inv_id},
@@ -86407,7 +86463,8 @@ def erp_acct_create_invoice():
     inv, error, status = _acct_create_invoice_record(
         conn, actor, customer_name, customer_id, customer_type, date,
         due_date, data.get("lines"), tax, tax_jurisdiction,
-        data.get("qb_id"))
+        data.get("qb_id"), invoice_number=data.get("invoice_number"),
+        auto_number=True)
     if error:
         conn.close()
         return jsonify(error=error), status
@@ -86771,7 +86828,7 @@ def erp_acct_duplicate_invoice(invoice_id):
         inv["customer_type"], today.isoformat(), due, lines,
         inv["tax_cents"],
         inv["tax_jurisdiction"] or ERP_ACCT_TAX_DEFAULT_JURISDICTION,
-        None, allow_credits=allow_credits)
+        None, allow_credits=allow_credits, auto_number=True)
     if error:
         conn.close()
         return jsonify(error=error), status
@@ -87031,7 +87088,8 @@ def erp_acct_send_invoice(invoice_id):
         if order:
             _send_wholesale_invoice_email(
                 (acct["billing_name"] or "").strip(), billing_email,
-                order["order_number"], invoice_id, lines, total,
+                order["order_number"],
+                _acct_invoice_display_number(inv), lines, total,
                 order["po_number"], inv["due_date"], pay_url)
         else:
             _send_manual_wholesale_invoice_email(
@@ -87674,7 +87732,8 @@ def _acct_post_wholesale_sale(conn, actor, order_id, at_verify=False):
         due = date
     inv_row, error, _status = _acct_create_invoice_record(
         conn, actor, acct["name"], acct["id"], "wholesale", date, due,
-        lines, 0, ERP_ACCT_TAX_DEFAULT_JURISDICTION, None)
+        lines, 0, ERP_ACCT_TAX_DEFAULT_JURISDICTION, None,
+        auto_number=True)
     if error:
         return None, None, error
     _acct_record_sale_post(conn, actor, source_key, "wholesale", order_id,
@@ -105074,12 +105133,13 @@ def _acct_migrate_import_run(conn, actor, lists, as_of, snapshot_id=""):
             raise _AcctMigrateFail(
                 "chart of accounts is missing a required account", 500)
         cur = conn.execute(
-            "INSERT INTO erp_acct_invoices (customer_name, customer_id,"
+            "INSERT INTO erp_acct_invoices (invoice_number, customer_name, customer_id,"
             " customer_type, date, due_date, lines, subtotal_cents,"
             " tax_cents, total_cents, balance_cents, status,"
             " journal_entry_id, qb_id, tax_jurisdiction, created_at)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)",
-            (customer_name, customer_id, customer_type, date, due_date,
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)",
+            (str(rec.get("doc_number") or "").strip(),
+             customer_name, customer_id, customer_type, date, due_date,
              json.dumps(lines), subtotal, tax, total, balance, status,
              qb_id, ERP_ACCT_TAX_DEFAULT_JURISDICTION, now))
         inv_id = cur.lastrowid
@@ -116665,7 +116725,8 @@ def erp_route_complete_visit(visit_id):
                      for ln, _item, _price, line_total in priced]
         inv_row, error, _status = _acct_create_invoice_record(
             conn, actor, acct["name"], acct["id"], "wholesale", date, due,
-            inv_lines, 0, ERP_ACCT_TAX_DEFAULT_JURISDICTION, None)
+            inv_lines, 0, ERP_ACCT_TAX_DEFAULT_JURISDICTION, None,
+            auto_number=True)
         if error:
             conn.close()
             return jsonify(error=error), 400
@@ -124161,7 +124222,7 @@ def _send_order_accepted_email(to_email, order_number, business_name):
 
 
 def _send_wholesale_invoice_email(billing_name, billing_email, order_number,
-                                  invoice_id, lines, total_cents, po_number,
+                                  invoice_number, lines, total_cents, po_number,
                                   due_date, pay_url):
     """Invoice for a verified wholesale order, to the billing person.
     Plain HTML summary -- the ERP invoice itself lives in Accounting
@@ -124177,17 +124238,17 @@ def _send_wholesale_invoice_email(billing_name, billing_email, order_number,
         for l in lines)
     send_email(
         billing_email,
-        "Invoice #%d — Pop-A-Licious order %s" % (invoice_id, order_number),
+        "Invoice %s — Pop-A-Licious order %s" % (invoice_number, order_number),
         "<p>Hi%s,</p>"
         "<p>Your Pop-A-Licious wholesale order <strong>%s</strong> has been"
         " verified and is going into production. Your invoice is"
-        " <strong>#%d</strong>.</p>"
+        " <strong>%s</strong>.</p>"
         "<ul>%s</ul>"
         "<p>Total: <strong>%s</strong><br>PO: %s<br>Due: %s</p>"
         "<p>Pay online by card or bank: <a href=\"%s\">%s</a></p>"
         "<p>Questions? Reply to this email or call us.<br>— Pop-A-Licious</p>"
         % (", " + billing_name if billing_name else "", order_number,
-           invoice_id, line_rows, dollars(total_cents),
+           html.escape(str(invoice_number)), line_rows, dollars(total_cents),
            po_number or "—", due_date or "Net 30", pay_url, pay_url))
 
 
@@ -124215,15 +124276,16 @@ def _send_manual_wholesale_invoice_email(billing_name, billing_email, inv,
             % dollars(inv["balance_cents"])
     send_email(
         billing_email,
-        "Invoice #%d — Pop-A-Licious" % inv["id"],
+        "Invoice %s — Pop-A-Licious" % _acct_invoice_display_number(inv),
         "<p>Hi%s,</p>"
-        "<p>Here is your Pop-A-Licious invoice <strong>#%d</strong>.</p>"
+        "<p>Here is your Pop-A-Licious invoice <strong>%s</strong>.</p>"
         "<ul>%s</ul>"
         "<p>%sDue: %s</p>"
         "<p>Pay online by card or bank: <a href=\"%s\">%s</a></p>"
         "<p>Questions? Reply to this email or call us.<br>— Pop-A-Licious</p>"
         % (", " + html.escape(billing_name) if billing_name else "",
-           inv["id"], line_rows, totals, inv["due_date"] or "Net 30",
+           html.escape(_acct_invoice_display_number(inv)),
+           line_rows, totals, inv["due_date"] or "Net 30",
            html.escape(pay_url, quote=True), html.escape(pay_url)))
 
 
@@ -141963,6 +142025,33 @@ def erp_admin_qb_reconcile():
                     pdate, method)
                 _sort_payment_outcome(out)
 
+        # ---- Step B0: full invoice numbers. QuickBooks doc numbers
+        # are the customer-facing invoice numbers (for example 10407);
+        # backfill them onto matched ERP invoices so Accounting shows
+        # the full number instead of only the internal ERP id.
+        invoice_numbers_updated = []
+        for inv in fetched_invoices:
+            if not isinstance(inv, dict):
+                continue
+            norm = _qb_pull_norm_id(inv.get("Id"))
+            erp = erp_by_qb.get(norm)
+            doc_number = str(inv.get("DocNumber") or "").strip()
+            if not erp or not doc_number:
+                continue
+            if str(erp.get("invoice_number") or "").strip() == doc_number:
+                continue
+            invoice_numbers_updated.append({
+                "erp_invoice_id": erp["id"],
+                "qb_invoice_id": norm,
+                "invoice_number": doc_number,
+                "outcome": "would_update" if dry_run else "updated",
+            })
+            if not dry_run:
+                conn.execute(
+                    "UPDATE erp_acct_invoices SET invoice_number = ?"
+                    " WHERE id = ?", (doc_number, erp["id"]))
+                erp["invoice_number"] = doc_number
+
         # ---- Step B: open QB invoices with no ERP counterpart.
         to_import = []
         needs_review = []
@@ -142072,7 +142161,8 @@ def erp_admin_qb_reconcile():
             created, cerr, _cstatus = _acct_create_invoice_record(
                 conn, actor, ws_name, ws_id, "wholesale", row["date"],
                 due, repaired, tax, ERP_ACCT_TAX_DEFAULT_JURISDICTION,
-                norm, allow_credits=True)
+                norm, allow_credits=True,
+                invoice_number=row.get("doc_number"))
             if cerr:
                 needs_review.append(dict(base, reason="create_failed",
                                          detail=cerr))
@@ -142150,6 +142240,12 @@ def erp_admin_qb_reconcile():
             "invoices_to_import": len(to_import),
             "invoices_needs_review": len(needs_review),
             "reverse_items": len(reverse),
+            "invoice_numbers_updated":
+                len([o for o in invoice_numbers_updated
+                     if o["outcome"] == "updated"]),
+            "invoice_numbers_would_update":
+                len([o for o in invoice_numbers_updated
+                     if o["outcome"] == "would_update"]),
             "applied_cents":
                 sum(o.get("amount_cents") or 0 for o in applied
                     if o["outcome"] in ("applied", "would_apply")),
@@ -142172,7 +142268,9 @@ def erp_admin_qb_reconcile():
                                  "flagged": flagged},
                        missing_invoices={"to_import": to_import,
                                          "needs_review": needs_review},
-                       reverse=reverse, summary=summary)
+                       reverse=reverse,
+                       invoice_numbers=invoice_numbers_updated,
+                       summary=summary)
     except Exception as e:
         conn.rollback()
         return jsonify(error="quickbooks reconcile failed: %s" % e,
