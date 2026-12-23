@@ -16709,7 +16709,7 @@ document.getElementById("logoutBtn").addEventListener("click", function () { doL
             tr.appendChild(erpCell("Due", inv.due_date));
             tr.appendChild(erpCell("Total", erpMoney(inv.total_cents)));
             tr.appendChild(erpCell("Balance", erpMoney(inv.balance_cents)));
-            tr.appendChild(erpCell("Status", inv.status + (inv.sent_at ? " · sent " + String(inv.sent_at).slice(0, 10) : "")));
+            tr.appendChild(erpCell("Status", inv.status + (inv.sent_at ? " · Sent " + String(inv.sent_at).slice(0, 10) : " · Not sent")));
             var actionCell = document.createElement("td");
             actionCell.setAttribute("data-label", "Action");
             var printBtn = document.createElement("button");
@@ -16739,18 +16739,24 @@ document.getElementById("logoutBtn").addEventListener("click", function () { doL
               if (inv.customer_type === "wholesale") {
                 var sendBtn = document.createElement("button");
                 sendBtn.type = "button";
-                sendBtn.textContent = "Send invoice";
+                var sendLabel = inv.sent_at ? "Resend invoice" : "Send invoice";
+                var confirmLabel = inv.sent_at ? "Confirm resend" : "Confirm send";
+                sendBtn.textContent = sendLabel;
                 sendBtn.addEventListener("click", function () {
-                  if (sendBtn.textContent === "Send invoice") {
-                    sendBtn.textContent = "Confirm send";
+                  if (sendBtn.textContent === sendLabel) {
+                    sendBtn.textContent = confirmLabel;
                     return;
                   }
                   sendBtn.disabled = true;
-                  erpPost("/api/erp/accounting/invoices/" + encodeURIComponent(String(inv.id)) + "/send", {}).then(function () {
-                    return loadErpAccountingDetail();
+                  sendBtn.textContent = "Sending…";
+                  erpPost("/api/erp/accounting/invoices/" + encodeURIComponent(String(inv.id)) + "/send", {}).then(function (res) {
+                    return loadErpAccountingDetail().then(function () {
+                      setAdminDetailStatus("Invoice #" + inv.id + " sent" +
+                        (res && res.sent_to ? " to " + res.sent_to : "") + ".");
+                    });
                   }).catch(function (error) {
                     sendBtn.disabled = false;
-                    sendBtn.textContent = "Send invoice";
+                    sendBtn.textContent = sendLabel;
                     setAdminDetailStatus(error.message, true);
                   });
                 });
@@ -17137,7 +17143,7 @@ document.getElementById("logoutBtn").addEventListener("click", function () { doL
           var title = document.createElement("p");
           title.textContent = "Edit invoice #" + inv.id + " — " + inv.customer_name
             + " — total " + erpMoney(inv.total_cents) + " · balance " + erpMoney(inv.balance_cents)
-            + (inv.sent_at ? " · sent " + String(inv.sent_at).slice(0, 10) : "");
+            + (inv.sent_at ? " · Sent " + String(inv.sent_at).slice(0, 10) : " · Not sent");
           form.appendChild(title);
           // Dec 7, 2026: the wholesale order behind this invoice
           // (sale-posts link), with a jump back to the Order hub.
