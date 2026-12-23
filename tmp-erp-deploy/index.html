@@ -16517,6 +16517,99 @@ document.getElementById("logoutBtn").addEventListener("click", function () { doL
           }
           return null;
         }
+        function erpShowPrintInvoice(inv) {
+          var view = document.getElementById("erpPrintView");
+          if (!view) {
+            view = document.createElement("div");
+            view.id = "erpPrintView";
+            document.body.appendChild(view);
+          }
+          var esc = erpEscapeHtml;
+          var company = erpState.acctCompany || erpState.companyProfile || {};
+          var companyName = company.legal_name || "Pop-A-Licious";
+          var companyAddress = company.office_address || company.facility_address || "";
+          var status = String(inv.status || "open");
+          var statusLabel = status.charAt(0).toUpperCase() + status.slice(1);
+          var rows = "";
+          (inv.lines || []).forEach(function (line) {
+            rows += "<tr><td>" + esc(line.description || "") + "</td>" +
+              "<td class=\"erp-invoice-print-num\">" + esc(line.qty == null ? "" : line.qty) + "</td>" +
+              "<td class=\"erp-invoice-print-num\">" + erpMoney(line.rate_cents || 0) + "</td>" +
+              "<td class=\"erp-invoice-print-num\">" + erpMoney(line.amount_cents || 0) + "</td></tr>";
+          });
+          if (!rows) {
+            rows = "<tr><td colspan=\"4\">No invoice lines.</td></tr>";
+          }
+          var paidCents = (inv.total_cents || 0) - (inv.balance_cents || 0);
+          var totals = "<div><span>Subtotal</span><strong>" + erpMoney(inv.subtotal_cents || 0) + "</strong></div>";
+          if (inv.tax_cents) {
+            totals += "<div><span>Tax</span><strong>" + erpMoney(inv.tax_cents) + "</strong></div>";
+          }
+          totals += "<div><span>Total</span><strong>" + erpMoney(inv.total_cents || 0) + "</strong></div>";
+          if (paidCents > 0) {
+            totals += "<div><span>Payments / credits applied</span><strong>-" + erpMoney(paidCents) + "</strong></div>";
+          }
+          totals += "<div class=\"erp-invoice-print-due\"><span>Balance due</span><strong>" +
+            erpMoney(inv.balance_cents || 0) + "</strong></div>";
+          var payHtml = "";
+          if (inv.status === "open" && inv.balance_cents > 0 && inv.pay_token) {
+            var payUrl = "https://erp.pop-a-licious.com/#/pay/" + inv.pay_token;
+            payHtml = "<p class=\"erp-invoice-print-pay\">Pay online by card or bank:<br>" +
+              "<a href=\"" + esc(payUrl) + "\">" + esc(payUrl) + "</a></p>";
+          }
+          view.innerHTML =
+            "<div class=\"erp-print-bar\"><button type=\"button\" id=\"erpPrintGo\">Print</button>" +
+            "<button type=\"button\" id=\"erpPrintBack\">Back to invoices</button>" +
+            "<p class=\"erp-print-help\">Print this invoice, or choose Save as PDF in the print window.</p></div>" +
+            "<style>" +
+            "#erpPrintView .erp-invoice-print{max-width:760px;margin:0 auto;background:#fff;color:#111;font-family:Arial,sans-serif;padding:24px;}" +
+            "#erpPrintView .erp-invoice-print-head{display:flex;justify-content:space-between;gap:24px;border-bottom:3px solid #d6336c;padding-bottom:16px;margin-bottom:22px;}" +
+            "#erpPrintView .erp-invoice-print-brand{font-size:30px;font-weight:800;line-height:1.1;}" +
+            "#erpPrintView .erp-invoice-print-company{margin-top:6px;color:#444;line-height:1.45;}" +
+            "#erpPrintView .erp-invoice-print-title{text-align:right;}" +
+            "#erpPrintView .erp-invoice-print-title h1{font-size:32px;margin:0 0 6px;}" +
+            "#erpPrintView .erp-invoice-print-status{display:inline-block;border:1px solid #999;border-radius:999px;padding:2px 10px;font-weight:700;text-transform:uppercase;font-size:12px;}" +
+            "#erpPrintView .erp-invoice-print-meta{display:flex;justify-content:space-between;gap:24px;margin-bottom:22px;line-height:1.5;}" +
+            "#erpPrintView .erp-invoice-print-meta h2{font-size:13px;text-transform:uppercase;letter-spacing:.06em;color:#666;margin:0 0 4px;}" +
+            "#erpPrintView .erp-invoice-print table{width:100%;border-collapse:collapse;}" +
+            "#erpPrintView .erp-invoice-print th,#erpPrintView .erp-invoice-print td{border-bottom:1px solid #ddd;padding:9px 8px;text-align:left;vertical-align:top;}" +
+            "#erpPrintView .erp-invoice-print th{background:#f7f7f7;}" +
+            "#erpPrintView .erp-invoice-print-num{text-align:right !important;white-space:nowrap;}" +
+            "#erpPrintView .erp-invoice-print-totals{width:300px;max-width:100%;margin:18px 0 0 auto;}" +
+            "#erpPrintView .erp-invoice-print-totals div{display:flex;justify-content:space-between;gap:24px;padding:5px 0;}" +
+            "#erpPrintView .erp-invoice-print-due{border-top:2px solid #111;font-size:18px;margin-top:6px;padding-top:10px !important;}" +
+            "#erpPrintView .erp-invoice-print-pay{margin-top:26px;line-height:1.5;word-break:break-all;}" +
+            "#erpPrintView .erp-invoice-print-footer{margin-top:34px;padding-top:14px;border-top:1px solid #ddd;color:#444;line-height:1.5;}" +
+            "@media print{#erpPrintView .erp-invoice-print{max-width:none;padding:0;}}" +
+            "</style>" +
+            "<article class=\"erp-invoice-print\">" +
+            "<header class=\"erp-invoice-print-head\"><div>" +
+            "<div class=\"erp-invoice-print-brand\">Pop-A-Licious</div>" +
+            "<div class=\"erp-invoice-print-company\">" + esc(companyName) +
+            (companyAddress ? "<br>" + esc(companyAddress) : "") +
+            "<br>(725) 200-7300</div></div>" +
+            "<div class=\"erp-invoice-print-title\"><h1>Invoice #" + esc(inv.id) + "</h1>" +
+            "<span class=\"erp-invoice-print-status\">" + esc(statusLabel) + "</span></div></header>" +
+            "<section class=\"erp-invoice-print-meta\"><div><h2>Bill to</h2><strong>" +
+            esc(inv.customer_name || "") + "</strong>" +
+            (inv.wholesale_order_number ? "<br>Wholesale order " + esc(inv.wholesale_order_number) : "") +
+            "</div><div><h2>Invoice date</h2>" + esc(inv.date || "—") +
+            "<h2 style=\"margin-top:12px;\">Due date</h2>" + esc(inv.due_date || "—") +
+            "</div></section>" +
+            "<table><thead><tr><th>Description</th><th class=\"erp-invoice-print-num\">Qty</th>" +
+            "<th class=\"erp-invoice-print-num\">Rate</th><th class=\"erp-invoice-print-num\">Amount</th></tr></thead>" +
+            "<tbody>" + rows + "</tbody></table>" +
+            "<section class=\"erp-invoice-print-totals\">" + totals + "</section>" +
+            payHtml +
+            "<footer class=\"erp-invoice-print-footer\">Questions? Call Pop-A-Licious at (725) 200-7300.<br>" +
+            "Thank you for your business.</footer></article>";
+          document.body.classList.add("erp-printing");
+          window.scrollTo(0, 0);
+          document.getElementById("erpPrintGo").addEventListener("click", function () {
+            window.print();
+          });
+          document.getElementById("erpPrintBack").addEventListener("click", erpHidePrintLabel);
+        }
         function erpAcctInvoicesTable() {
           var table = document.createElement("table");
           table.className = "admin-orders-table";
@@ -16619,6 +16712,13 @@ document.getElementById("logoutBtn").addEventListener("click", function () { doL
             tr.appendChild(erpCell("Status", inv.status + (inv.sent_at ? " · sent " + String(inv.sent_at).slice(0, 10) : "")));
             var actionCell = document.createElement("td");
             actionCell.setAttribute("data-label", "Action");
+            var printBtn = document.createElement("button");
+            printBtn.type = "button";
+            printBtn.textContent = "Print invoice";
+            printBtn.addEventListener("click", function () {
+              erpShowPrintInvoice(inv);
+            });
+            actionCell.appendChild(printBtn);
             if (inv.status === "open") {
               var edit = document.createElement("button");
               edit.type = "button";
@@ -17147,6 +17247,13 @@ document.getElementById("logoutBtn").addEventListener("click", function () { doL
             });
           });
           form.appendChild(copyPayBtn);
+          var printBtn = document.createElement("button");
+          printBtn.type = "button";
+          printBtn.textContent = "Print invoice";
+          printBtn.addEventListener("click", function () {
+            erpShowPrintInvoice(inv);
+          });
+          form.appendChild(printBtn);
           var status = document.createElement("p");
           status.className = "erp-form-status";
           form.appendChild(status);
