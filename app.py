@@ -87052,7 +87052,7 @@ def erp_acct_send_invoice(invoice_id):
     row = conn.execute("SELECT * FROM erp_acct_invoices WHERE id = ?",
                        (invoice_id,)).fetchone()
     conn.close()
-    return jsonify(invoice=_acct_invoice_dict(row))
+    return jsonify(invoice=_acct_invoice_dict(row), sent_to=billing_email)
 
 
 
