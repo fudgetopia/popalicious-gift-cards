@@ -17264,6 +17264,16 @@ document.getElementById("logoutBtn").addEventListener("click", function () { doL
           status.className = "erp-form-status";
           form.appendChild(status);
           function updateTotals() {
+            if (locked) {
+              // Imported invoices can carry negative credit lines. The
+              // stored totals already include them, so show those exact
+              // figures instead of recalculating only positive lines.
+              totals.textContent = "Subtotal " + erpMoney(inv.subtotal_cents || 0) +
+                " · Tax " + erpMoney(inv.tax_cents || 0) +
+                " · Total " + erpMoney(inv.total_cents || 0);
+              submit.disabled = nameInput.value.trim() === "";
+              return;
+            }
             var sub = 0, bad = false, effective = 0;
             lineRows.forEach(function (lr) {
               var hasDesc = lr.desc.value.trim() !== "";
