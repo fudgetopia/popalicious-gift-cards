@@ -10761,7 +10761,7 @@ document.getElementById("logoutBtn").addEventListener("click", function () { doL
           var form = document.createElement("form");
           form.className = "erp-form";
           var title = document.createElement("p");
-          title.textContent = "Issue credit note \u2014 " + inv.customer_name + " \u2014 invoice #" + inv.id + " \u2014 balance " + erpMoney(inv.balance_cents);
+          title.textContent = "Issue credit note \u2014 " + inv.customer_name + " \u2014 invoice " + erpInvoiceDisplayNumber(inv) + " \u2014 balance " + erpMoney(inv.balance_cents);
           form.appendChild(title);
           var note = document.createElement("p");
           note.textContent = "A partial credit reduces the balance and posts a reversing entry (income and sales tax, split by the invoice's tax ratio). The original invoice is never changed except for its balance. Void stays all-or-nothing.";
@@ -11330,7 +11330,7 @@ document.getElementById("logoutBtn").addEventListener("click", function () { doL
           if (!erpState.acctJournal.length) {
             var empty = document.createElement("tr");
             var td = document.createElement("td");
-            td.colSpan = 7;
+            td.colSpan = 8;
             td.textContent = "No journal entries yet.";
             empty.appendChild(td);
             table.appendChild(empty);
@@ -16588,7 +16588,7 @@ document.getElementById("logoutBtn").addEventListener("click", function () { doL
             "<div class=\"erp-invoice-print-company\">" + esc(companyName) +
             (companyAddress ? "<br>" + esc(companyAddress) : "") +
             "<br>(725) 200-7300</div></div>" +
-            "<div class=\"erp-invoice-print-title\"><h1>Invoice #" + esc(inv.id) + "</h1>" +
+            "<div class=\"erp-invoice-print-title\"><h1>Invoice " + esc(erpInvoiceDisplayNumber(inv)) + "</h1>" +
             "<span class=\"erp-invoice-print-status\">" + esc(statusLabel) + "</span></div></header>" +
             "<section class=\"erp-invoice-print-meta\"><div><h2>Bill to</h2><strong>" +
             esc(inv.customer_name || "") + "</strong>" +
@@ -16610,10 +16610,16 @@ document.getElementById("logoutBtn").addEventListener("click", function () { doL
           });
           document.getElementById("erpPrintBack").addEventListener("click", erpHidePrintLabel);
         }
+        function erpInvoiceDisplayNumber(inv) {
+          if (!inv) return "";
+          if (inv.display_invoice_number) return String(inv.display_invoice_number);
+          if (inv.invoice_number) return String(inv.invoice_number);
+          return "#" + inv.id;
+        }
         function erpAcctInvoicesTable() {
           var table = document.createElement("table");
           table.className = "admin-orders-table";
-          // Dec 7, 2026: sortable headings (Customer, Date, Due, Total,
+          // Dec 7, 2026: sortable headings (Customer, Invoice, Date, Due, Total,
           // Balance, Status; Action stays unsorted). Click once sorts
           // ascending, again reverses. The sort lives in erpState so a
           // re-render keeps it; a click reorders the rows in place, so
@@ -16622,6 +16628,7 @@ document.getElementById("logoutBtn").addEventListener("click", function () { doL
           // so the active heading carries a plain arrow.
           var INV_SORTABLE = [
             { label: "Customer", key: "customer_name", kind: "text" },
+            { label: "Invoice", key: "invoice_number", kind: "invoice" },
             { label: "Date", key: "date", kind: "date" },
             { label: "Due", key: "due_date", kind: "date" },
             { label: "Total", key: "total_cents", kind: "cents" },
@@ -16640,6 +16647,9 @@ document.getElementById("logoutBtn").addEventListener("click", function () { doL
             if (spec.kind === "cents") {
               va = Number(a[spec.key]) || 0;
               vb = Number(b[spec.key]) || 0;
+            } else if (spec.kind === "invoice") {
+              va = Number(String(erpInvoiceDisplayNumber(a)).replace(/^#/, "")) || 0;
+              vb = Number(String(erpInvoiceDisplayNumber(b)).replace(/^#/, "")) || 0;
             } else {
               // Dates are ISO strings, so plain text order is date
               // order; customer and status sort case-insensitively.
@@ -16705,6 +16715,7 @@ document.getElementById("logoutBtn").addEventListener("click", function () { doL
             var tr = document.createElement("tr");
             tr.id = "invoice-" + inv.id;
             tr.appendChild(erpCell("Customer", inv.customer_name));
+            tr.appendChild(erpCell("Invoice", erpInvoiceDisplayNumber(inv)));
             tr.appendChild(erpCell("Date", inv.date));
             tr.appendChild(erpCell("Due", inv.due_date));
             tr.appendChild(erpCell("Total", erpMoney(inv.total_cents)));
@@ -16751,7 +16762,7 @@ document.getElementById("logoutBtn").addEventListener("click", function () { doL
                   sendBtn.textContent = "Sending…";
                   erpPost("/api/erp/accounting/invoices/" + encodeURIComponent(String(inv.id)) + "/send", {}).then(function (res) {
                     return loadErpAccountingDetail().then(function () {
-                      setAdminDetailStatus("Invoice #" + inv.id + " sent" +
+                      setAdminDetailStatus("Invoice " + erpInvoiceDisplayNumber(inv) + " sent" +
                         (res && res.sent_to ? " to " + res.sent_to : "") + ".");
                     });
                   }).catch(function (error) {
@@ -17141,7 +17152,7 @@ document.getElementById("logoutBtn").addEventListener("click", function () { doL
           var form = document.createElement("form");
           form.className = "erp-form";
           var title = document.createElement("p");
-          title.textContent = "Edit invoice #" + inv.id + " — " + inv.customer_name
+          title.textContent = "Edit invoice " + erpInvoiceDisplayNumber(inv) + " — " + inv.customer_name
             + " — total " + erpMoney(inv.total_cents) + " · balance " + erpMoney(inv.balance_cents)
             + (inv.sent_at ? " · Sent " + String(inv.sent_at).slice(0, 10) : " · Not sent");
           form.appendChild(title);
@@ -35910,7 +35921,7 @@ function renderErpAccountDetail(body) {
           var numTd = document.createElement("td");
           var link = document.createElement("a");
           link.href = "#/accounting";
-          link.textContent = "#" + inv.id;
+          link.textContent = erpInvoiceDisplayNumber(inv);
           link.addEventListener("click", function (e) {
             e.preventDefault();
             erpGoToInvoice(inv.id);
