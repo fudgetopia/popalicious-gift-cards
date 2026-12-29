@@ -18429,6 +18429,17 @@ def admin_order_create_label(order_id):
 
 def _admin_find_order(conn, order_id):
     """Fetch an order row by friendly number or session ID (for admin label endpoints)."""
+    # The ERP frontend retries a PayPal label as 'paypal:<numeric
+    # paypal_orders row id>', but the orders copy is keyed by
+    # 'paypal:<PayPal order id>'. Resolve the numeric form through
+    # paypal_orders so the retry finds the real copy (and its existing
+    # label) instead of missing it and risking a duplicate purchase.
+    if order_id.startswith("paypal:") and order_id[7:].isdigit():
+        pp = conn.execute(
+            "SELECT paypal_order_id FROM paypal_orders WHERE id = ?",
+            (int(order_id[7:]),)).fetchone()
+        if pp and pp["paypal_order_id"]:
+            order_id = "paypal:%s" % pp["paypal_order_id"]
     if order_id.isdigit():
         return conn.execute(
             "SELECT id, stripe_session_id, email, customer_name, shipping_address,"
@@ -114116,11 +114127,17 @@ def _erp_online_order(conn, source, order_id):
         if not r:
             return None
         # The label for a PayPal website order lives on the orders-table
-        # copy (stripe_session_id 'paypal:<id>'), not on paypal_orders.
+        # copy, not on paypal_orders. The copy's stripe_session_id is
+        # 'paypal:<PayPal order id>' (the alphanumeric id PayPal issued,
+        # stored as paypal_orders.paypal_order_id) -- NOT the numeric
+        # paypal_orders row id. Looking it up by row id found nothing,
+        # so the Order hub said "No shipping label yet" for orders whose
+        # label was already bought and emailed (order #1015, Dec 29).
         lab = conn.execute(
             "SELECT shippo_label_url, shippo_tracking_number,"
             " shippo_label_created_at, shippo_label_error FROM orders"
-            " WHERE stripe_session_id = ?", ("paypal:%d" % r["id"],)).fetchone()
+            " WHERE stripe_session_id = ?",
+            ("paypal:%s" % (r["paypal_order_id"] or ""),)).fetchone()
         return {"source": "paypal", "id": r["id"],
                 "number": "#%d" % (1000 + r["id"]),
                 "customer_name": "",
