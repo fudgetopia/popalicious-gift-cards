@@ -121,40 +121,15 @@ PROMOS = {
         "label": "Newsletter Signup",
         "description": "10% off your order",
     },
-    "FREESHIP50": {
-        "type": "free_shipping", "min_subtotal_cents": 5000,
-        "label": "Free Shipping $50+",
-        "description": "Free shipping on orders of $50 or more",
-    },
-    # Holiday 2026 seasonal codes (user-approved schedule, Oct 14; sitewide
-    # scope confirmed Oct 20). Optional "windows" = inclusive YYYY-MM-DD
-    # pairs in America/Los_Angeles; codes with no "windows" stay always-on.
-    # MERRYPOP15's Nov 27–Dec 1 pause is modeled as TWO windows so the
-    # promo_redemptions one-use-per-email rule still holds across the season.
-    "MERRYPOP15": {
-        "type": "percent", "percent_off": 15,
-        "label": "Holiday Season",
-        "description": "15% off your order",
-        "windows": [["2026-11-10", "2026-11-26"], ["2026-12-02", "2026-12-26"]],
-    },
-    "BLACKPOP25": {
-        "type": "percent", "percent_off": 25,
-        "label": "Black Friday",
-        "description": "25% off your order",
-        "windows": [["2026-11-27", "2026-11-29"]],
-    },
-    "CYBERPOP25": {
-        "type": "percent", "percent_off": 25,
-        "label": "Cyber Monday",
-        "description": "25% off your order",
-        "windows": [["2026-11-30", "2026-12-01"]],
-    },
+    # Holiday 2026 codes (Merry Pop / Black Friday / Cyber Monday) and
+    # the free-shipping code were removed Dec 30, 2026 at the owner's
+    # direction — checkout rejects them as unknown codes.
     # National-day calendar codes (approved Oct 29; site popup advertises
     # them, but they were never in this dict, so checkout rejected them
     # with 404 — fixed Nov 10). One 15%-off code per national day, single-day
     # window = the next occurrence of that month/day on or after 2026-11-10
-    # (Nov 14/26 + Dec 4/30 use 2026, the rest 2027). Same percent mechanics
-    # as MERRYPOP15 — 15% off the order, one use per email via
+    # (Nov 14/26 + Dec 4/30 use 2026, the rest 2027). Percent mechanics:
+    # 15% off the order, one use per email via
     # promo_redemptions. JUNK21 + DESSERT14 ("Any 3 bags for $20") are the
     # bundle entries below (type "bundle", built Nov 10); PIZZAMONTH
     # (October month code, window passed) and the floating first-Saturday
@@ -13440,7 +13415,7 @@ def validate_discount():
             # Optional cart-qualification gate: ?bags=N lets the storefront
             # check the code against the cart before checkout; without it
             # the code validates in-window and checkout enforces the
-            # 3-bag minimum (same as FREESHIP50's $50 gate).
+            # 3-bag minimum at checkout.
             try:
                 bags = int(request.args.get("bags", ""))
             except (TypeError, ValueError):
@@ -17868,7 +17843,6 @@ def abandoned_cart_email_html(items, subtotal_cents):
 {rows}
 <tr><td colspan="2" style="padding:8px 10px;"><strong>Subtotal</strong></td><td style="padding:8px 10px;text-align:right;"><strong>{dollars(subtotal_cents)}</strong></td></tr>
 </table>
-<p>Psst — orders of $50 or more ship FREE with code <strong>FREESHIP50</strong>.</p>
 <p style="text-align:center;"><a href="{checkout_url}" style="display:inline-block;background:#e63946;color:#ffffff;text-decoration:none;padding:14px 28px;border-radius:8px;font-weight:bold;">Complete Your Order</a></p>
 <p>Stay delicious,<br><strong>The Pop-A-Licious Team</strong><br><em>*It&rsquo;s Not Just Butter &amp; Salt!</em> &#x1F37F;</p>
 <p style="font-size:12px;color:#888;">You received this one-time reminder because you entered your email at checkout on pop-a-licious.com. We only send this reminder once per cart. If you no longer wish to receive emails from Pop-A-Licious, reply to this email with "unsubscribe" and we will remove you from our mailing list.</p>
@@ -18940,7 +18914,7 @@ def newsletter_subscribe():
     conn.close()
     if is_new:
         _send_newsletter_welcome_email(email)
-    return jsonify(subscribed=True)
+    return jsonify(subscribed=True, emailed=bool(is_new))
 
 @app.get("/api/marketing/unsubscribe")
 def marketing_unsubscribe():
@@ -18969,44 +18943,6 @@ def marketing_unsubscribe():
 # marketing_campaigns; re-sending the same key is a no-op).
 
 SCHEDULED_CAMPAIGNS = {
-    "xmas2026_launch": {
-        "name": "Holiday 2026 merch drop + MERRYPOP15",
-        "subject": "🎄 Our Holiday Merch Drop Is Here + 15% Off Everything",
-        "html_body": """<h2 style="color:#c0392b;">Merry Popmas! 🎄🍿</h2>
-<p>Our <strong>Holiday 2026 merch drop</strong> just landed — cozy, festive, and
-only here for the season:</p>
-<ul>
-<li><strong>"Merry Popmas" Hoodie</strong> — $55</li>
-<li><strong>"Ugly Sweater" Holiday Tee</strong> — $28</li>
-<li><strong>"Pop! Pop! Hooray!" Holiday Mug</strong> — $18</li>
-<li><strong>"Popcorn Garland" Holiday Socks</strong> — $16</li>
-</ul>
-<p>Plus take <strong>15% off everything</strong> with code
-<strong style="font-size:18px;">MERRYPOP15</strong> at checkout — now through Dec 26.</p>
-<p><a href="https://pop-a-licious.com" style="background:#c0392b;color:#fff;padding:12px 24px;text-decoration:none;border-radius:6px;">Shop the Drop</a></p>
-<p>Stay delicious,<br><strong>The Pop-A-Licious Team</strong><br><em>It's Not Just Butter &amp; Salt!</em> 🍿</p>""",
-    },
-    "xmas2026_blackfriday": {
-        "name": "Black Friday 2026 — BLACKPOP25",
-        "subject": "🖤 Black Friday: 25% Off Everything — Today Only-ish",
-        "html_body": """<h2 style="color:#111;">Black Friday Is Poppin' 🖤🍿</h2>
-<p>Our biggest sale of the year: <strong>25% off EVERYTHING</strong> — popcorn,
-merch, all of it.</p>
-<p>Use code <strong style="font-size:20px;">BLACKPOP25</strong> at checkout.</p>
-<p>Sale runs Nov 27 – Nov 29. When it's gone, it's gone.</p>
-<p><a href="https://pop-a-licious.com" style="background:#111;color:#fff;padding:12px 24px;text-decoration:none;border-radius:6px;">Shop Black Friday</a></p>
-<p>Stay delicious,<br><strong>The Pop-A-Licious Team</strong><br><em>It's Not Just Butter &amp; Salt!</em> 🍿</p>""",
-    },
-    "xmas2026_cybermonday": {
-        "name": "Cyber Monday 2026 — CYBERPOP25",
-        "subject": "💻 Cyber Monday: 25% Off Ends Tonight",
-        "html_body": """<h2 style="color:#111;">Cyber Monday — Last Call 💻🍿</h2>
-<p><strong>25% off EVERYTHING</strong> ends tonight at midnight.</p>
-<p>Use code <strong style="font-size:20px;">CYBERPOP25</strong> at checkout.</p>
-<p>After tonight, our holiday sale drops back to 15% off — don't miss the big one.</p>
-<p><a href="https://pop-a-licious.com" style="background:#111;color:#fff;padding:12px 24px;text-decoration:none;border-radius:6px;">Shop Cyber Monday</a></p>
-<p>Stay delicious,<br><strong>The Pop-A-Licious Team</strong><br><em>It's Not Just Butter &amp; Salt!</em> 🍿</p>""",
-    },
     "xmas2026_shipping_deadline": {
         "name": "Christmas 2026 shipping deadlines",
         "subject": "🎄 Last Days to Order for Christmas Delivery",
@@ -19018,17 +18954,6 @@ merch, all of it.</p>
 </ul>
 <p>After those dates we can't guarantee Christmas delivery — order early!</p>
 <p><a href="https://pop-a-licious.com" style="background:#c0392b;color:#fff;padding:12px 24px;text-decoration:none;border-radius:6px;">Order Now</a></p>
-<p>Stay delicious,<br><strong>The Pop-A-Licious Team</strong><br><em>It's Not Just Butter &amp; Salt!</em> 🍿</p>""",
-    },
-    "xmas2026_last_call": {
-        "name": "Christmas 2026 last call — popcorn",
-        "subject": "⏰ Tomorrow's the Last Day for Christmas Popcorn Delivery",
-        "html_body": """<h2 style="color:#c0392b;">Last Call for Christmas Popcorn ⏰🍿</h2>
-<p><strong>Tomorrow (Dec 16)</strong> is the last day to order popcorn for
-guaranteed Christmas delivery.</p>
-<p>Merch orders have closed for Christmas — but popcorn can still make it!</p>
-<p>Use code <strong>MERRYPOP15</strong> for 15% off.</p>
-<p><a href="https://pop-a-licious.com" style="background:#c0392b;color:#fff;padding:12px 24px;text-decoration:none;border-radius:6px;">Order Popcorn Now</a></p>
 <p>Stay delicious,<br><strong>The Pop-A-Licious Team</strong><br><em>It's Not Just Butter &amp; Salt!</em> 🍿</p>""",
     },
 }
@@ -78823,7 +78748,7 @@ def _validate_subscription_items(raw):
 
 # Automatic free shipping for qualifying subscriptions (user decision
 # Oct 26 2026): a subscription delivery whose bag subtotal is $50+
-# ships free, no code needed — FREESHIP50's threshold, reused. At
+# ships free, no code needed. At
 # checkout the cart total qualifies the whole cart's shipping, and each
 # created record stores that qualification in free_shipping, so renewals
 # qualify the same way every time — even when a single line sits under
