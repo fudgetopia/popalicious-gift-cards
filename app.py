@@ -82262,9 +82262,6 @@ def erp_transfer():
     if not src or not src["active"] or not dst or not dst["active"]:
         conn.close()
         return jsonify(error="valid from_location_id and to_location_id are required"), 400
-    if src["id"] == dst["id"]:
-        conn.close()
-        return jsonify(error="source and destination must differ"), 400
     try:
         qty = float(data.get("qty") or 0)
     except (TypeError, ValueError):
@@ -82297,16 +82294,108 @@ def erp_transfer():
             conn.close()
             return jsonify(error="insufficient stock in bin %s (have %s, need %s)"
                            % (from_code, _erp_fmt_qty(bin_avail), _erp_fmt_qty(qty))), 400
-    _erp_post_movement(conn, item["id"], src["id"], -qty, "transfer_out", actor,
-                       ref_type="transfer", ref_id=group, unit_cost_cents=avg, note=note,
-                       bin_code=from_code)
-    _erp_post_movement(conn, item["id"], dst["id"], qty, "transfer_in", actor,
-                       ref_type="transfer", ref_id=group, unit_cost_cents=avg, note=note,
-                       bin_code=to_code)
+    # Warehouse Scan (Dec 30, 2026): a move inside one location is a
+    # bin-to-bin putaway (unassigned -> bin, bin -> bin, bin ->
+    # unassigned). Same location AND same bin is still refused.
+    if src["id"] == dst["id"] and from_code == to_code:
+        conn.close()
+        return jsonify(error="source and destination must differ -- pick a "
+                             "different location or a different bin"), 400
+    # Lot identity rides the move: an explicit lot_code (scanned case
+    # label / GS1 QR) moves that lot only; otherwise lot-tracked stock
+    # draws FEFO (earliest expiry first, QC-held lots skipped), one
+    # movement pair per lot, exactly like the route van load.
+    lot_code_in = (data.get("lot_code") or "").strip()[:64]
+    draws = []
+    if lot_code_in:
+        if _erp_active_qc_hold(conn, lot_code_in, src["id"]):
+            conn.close()
+            return jsonify(error="lot %s is on QC hold at %s -- held stock "
+                                 "is not moved" % (lot_code_in, src["code"])), 400
+        q = ("SELECT COALESCE(SUM(qty_change), 0) AS q FROM erp_stock_ledger"
+             " WHERE item_id = ? AND location_id = ? AND lot_code = ?")
+        params = [item["id"], src["id"], lot_code_in]
+        if from_code:
+            q += " AND bin_code = ?"
+            params.append(from_code)
+        lot_avail = float(conn.execute(q, params).fetchone()["q"] or 0)
+        if lot_avail + 1e-9 < qty:
+            conn.close()
+            return jsonify(error="insufficient stock of lot %s at %s%s "
+                                 "(have %s, need %s)"
+                           % (lot_code_in, src["code"],
+                              (" bin " + from_code) if from_code else "",
+                              _erp_fmt_qty(lot_avail), _erp_fmt_qty(qty))), 400
+        draws = [(lot_code_in, qty)]
+    elif item["track_lots"]:
+        if from_code:
+            rows = conn.execute(
+                "SELECT l.lot_code, COALESCE(SUM(l.qty_change), 0) AS q,"
+                " COALESCE(MIN(e.expiry_date), '') AS expiry_date,"
+                " MIN(l.created_at) AS first_seen"
+                " FROM erp_stock_ledger l"
+                " LEFT JOIN erp_lots e ON e.lot_code = l.lot_code"
+                "  AND e.location_id = l.location_id"
+                " WHERE l.item_id = ? AND l.location_id = ?"
+                "  AND l.bin_code = ? AND l.lot_code != ''"
+                "  AND NOT EXISTS (SELECT 1 FROM erp_qc_holds h"
+                "   WHERE h.lot_code = l.lot_code"
+                "    AND h.location_id = l.location_id"
+                "    AND h.released_at = '')"
+                " GROUP BY l.lot_code HAVING q > 1e-9"
+                " ORDER BY (expiry_date = ''), expiry_date, first_seen",
+                (item["id"], src["id"], from_code)).fetchall()
+            balances = [(r["lot_code"], float(r["q"])) for r in rows]
+            untracked = float(conn.execute(
+                "SELECT COALESCE(SUM(qty_change), 0) AS q"
+                " FROM erp_stock_ledger WHERE item_id = ?"
+                " AND location_id = ? AND bin_code = ? AND lot_code = ''",
+                (item["id"], src["id"], from_code)).fetchone()["q"] or 0)
+        else:
+            balances = [(c, q) for c, q, _seen in
+                        _erp_lot_balances(conn, item["id"], src["id"])]
+            untracked = float(conn.execute(
+                "SELECT COALESCE(SUM(qty_change), 0) AS q"
+                " FROM erp_stock_ledger WHERE item_id = ?"
+                " AND location_id = ? AND lot_code = ''",
+                (item["id"], src["id"])).fetchone()["q"] or 0)
+        pickable = sum(q for _c, q in balances) + max(untracked, 0)
+        if pickable + 1e-9 < qty:
+            conn.close()
+            return jsonify(error="insufficient pickable stock at %s%s "
+                                 "(have %s, need %s -- QC-held lots are "
+                                 "not moved)"
+                           % (src["code"],
+                              (" bin " + from_code) if from_code else "",
+                              _erp_fmt_qty(pickable), _erp_fmt_qty(qty))), 400
+        remaining = qty
+        for code, bal in balances:
+            if remaining <= 1e-9:
+                break
+            take = min(bal, remaining)
+            draws.append((code, take))
+            remaining -= take
+        if remaining > 1e-9:
+            draws.append(("", remaining))
+    else:
+        draws = [("", qty)]
+    for draw_lot, draw_qty in draws:
+        _erp_post_movement(conn, item["id"], src["id"], -draw_qty,
+                           "transfer_out", actor, ref_type="transfer",
+                           ref_id=group, lot_code=draw_lot,
+                           unit_cost_cents=avg, note=note,
+                           bin_code=from_code)
+        _erp_post_movement(conn, item["id"], dst["id"], draw_qty,
+                           "transfer_in", actor, ref_type="transfer",
+                           ref_id=group, lot_code=draw_lot,
+                           unit_cost_cents=avg, note=note,
+                           bin_code=to_code)
     conn.commit()
     conn.close()
     return jsonify(ok=True, transfer_ref=group, item_id=item["id"],
-                   from_location_id=src["id"], to_location_id=dst["id"], qty=qty)
+                   from_location_id=src["id"], to_location_id=dst["id"],
+                   qty=qty,
+                   lots=[{"lot_code": c, "qty": q} for c, q in draws])
 
 
 # ---------------- WMS depth: bins, pick/pack/ship, cycle counts ----------------
@@ -83317,6 +83406,286 @@ def erp_delete_cycle_count(count_id):
     conn.commit()
     conn.close()
     return jsonify(ok=True)
+
+
+
+# ---------- Warehouse Scan (Dec 30, 2026) ----------
+# One scan screen (Inventory -> Warehouse -> Warehouse Scan) over the
+# existing registers: RECEIVE posts through the PO receive endpoint,
+# PICK through pick-lists, MOVE through /api/erp/transfer. Only two
+# pieces needed backend help: (1) receivers with inventory.receive may
+# not hold purchasing.read, so the open-PO list for the scan screen is
+# gated on inventory.receive; (2) a multi-item scan count applies
+# atomically -- every line is re-checked against current on-hand
+# (location or bin) before anything posts, so stock that moved since
+# the count started refuses the whole apply with a recount message
+# instead of silently adjusting on a stale preview. Applying writes
+# an adjusted cycle-count row per line (the audit record) plus a
+# count_correction ledger adjustment per non-zero variance -- never a
+# silent on-hand edit.
+
+
+@app.get("/api/erp/warehouse-scan/open-pos")
+def erp_warehouse_scan_open_pos():
+    actor, err = _erp_check_perm("inventory.receive")
+    if err:
+        return err
+    conn = db()
+    rows = conn.execute(
+        "SELECT * FROM erp_purchase_orders"
+        " WHERE status IN ('sent', 'partial') ORDER BY id DESC").fetchall()
+    out = []
+    for po in rows:
+        if "is_drop_ship" in po.keys() and po["is_drop_ship"]:
+            continue
+        lines = conn.execute(
+            "SELECT l.*, i.sku, i.name AS item_name, i.type AS item_type,"
+            " i.unit AS item_unit, i.barcode AS item_barcode"
+            " FROM erp_po_lines l JOIN erp_items i ON i.id = l.item_id"
+            " WHERE l.po_id = ? ORDER BY l.id", (po["id"],)).fetchall()
+        open_lines = []
+        for l in lines:
+            d = dict(l)
+            d["qty_remaining"] = (float(l["qty_ordered"] or 0)
+                                  - float(l["qty_received"] or 0))
+            if d["qty_remaining"] > 1e-9:
+                open_lines.append(d)
+        if not open_lines:
+            continue
+        summary = _erp_po_summary(conn, po)
+        summary["lines"] = open_lines
+        out.append(summary)
+    vendors = [{"id": v["id"], "name": v["name"]} for v in conn.execute(
+        "SELECT id, name FROM erp_vendors WHERE active = 1 ORDER BY name")]
+    conn.close()
+    return jsonify(purchase_orders=out, vendors=vendors)
+
+
+
+@app.post("/api/erp/warehouse-scan/vendor-delivery")
+def erp_warehouse_scan_vendor_delivery():
+    """Receive an ingredient/vendor delivery with no PO (Warehouse Scan).
+
+    POs in this ERP carry popcorn only, so ingredient deliveries
+    (Gold Medal, Walmart) have always used the vendor-delivery path.
+    This is that same receipt at a warehouse location: the vendor must
+    be an existing active vendor (never invented), stock posts as
+    purchase_receipt at the item's current average cost (no invented
+    cost), lot-tracked items get a delivery lot when none is supplied,
+    and an optional bin puts the stock away. Gated inventory.receive.
+    """
+    actor, err = _erp_check_perm("inventory.receive")
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    conn = db()
+    loc = _erp_get_location(conn, data.get("location_id"))
+    if not loc or not loc["active"]:
+        conn.close()
+        return jsonify(error="valid location_id is required"), 400
+    vendor = None
+    try:
+        vendor_id = int(data.get("vendor_id") or 0)
+    except (TypeError, ValueError):
+        vendor_id = 0
+    if vendor_id:
+        vendor = conn.execute(
+            "SELECT * FROM erp_vendors WHERE id = ?", (vendor_id,)).fetchone()
+    if not vendor or not vendor["active"]:
+        conn.close()
+        return jsonify(error="pick an existing active vendor -- create "
+                             "the vendor in Purchasing first"), 400
+    ddate = (data.get("delivery_date") or "").strip() or \
+        datetime.now(timezone.utc).date().isoformat()
+    if not _legal_valid_date(ddate):
+        conn.close()
+        return jsonify(error="delivery_date must be YYYY-MM-DD"), 400
+    today = datetime.now(timezone.utc).date().isoformat()
+    if ddate > today:
+        conn.close()
+        return jsonify(error="delivery_date cannot be in the future"), 400
+    raw_lines = data.get("lines")
+    if not isinstance(raw_lines, list) or not raw_lines:
+        conn.close()
+        return jsonify(error="lines must be a non-empty list"), 400
+    cleaned = []
+    for i, ln in enumerate(raw_lines, 1):
+        ln = ln or {}
+        item = _erp_get_item(conn, ln.get("item_id"))
+        if not item or not item["active"]:
+            conn.close()
+            return jsonify(error="line %d: unknown item" % i), 400
+        try:
+            qty = float(ln.get("qty"))
+        except (TypeError, ValueError):
+            conn.close()
+            return jsonify(error="line %d: qty must be a number" % i), 400
+        if qty <= 0:
+            conn.close()
+            return jsonify(error="line %d: qty must be greater than zero" % i), 400
+        unit = (ln.get("unit") or item["unit"] or "each").strip()
+        cup_oz, _src = _erp_cup_weight_oz(dict(item))
+        stock_qty = _erp_convert_qty(qty, unit, item["unit"], cup_oz,
+                                     dict(item).get("grams_each"))
+        if stock_qty is None:
+            conn.close()
+            return jsonify(error="line %d: unit '%s' cannot be converted "
+                                 "to the item's unit '%s'"
+                           % (i, unit, item["unit"])), 400
+        lot_code = (ln.get("lot_code") or "").strip()
+        if len(lot_code) > 64:
+            conn.close()
+            return jsonify(error="line %d: lot_code is too long" % i), 400
+        expiry = (ln.get("expiry_date") or "").strip()
+        if expiry and not _legal_valid_date(expiry):
+            conn.close()
+            return jsonify(error="line %d: expiry_date must be YYYY-MM-DD" % i), 400
+        bin_code, berr = _erp_validate_bin(conn, ln.get("bin_id"), loc["id"])
+        if berr:
+            conn.close()
+            return jsonify(error="line %d: %s" % (i, berr)), 400
+        cleaned.append({"item": dict(item), "qty": qty, "unit": unit,
+                        "stock_qty": stock_qty, "lot_code": lot_code,
+                        "expiry_date": expiry, "bin_code": bin_code})
+    group = "WD-" + secrets.token_hex(4).upper()
+    lines_out = []
+    for ln in cleaned:
+        item = ln["item"]
+        lot_code = ln["lot_code"]
+        if not lot_code and item["track_lots"]:
+            lot_code = "%s-%d" % (group, item["id"])
+        avg = int(item["avg_cost_cents"] or 0)
+        _erp_post_movement(
+            conn, item["id"], loc["id"], ln["stock_qty"],
+            "purchase_receipt", actor, ref_type="warehouse_delivery",
+            ref_id=group, lot_code=lot_code, unit_cost_cents=avg,
+            note="Warehouse delivery %s from %s" % (group, vendor["name"]),
+            bin_code=ln["bin_code"])
+        if lot_code or ln["expiry_date"]:
+            conn.execute(
+                "INSERT INTO erp_lots (lot_code, item_id, supplier_lot,"
+                " received_date, expiry_date, location_id)"
+                " VALUES (?, ?, '', ?, ?, ?)",
+                (lot_code, item["id"], ddate, ln["expiry_date"], loc["id"]))
+        lines_out.append({"item_id": item["id"], "sku": item["sku"],
+                          "qty": ln["qty"], "unit": ln["unit"],
+                          "stock_qty": ln["stock_qty"],
+                          "lot_code": lot_code,
+                          "expiry_date": ln["expiry_date"],
+                          "bin_code": ln["bin_code"]})
+    conn.commit()
+    conn.close()
+    return jsonify(ok=True, delivery_ref=group, vendor_id=vendor["id"],
+                   vendor_name=vendor["name"], location_id=loc["id"],
+                   lines=lines_out), 201
+
+
+@app.post("/api/erp/warehouse-scan/count-apply")
+def erp_warehouse_scan_count_apply():
+    actor, err = _erp_check_perm("inventory.adjust")
+    if err:
+        return err
+    data = request.get_json(force=True) or {}
+    conn = db()
+    loc = _erp_get_location(conn, data.get("location_id"))
+    if not loc or not loc["active"]:
+        conn.close()
+        return jsonify(error="valid location_id is required"), 400
+    bin_id = data.get("bin_id")
+    bin_code, berr = _erp_validate_bin(conn, bin_id, loc["id"])
+    if berr:
+        conn.close()
+        return jsonify(error=berr), 400
+    bin_key = int(bin_id) if bin_id not in (None, "") else None
+    lines_in = data.get("lines") or []
+    if not lines_in:
+        conn.close()
+        return jsonify(error="at least one counted line is required"), 400
+    # Validate EVERY line before writing anything (all-or-nothing).
+    todo = []
+    seen = set()
+    for i, entry in enumerate(lines_in, 1):
+        entry = entry or {}
+        item = _erp_get_item(conn, entry.get("item_id"))
+        if not item or not item["active"]:
+            conn.close()
+            return jsonify(error="line %d: valid item_id is required" % i), 400
+        if item["id"] in seen:
+            conn.close()
+            return jsonify(error="line %d: %s is counted twice -- combine "
+                                 "it into one counted qty"
+                           % (i, item["sku"])), 400
+        seen.add(item["id"])
+        try:
+            counted = float(entry.get("counted_qty"))
+        except (TypeError, ValueError):
+            conn.close()
+            return jsonify(error="line %d: counted_qty must be a number" % i), 400
+        if counted < 0:
+            conn.close()
+            return jsonify(error="line %d: counted_qty can't be negative" % i), 400
+        current = (_erp_bin_on_hand(conn, item["id"], loc["id"], bin_code)
+                   if bin_code else _erp_on_hand(conn, item["id"], loc["id"]))
+        expected = entry.get("expected_on_hand")
+        if expected not in (None, ""):
+            try:
+                expected = float(expected)
+            except (TypeError, ValueError):
+                conn.close()
+                return jsonify(error="line %d: expected_on_hand must be a "
+                                     "number" % i), 400
+            if abs(expected - current) > 1e-9:
+                conn.close()
+                return jsonify(
+                    error="stock moved since this count started: %s at %s%s "
+                          "is now %s (count started at %s) -- recount "
+                          "before applying"
+                          % (item["sku"], loc["code"],
+                             (" bin " + bin_code) if bin_code else "",
+                             _erp_fmt_qty(current), _erp_fmt_qty(expected))), 409
+        variance = counted - current
+        if bin_code:
+            loc_total = _erp_on_hand(conn, item["id"], loc["id"])
+            if loc_total + variance < -1e-9:
+                conn.close()
+                return jsonify(error="applying this count would drive %s "
+                                     "negative at %s (have %s, variance %s) "
+                                     "-- recount"
+                               % (item["sku"], loc["code"],
+                                  _erp_fmt_qty(loc_total),
+                                  _erp_fmt_qty(variance))), 400
+        todo.append((item, counted, current, variance))
+    now = datetime.now(timezone.utc).isoformat()
+    results = []
+    adjusted = 0
+    for item, counted, current, variance in todo:
+        ledger_id = None
+        if abs(variance) > 1e-9:
+            ledger_id = _erp_post_movement(
+                conn, item["id"], loc["id"], variance, "adjustment", actor,
+                ref_type="reason", ref_id="count_correction",
+                unit_cost_cents=int(item["avg_cost_cents"] or 0),
+                note="Warehouse Scan count at %s%s"
+                     % (loc["code"], (" bin " + bin_code) if bin_code else ""),
+                bin_code=bin_code)
+            adjusted += 1
+        cur = conn.execute(
+            "INSERT INTO erp_cycle_counts (location_id, bin_id, item_id,"
+            " on_hand_at_count, counted_qty, variance_threshold, status,"
+            " counted_by, counted_at, confirmed_by, confirmed_at,"
+            " adjustment_ledger_id, note, created_by, created_at)"
+            " VALUES (?, ?, ?, ?, ?, NULL, 'adjusted', ?, ?, ?, ?, ?, ?, ?, ?)",
+            (loc["id"], bin_key, item["id"], current, counted, actor, now,
+             actor, now, ledger_id, "Warehouse Scan count", actor, now))
+        results.append({"item_id": item["id"], "sku": item["sku"],
+                        "counted_qty": counted, "on_hand_before": current,
+                        "variance": variance,
+                        "cycle_count_id": cur.lastrowid,
+                        "adjustment_ledger_id": ledger_id})
+    conn.commit()
+    conn.close()
+    return jsonify(ok=True, location_id=loc["id"], bin_code=bin_code,
+                   adjusted_lines=adjusted, lines=results)
 
 
 # ---------- Tier 1 module 9: warehouse depth (slotting, pick ----------
@@ -105865,11 +106234,19 @@ def erp_po_receive(po_id):
     if berr:
         conn.close()
         return jsonify(error=berr), 400
-    # Validate everything before writing (all-or-nothing).
+    # Validate everything before writing (all-or-nothing). Warehouse
+    # Scan (Dec 30, 2026): each entry may carry its own lot_code /
+    # expiry_date / bin_id (one scanned package at a time); entries
+    # without them fall back to the receipt-wide values, exactly as
+    # before. The same PO line may appear more than once (two lots of
+    # one ingredient) -- the remaining check is cumulative across the
+    # whole receipt, so split entries can never over-receive together.
     todo = []
+    staged_by_line = {}
     for entry in req_lines:
+        entry = entry or {}
         try:
-            line_id = int((entry or {}).get("line_id") or 0)
+            line_id = int(entry.get("line_id") or 0)
         except (TypeError, ValueError):
             line_id = 0
         line = by_id.get(line_id)
@@ -105882,19 +106259,32 @@ def erp_po_receive(po_id):
             conn.close()
             return jsonify(error="qty_received must be a number"), 400
         remaining = float(line["qty_ordered"]) - float(line["qty_received"])
-        if qty <= 0 or qty > remaining + 1e-9:
+        already = staged_by_line.get(line["id"], 0)
+        if qty <= 0 or already + qty > remaining + 1e-9:
             conn.close()
             return jsonify(
                 error="qty_received for line %d must be between 0 and %s"
-                      % (line["id"], _erp_fmt_qty(remaining))), 400
-        todo.append((line, qty))
+                      % (line["id"],
+                         _erp_fmt_qty(max(remaining - already, 0)))), 400
+        staged_by_line[line["id"]] = already + qty
+        entry_bin = bin_code
+        if entry.get("bin_id") not in (None, ""):
+            entry_bin, berr = _erp_validate_bin(conn, entry.get("bin_id"),
+                                                loc["id"])
+            if berr:
+                conn.close()
+                return jsonify(error=berr), 400
+        todo.append((line, qty,
+                     (entry.get("lot_code") or "").strip()[:64] or lot_code_in,
+                     (entry.get("expiry_date") or "").strip() or expiry_date,
+                     entry_bin))
     total_ordered_value = sum(
         float(l["qty_ordered"]) * int(l["unit_cost_cents"]) for l in lines)
-    total_receipt_qty = sum(qty for _, qty in todo)
+    total_receipt_qty = sum(qty for _l, qty, _lot, _exp, _bin in todo)
     freight = int(po["freight_cents"] or 0)
     today = datetime.now(timezone.utc).date().isoformat()
     received = []
-    for line, qty in todo:
+    for line, qty, entry_lot, entry_expiry, entry_bin in todo:
         unit_cost = int(line["unit_cost_cents"])
         if total_ordered_value > 0:
             alloc = freight * (qty * unit_cost) / total_ordered_value
@@ -105904,23 +106294,25 @@ def erp_po_receive(po_id):
             alloc = 0
         landed = unit_cost + int(round(alloc / qty)) if qty else unit_cost
         new_avg = _erp_new_avg_cost(conn, line["item_id"], qty, landed)
-        lot_code = lot_code_in or ("%s-L%d" % (po["po_number"], line["id"]))
+        lot_code = entry_lot or ("%s-L%d" % (po["po_number"], line["id"]))
         _erp_post_movement(conn, line["item_id"], loc["id"], qty, "purchase_receipt",
                            actor, ref_type="po", ref_id=po["po_number"],
                            lot_code=lot_code, unit_cost_cents=landed,
                            note="PO %s receive" % po["po_number"],
-                           bin_code=bin_code)
+                           bin_code=entry_bin)
         conn.execute("UPDATE erp_items SET avg_cost_cents = ? WHERE id = ?",
                      (new_avg, line["item_id"]))
         conn.execute("UPDATE erp_po_lines SET qty_received = qty_received + ? WHERE id = ?",
                      (qty, line["id"]))
-        if lot_code or expiry_date:
+        if lot_code or entry_expiry:
             conn.execute(
                 "INSERT INTO erp_lots (lot_code, item_id, supplier_lot, received_date,"
                 " expiry_date, location_id) VALUES (?, ?, '', ?, ?, ?)",
-                (lot_code, line["item_id"], today, expiry_date, loc["id"]),
+                (lot_code, line["item_id"], today, entry_expiry, loc["id"]),
             )
         received.append({"line_id": line["id"], "qty_received": qty,
+                         "lot_code": lot_code, "expiry_date": entry_expiry,
+                         "bin_code": entry_bin,
                          "landed_unit_cost_cents": landed,
                          "new_avg_cost_cents": new_avg})
     remaining_total = conn.execute(
