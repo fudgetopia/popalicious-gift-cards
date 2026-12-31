@@ -592,6 +592,140 @@ button { font-family: inherit; }
         .erp-register input, .erp-register select { font-size: 16px;
           min-height: 48px; padding: 10px 12px; }
       }
+
+      /* ============ Mobile audit fixes (Dec 30, 2026) ============
+         Full every-tab audit at 360/390/768px. The responsive base
+         above was container-scoped (.erp-form/.erp-toolbar/table
+         buttons); controls outside those containers stayed small,
+         inputs had no min-height, .erp-table had no CSS at all,
+         the public sign/pay pages squeezed into one flex row, and
+         an unwrapped HR analytics table pushed the HR page ~2000px
+         wide at every width. Fixes are layout-only. */
+      /* Public no-login pages: stack, don't squeeze into one row. */
+      #hrFormSignView, #invoicePayView { flex-direction: column;
+        align-items: stretch; justify-content: flex-start;
+        max-width: 560px; margin: 0 auto; min-height: 100dvh; }
+      #hrFormSignView h1, #invoicePayView h1 { font-size: 26px; }
+      #hrFormSignView p, #invoicePayView p { overflow-wrap: anywhere; }
+      #hrFormSignView input, #hrFormSignView textarea,
+      #invoicePayView input, #invoicePayView textarea {
+        font-size: 16px; min-height: 44px; width: 100%;
+        padding: 10px 12px; border: 2px solid var(--ink); }
+      #hrFormSignView input[type="checkbox"],
+      #invoicePayView input[type="checkbox"] { width: 22px; height: 22px;
+        min-height: 0; padding: 0; }
+      #hrFormSignView button, #invoicePayView button { min-height: 44px;
+        padding: 10px 18px; font-weight: 800; cursor: pointer; }
+      #hrFormSignView label, #invoicePayView label { display: flex;
+        align-items: center; gap: 10px; min-height: 44px; }
+      /* Marketing .erp-table: swipe like every other table. */
+      .erp-table { display: block; overflow-x: auto;
+        -webkit-overflow-scrolling: touch; max-width: 100%;
+        border-collapse: collapse; }
+      .erp-table th, .erp-table td { white-space: nowrap;
+        padding: 10px 12px; text-align: left; }
+      /* Accounting line-editor rows wrap instead of overflowing. */
+      .erp-acct-line { display: flex; flex-wrap: wrap; gap: 8px;
+        align-items: center; margin: 6px 0; min-width: 0; }
+      .erp-acct-line select, .erp-acct-line input { min-width: 0; }
+      /* Contain unwrapped wide tables (HR analytics, accounting
+         payroll/invoices at desktop) inside their card/form. */
+      .erp-form, .dash-panel, .admin-orders-wrap { min-width: 0; }
+      .erp-form > div, .dash-panel > div { min-width: 0; max-width: 100%; }
+      .admin-orders-table { max-width: 100%; }
+      .erp-form .admin-orders-table:not(.admin-orders-wrap .admin-orders-table),
+      .dash-panel .admin-orders-table:not(.admin-orders-wrap .admin-orders-table) {
+        display: block; overflow-x: auto;
+        -webkit-overflow-scrolling: touch; }
+      /* Unwrapped tables anywhere in main (accounting payroll /
+         invoices overflowed even at 1280px) scroll in place. */
+      .app-main .admin-orders-table:not(.admin-orders-wrap .admin-orders-table) {
+        display: block; overflow-x: auto;
+        -webkit-overflow-scrolling: touch; }
+      .erp-form label { min-width: 0; max-width: 100%; }
+      .erp-form select { max-width: 100%; }
+      /* Long unbreakable text wraps instead of clipping/overflowing. */
+      .chat-msg, .erp-compact-title, .app-main h2, .app-main h3,
+      .erp-detail-meta span, .admin-orders-empty, .app-status {
+        overflow-wrap: anywhere; }
+      img { max-width: 100%; }
+      @media (max-width: 1100px) {
+        /* Touch sizes through iPad landscape, not just <=900px. */
+        button { min-height: 44px; }
+        input, select, textarea { font-size: 16px; }
+        /* Bare controls outside form/toolbar/table containers too. */
+        input:not([type="checkbox"]):not([type="radio"]):not([type="hidden"]),
+        select, textarea { min-height: 44px; padding: 8px 10px; }
+        .app-main a { display: inline-block; min-height: 44px;
+          padding-top: 10px; padding-bottom: 10px; }
+        .erp-form label input, .erp-form label select { min-width: 0; }
+        .erp-form input, .erp-form select, .erp-toolbar input,
+        .erp-toolbar select, .admin-orders-table input,
+        .admin-orders-table select, .erp-table input,
+        .erp-table select, .erp-modal input, .erp-modal select,
+        .erp-compact-search, .erp-po-line input, .erp-po-line select,
+        .erp-acct-line input, .erp-acct-line select,
+        .chat-input-row input { min-height: 44px; padding: 8px 10px; }
+        .erp-compact-search { border: 2px solid var(--ink); }
+        input[type="checkbox"], input[type="radio"] {
+          width: 22px; height: 22px; flex: 0 0 auto; }
+        .erp-form label { min-height: 44px; }
+        .erp-compact-title { min-height: 44px; padding: 10px 0; }
+        .erp-show-all-btn { min-height: 44px; padding: 8px 14px; }
+        .erp-form button.erp-perm-grant { min-height: 44px;
+          padding: 8px 12px; }
+        .erp-rich-toolbar button { min-height: 44px; min-width: 44px; }
+        .erp-rich-toolbar select { min-height: 44px; font-size: 16px; }
+        .chat-close { width: 44px; height: 44px; }
+        .chat-quick button, .chat-result, .chat-sop-link {
+          min-height: 44px; }
+        .chat-input-row button { min-height: 44px; }
+        .login-tab, .login-card input { min-height: 44px; }
+        .pw-eye { width: 44px; height: 44px; padding: 0; }
+        .link-btn { min-height: 44px; padding: 10px 6px; }
+        #viewStorefrontLink { display: inline-block; padding: 12px 0; }
+        .erp-whscan-btn.small { min-height: 44px; }
+        .erp-whscan-scaninput { min-width: 0; }
+        .ws-topbar { flex-wrap: wrap; }
+        .ws-topbar button { min-height: 44px; }
+        .ws-bar .ws-total { min-width: 0; overflow-wrap: anywhere; }
+        .ws-bar button { flex: 0 0 auto; }
+        body.erp-wholesale .erp-topbar { display: none; }
+      }
+      @media (max-width: 900px) {
+        /* Sticky topbar must not cover section-jump headings or the
+           Warehouse Scan status bar. */
+        .app-main h2, .app-main h3, .app-main h4 {
+          scroll-margin-top: 72px; }
+        .erp-whscan-status { top: 60px; }
+        .ws-topbar { top: 0; }
+        /* Poppy FAB clearance at page bottom. */
+        .app-main { padding-bottom: 96px; }
+      }
+      @media (max-width: 640px) {
+        .chat-panel { left: 12px; right: 12px; width: auto; }
+        .erp-modal-overlay { padding: 12px; }
+        .erp-modal { padding: 16px; max-height: calc(100dvh - 24px); }
+        .erp-form textarea { width: 100%; min-width: 0; }
+        .erp-form label { flex-wrap: wrap; }
+        .erp-form label textarea { flex: 1 1 100%; }
+        .erp-form label input:not([type="checkbox"]):not([type="radio"]),
+        .erp-form label select { flex: 1; min-width: 0 !important; }
+        .erp-acct-line select { flex: 1 1 100%; }
+        .erp-acct-line input { flex: 1 1 90px; }
+        .erp-board-flavor { font-size: 34px; }
+        .erp-board-flavor .erp-board-left { font-size: 44px; }
+        .erp-board-line button { min-height: 44px; }
+        .erp-scan-box input { width: 100%; min-width: 0; }
+        .erp-register .erp-flavor-grid { flex: 1 1 100%; }
+        .erp-register-ticket {
+          padding-bottom: calc(10px + env(safe-area-inset-bottom)); }
+        .admin-stat-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+        .admin-stat-card { min-height: 0; padding: 14px; gap: 8px; }
+        .admin-stat-value { font-size: 22px; }
+        .dash-chart-labels span:nth-child(even) { display: none; }
+        body.erp-printing #erpPrintView { padding: 120px 12px 24px; }
+      }
 </style>
 </head>
 <body>
@@ -938,6 +1072,7 @@ function enterApp() {
   // Wholesale customers get a customer-only shell: no ERP nav at all.
   var nav = document.getElementById("erpSidebar");
   if (nav) nav.style.display = s.role === "wholesale" ? "none" : "";
+  document.body.classList.toggle("erp-wholesale", s.role === "wholesale");
   var brand = document.querySelector(".app-brand");
   if (brand) brand.textContent = s.role === "wholesale" ? "Pop-A-Licious Wholesale" : "Pop-A-Licious ERP";
   var vsLink = document.getElementById("viewStorefrontLink");
@@ -25937,6 +26072,7 @@ function erpProdSchedConfirm(list) {
 function erpBackButton(label, onBack) {
   var btn = document.createElement("button");
   btn.type = "button";
+  btn.className = "erp-back";
   btn.textContent = label || "← Back";
   btn.addEventListener("click", onBack);
   return btn;
@@ -29066,7 +29202,7 @@ function erpPrintScreenZoom() {
   if (!labelEl.offsetWidth) return;
   var zw = (window.innerWidth - 24) / labelEl.offsetWidth;
   var zh = (window.innerHeight - 130) / labelEl.offsetHeight;
-  var z = Math.max(1, Math.min(zw, zh, 2.5));
+  var z = Math.min(zw, zh, 2.5); /* shrink to fit phones too */
   st.textContent = "@media screen{#erpPrintView " + sel + "{zoom:" + z + ";}}";
 }
 function erpHidePrintLabel() {
