@@ -30849,8 +30849,9 @@ function erpShowPrintBoxLabels(data) {
   view.innerHTML = "<div class=\"erp-print-bar\">" +
     "<button type=\"button\" id=\"erpPrintGo\">Print box labels</button>" +
     "<button type=\"button\" id=\"erpPrintBack\">Back to order</button></div>" +
-    "<p class=\"erp-print-help\">" + data.total_boxes + " box label(s), 4×6 in, " +
-    "based on " + esc(data.basis) + " quantities. In the print dialog pick the " +
+    "<p class=\"erp-print-help\">" + (data.labels_count || data.total_boxes) +
+    " box label(s) of " + data.total_boxes + " boxes, 4×6 in. " +
+    "In the print dialog pick the " +
     "Zebra ZT420, 4×6 paper, margins Minimum (or None).</p>" +
     "<style>" +
     "@page{size:4in 6in;margin:0}" +
@@ -30918,7 +30919,7 @@ function erpRenderOrderHubPack(body, o, id, source, onRefresh) {
   table.className = "admin-orders-table";
   var thead = document.createElement("thead");
   var hr = document.createElement("tr");
-  ["Flavor", "Ordered", "Picked", "Remaining", "Shipped", "Backordered"].forEach(function (c) {
+  ["Flavor", "Ordered", "Picked", "Remaining", "Shipped", "Backordered", "Labels"].forEach(function (c) {
     var th = document.createElement("th");
     th.textContent = c;
     hr.appendChild(th);
@@ -30928,7 +30929,46 @@ function erpRenderOrderHubPack(body, o, id, source, onRefresh) {
   var tbody = document.createElement("tbody");
   var pickInputs = {};
   var shipInputs = {};
-  o.lines.forEach(function (l) {
+  /* Jan 1, 2027 (DJ): Pick & pack list A-Z, box numbering follows the
+     same A-Z order, per-flavor label printing next to each flavor, and
+     no labels until Remaining is 0 (that flavor for its own labels,
+     the whole order for the full set). */
+  var boxBtnRef = null;
+  function fetchBoxLabels(flavor, btn) {
+    btn.disabled = true;
+    setAdminDetailStatus("Preparing box labels…");
+    erpGet("/api/erp/wholesale-orders/" + encodeURIComponent(String(id)) +
+      "/box-labels" + (flavor ? "?flavor=" + encodeURIComponent(flavor) : ""))
+      .then(function (data) {
+        setAdminDetailStatus((data.labels_count || data.total_boxes) +
+          " box label(s) ready.");
+        erpShowPrintBoxLabels(data);
+        applyLabelGates();
+      }).catch(function (error) {
+        setAdminDetailStatus(error.message, true);
+        applyLabelGates();
+      });
+  }
+  function applyLabelGates() {
+    var allDone = true;
+    packRows.forEach(function (r) {
+      var done = r.ordered > 0 && (r.ordered - r.pickedNow()) === 0;
+      if (!done) allDone = false;
+      if (r.labelBtn) {
+        r.labelBtn.disabled = !done;
+        r.labelBtn.title = done ? "Print this flavor's box labels"
+          : "Remaining must be 0 before printing labels";
+      }
+    });
+    if (boxBtnRef) {
+      boxBtnRef.disabled = !allDone;
+      boxBtnRef.title = allDone ? "Print all box labels"
+        : "Remaining must be 0 on every flavor before printing labels";
+    }
+  }
+  o.lines.slice().sort(function (a, b) {
+    return String(a.flavor_name || "").localeCompare(String(b.flavor_name || ""));
+  }).forEach(function (l) {
     var ordered = Number(l.qty_bags) || 0;
     var picked = Number(l.qty_picked) || 0;
     var shipped = Number(l.qty_shipped) || 0;
@@ -30958,6 +30998,7 @@ function erpRenderOrderHubPack(body, o, id, source, onRefresh) {
       pickInputs[l.id].addEventListener("input", function () {
         remTd.textContent = erpQty(ordered - (Number(pickInputs[l.id].value) || 0));
         applyHideCompleted();
+        applyLabelGates();
       });
     }
     var shipTd = document.createElement("td");
@@ -30973,6 +31014,16 @@ function erpRenderOrderHubPack(body, o, id, source, onRefresh) {
     }
     tr.appendChild(shipTd);
     tr.appendChild(erpCell("Backordered", erpQty(ordered - shipped)));
+    var labelTd = document.createElement("td");
+    var flavorBtn = document.createElement("button");
+    flavorBtn.type = "button";
+    flavorBtn.textContent = "Print labels";
+    flavorBtn.addEventListener("click", function () {
+      fetchBoxLabels(l.flavor_name, flavorBtn);
+    });
+    labelTd.appendChild(flavorBtn);
+    tr.appendChild(labelTd);
+    packRows[packRows.length - 1].labelBtn = flavorBtn;
     tbody.appendChild(tr);
   });
   table.appendChild(tbody);
@@ -30988,21 +31039,10 @@ function erpRenderOrderHubPack(body, o, id, source, onRefresh) {
   var boxBtn = document.createElement("button");
   boxBtn.type = "button";
   boxBtn.textContent = "Print box labels";
-  boxBtn.addEventListener("click", function () {
-    boxBtn.disabled = true;
-    setAdminDetailStatus("Preparing box labels…");
-    erpGet("/api/erp/wholesale-orders/" + encodeURIComponent(String(id)) + "/box-labels")
-      .then(function (data) {
-        boxBtn.disabled = false;
-        setAdminDetailStatus(data.total_boxes + " box label(s) ready (" +
-          data.basis + " quantities).");
-        erpShowPrintBoxLabels(data);
-      }).catch(function (error) {
-        boxBtn.disabled = false;
-        setAdminDetailStatus(error.message, true);
-      });
-  });
+  boxBtn.addEventListener("click", function () { fetchBoxLabels("", boxBtn); });
   bar.appendChild(boxBtn);
+  boxBtnRef = boxBtn;
+  applyLabelGates();
   if (canWrite) {
     if (["shipped", "picked_up", "cancelled"].indexOf(o.status) === -1) {
       var pickBtn = document.createElement("button");
