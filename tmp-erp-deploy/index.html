@@ -30815,6 +30815,33 @@ function erpRenderOrderHubPack(body, o, id, source, onRefresh) {
   var h = document.createElement("h3");
   h.textContent = "Pick & pack";
   body.appendChild(h);
+  /* Dec 31, 2026 (DJ): hide fully picked lines while working a long
+     order (Faire 15 flavors). Display only -- lines, picked/ship
+     inputs and the packing slip are untouched, so Ship partial still
+     ships hidden lines at their entered quantities. */
+  var hideBar = document.createElement("div");
+  hideBar.className = "erp-toolbar";
+  var hideLabel = document.createElement("label");
+  var hideBox = document.createElement("input");
+  hideBox.type = "checkbox";
+  hideLabel.appendChild(hideBox);
+  var hideText = document.createElement("span");
+  hideText.textContent = " Hide completed lines";
+  hideLabel.appendChild(hideText);
+  hideBar.appendChild(hideLabel);
+  body.appendChild(hideBar);
+  var packRows = [];
+  function applyHideCompleted() {
+    var hidden = 0;
+    packRows.forEach(function (r) {
+      var done = r.ordered > 0 && r.pickedNow() >= r.ordered;
+      r.tr.style.display = (hideBox.checked && done) ? "none" : "";
+      if (hideBox.checked && done) hidden++;
+    });
+    hideText.textContent = " Hide completed lines" +
+      (hidden ? " (" + hidden + " hidden)" : "");
+  }
+  hideBox.addEventListener("change", applyHideCompleted);
   var wrap = document.createElement("div");
   wrap.className = "admin-orders-wrap";
   var table = document.createElement("table");
@@ -30849,7 +30876,20 @@ function erpRenderOrderHubPack(body, o, id, source, onRefresh) {
       pickTd.textContent = erpQty(picked);
     }
     tr.appendChild(pickTd);
-    tr.appendChild(erpCell("Remaining", erpQty(ordered - picked)));
+    var remTd = erpCell("Remaining", erpQty(ordered - picked));
+    tr.appendChild(remTd);
+    packRows.push({
+      tr: tr, ordered: ordered,
+      pickedNow: function () {
+        return pickInputs[l.id] ? (Number(pickInputs[l.id].value) || 0) : picked;
+      }
+    });
+    if (pickInputs[l.id]) {
+      pickInputs[l.id].addEventListener("input", function () {
+        remTd.textContent = erpQty(ordered - (Number(pickInputs[l.id].value) || 0));
+        applyHideCompleted();
+      });
+    }
     var shipTd = document.createElement("td");
     if (canWrite && (o.status === "ready" || o.status === "partially_shipped")) {
       var si = document.createElement("input");
