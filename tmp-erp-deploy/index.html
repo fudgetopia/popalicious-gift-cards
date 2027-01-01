@@ -30832,7 +30832,8 @@ function erpShowPrintBoxLabels(data) {
       "<div class=\"bl-tag\">POPCORN! IT'S NOT JUST BUTTER &amp; SALT</div>" +
       "<div class=\"bl-rule\"></div>" +
       "<div class=\"bl-box\">BOX " + b.box + " OF " + data.total_boxes + "</div>" +
-      "<div class=\"bl-order\">Order " + esc(data.order_number) + "</div>" +
+      (data.customer_name
+        ? "<div class=\"bl-order\">" + esc(data.customer_name) + "</div>" : "") +
       "<div class=\"bl-rule thin\"></div>" + rows +
       "<div class=\"bl-foot\"><span>Total in box</span><b>" +
         erpQty(b.total_bags) + " bags</b></div>" +
