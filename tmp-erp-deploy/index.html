@@ -30808,6 +30808,76 @@ function erpShowPrintShippoLabel(o) {
   window.scrollTo(0, 0);
 }
 
+/* ---------- Merged box/case labels (Jan 1, 2027) ----------
+   One 4x6 label per 12-bag box from Pick & pack: Box X of Y, order,
+   customer, contents, lot + best-by (case-label traceability merged
+   in, DJ approved the preview). No barcode -- bag UPC never on a case. */
+function erpShowPrintBoxLabels(data) {
+  var esc = erpEscapeHtml;
+  var labels = "";
+  (data.boxes || []).forEach(function (b) {
+    var rows = "";
+    (b.contents || []).forEach(function (c) {
+      rows += "<div class=\"bl-row\"><span>" + esc(c.flavor_name) + "</span><b>" +
+        erpQty(c.qty) + " bags</b></div>" +
+        ((c.lot_code || c.best_by)
+          ? "<div class=\"bl-lot\">" +
+            (c.lot_code ? "LOT " + esc(c.lot_code) : "") +
+            (c.lot_code && c.best_by ? " · " : "") +
+            (c.best_by ? "BEST BY " + esc(c.best_by) : "") + "</div>"
+          : "");
+    });
+    labels += "<div class=\"boxlabel\">" +
+      "<div class=\"bl-brand\">POP-A-LICIOUS</div>" +
+      "<div class=\"bl-tag\">POPCORN! IT'S NOT JUST BUTTER &amp; SALT</div>" +
+      "<div class=\"bl-rule\"></div>" +
+      "<div class=\"bl-box\">BOX " + b.box + " OF " + data.total_boxes + "</div>" +
+      "<div class=\"bl-order\">Order " + esc(data.order_number) +
+        (data.customer_name ? " · " + esc(data.customer_name) : "") + "</div>" +
+      "<div class=\"bl-rule thin\"></div>" + rows +
+      "<div class=\"bl-foot\"><span>Total in box</span><b>" +
+        erpQty(b.total_bags) + " bags</b></div>" +
+      "<div class=\"bl-packed\">Packed " + esc(data.packed_display || "") + "</div>" +
+      "</div>";
+  });
+  var view = document.getElementById("erpPrintView");
+  if (!view) {
+    view = document.createElement("div");
+    view.id = "erpPrintView";
+    document.body.appendChild(view);
+  }
+  view.innerHTML = "<div class=\"erp-print-bar\">" +
+    "<button type=\"button\" id=\"erpPrintGo\">Print box labels</button>" +
+    "<button type=\"button\" id=\"erpPrintBack\">Back to order</button></div>" +
+    "<p class=\"erp-print-help\">" + data.total_boxes + " box label(s), 4×6 in, " +
+    "based on " + esc(data.basis) + " quantities. In the print dialog pick the " +
+    "Zebra ZT420, 4×6 paper, margins Minimum (or None).</p>" +
+    "<style>" +
+    "@page{size:4in 6in;margin:0}" +
+    "#erpPrintView .boxlabel{box-sizing:border-box;width:4in;height:6in;" +
+    "padding:5mm;color:#1B2A4A;font-family:Arial,sans-serif;display:flex;" +
+    "flex-direction:column;page-break-after:always;border:2px solid #1B2A4A}" +
+    "#erpPrintView .boxlabel:last-child{page-break-after:auto}" +
+    ".bl-brand{text-align:center;font-weight:900;font-size:19pt;letter-spacing:.5px}" +
+    ".bl-tag{text-align:center;font-size:8pt;color:#CE1126;font-weight:700;letter-spacing:1px}" +
+    ".bl-rule{border-top:2px solid #1B2A4A;margin:10px 0}" +
+    ".bl-rule.thin{border-top:1px solid #ccc}" +
+    ".bl-box{text-align:center;font-weight:900;font-size:26pt}" +
+    ".bl-order{text-align:center;font-size:11pt;margin-top:2px}" +
+    ".bl-row{display:flex;justify-content:space-between;font-size:14pt;line-height:1.7}" +
+    ".bl-lot{font-size:9pt;color:#555}" +
+    ".bl-foot{margin-top:auto;border-top:1px solid #ccc;padding-top:8px;" +
+    "display:flex;justify-content:space-between;font-size:11pt}" +
+    ".bl-packed{font-size:9pt;color:#555;margin-top:4px}" +
+    "</style>" + labels;
+  document.body.classList.add("erp-printing");
+  window.scrollTo(0, 0);
+  document.getElementById("erpPrintGo").addEventListener("click", function () {
+    window.print();
+  });
+  document.getElementById("erpPrintBack").addEventListener("click", erpHidePrintLabel);
+}
+
 /* ---------- Order hub 5-pack: pick / pack / ship / label ---------- */
 function erpRenderOrderHubPack(body, o, id, source, onRefresh) {
   if (!o.lines || !o.lines.length) return;
@@ -30915,6 +30985,24 @@ function erpRenderOrderHubPack(body, o, id, source, onRefresh) {
   slipBtn.textContent = "Packing slip";
   slipBtn.addEventListener("click", function () { erpShowPrintWholesalePackingSlip(o); });
   bar.appendChild(slipBtn);
+  var boxBtn = document.createElement("button");
+  boxBtn.type = "button";
+  boxBtn.textContent = "Print box labels";
+  boxBtn.addEventListener("click", function () {
+    boxBtn.disabled = true;
+    setAdminDetailStatus("Preparing box labels…");
+    erpGet("/api/erp/wholesale-orders/" + encodeURIComponent(String(id)) + "/box-labels")
+      .then(function (data) {
+        boxBtn.disabled = false;
+        setAdminDetailStatus(data.total_boxes + " box label(s) ready (" +
+          data.basis + " quantities).");
+        erpShowPrintBoxLabels(data);
+      }).catch(function (error) {
+        boxBtn.disabled = false;
+        setAdminDetailStatus(error.message, true);
+      });
+  });
+  bar.appendChild(boxBtn);
   if (canWrite) {
     if (["shipped", "picked_up", "cancelled"].indexOf(o.status) === -1) {
       var pickBtn = document.createElement("button");
