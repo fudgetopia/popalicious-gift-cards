@@ -127075,15 +127075,18 @@ def _erp_box_label_split(items, per_box=12):
 def erp_wholesale_order_box_labels(order_id):
     """Merged box/case labels for a wholesale order (Jan 1, 2027, DJ).
 
-    One 4x6 label per 12-bag box: Box X of Y, order, customer, contents
-    per flavor, plus lot code + best-by from the batches linked to the
-    order (the case-label traceability data, merged in). No barcode --
-    the bag UPC never goes on a case. Quantities come from picked bags
-    when any picking has been saved, otherwise the ordered quantities
-    (print ahead). Lot prints only when a linked batch matches the
-    flavor. Best-by auto-fills 6 months out from the day the case/batch
-    was done (linked batch completed_at; packed/print day when no batch
-    is linked) -- DJ, Jan 1, 2027.
+    One 4x6 label per 12-bag box: Box X of Y, customer name (no order
+    number), contents per flavor, plus lot code + best-by from the
+    batches linked to the order (the case-label traceability data,
+    merged in). No barcode -- the bag UPC never goes on a case.
+    Flavors are A-Z and box numbering follows that A-Z order, matching
+    the Pick & pack list. Labels print only when Remaining is 0: the
+    whole order for the full set, or that flavor for ?flavor=<name>
+    individual labels (box numbers stay the global A-Z numbers, total
+    stays the order total). Lot prints only when a linked batch
+    matches the flavor. Best-by auto-fills 6 months out from the day
+    the case/batch was done (linked batch completed_at; packed/print
+    day when no batch is linked) -- DJ, Jan 1, 2027.
     """
     actor, err = _erp_check_perm("orders.read")
     if err:
@@ -127097,9 +127100,25 @@ def erp_wholesale_order_box_labels(order_id):
     acct = conn.execute("SELECT name FROM erp_wholesale_accounts WHERE id = ?",
                         (w["account_id"],)).fetchone()
     lines = conn.execute(
-        "SELECT * FROM erp_wholesale_order_lines WHERE order_id = ? ORDER BY id",
+        "SELECT * FROM erp_wholesale_order_lines WHERE order_id = ?"
+        " ORDER BY flavor_name COLLATE NOCASE, id",
         (order_id,)).fetchall()
-    any_picked = any(float(l["qty_picked"] or 0) > 0 for l in lines)
+    flavor = (request.args.get("flavor") or "").strip()
+    # Remaining gate (DJ, Jan 1, 2027): no labels until Remaining is 0.
+    gate_lines = [l for l in lines
+                  if not flavor
+                  or (l["flavor_name"] or "").strip().lower() == flavor.lower()]
+    if flavor and not gate_lines:
+        conn.close()
+        return jsonify(error="flavor not on this order"), 404
+    remaining = sum(max(float(l["qty_bags"] or 0)
+                        - float(l["qty_picked"] or 0), 0) for l in gate_lines)
+    if remaining > 0:
+        conn.close()
+        return jsonify(error="Remaining must be 0 before printing labels"
+                       " (%s bag(s) still to pick%s)"
+                       % (_erp_fmt_qty(remaining),
+                          " for " + flavor if flavor else "")), 400
     # Lot/best-by by flavor from batches linked to this order.
     lot_by_flavor = {}
     for lk in conn.execute(
@@ -127122,7 +127141,9 @@ def erp_wholesale_order_box_labels(order_id):
             entry["best_bys"].append(best_by)
     items = []
     for l in lines:
-        qty = float(l["qty_picked"] or 0) if any_picked else float(l["qty_bags"] or 0)
+        # Remaining is 0 for the gated scope, so picked == ordered;
+        # box numbering is built from the full A-Z order either way.
+        qty = float(l["qty_bags"] or 0)
         if qty <= 0:
             continue
         info = lot_by_flavor.get((l["flavor_name"] or "").strip().lower(), {})
@@ -127140,21 +127161,28 @@ def erp_wholesale_order_box_labels(order_id):
         })
     if not items:
         conn.close()
-        return jsonify(error="nothing picked or ordered to label"), 400
+        return jsonify(error="nothing ordered to label"), 400
     boxes = _erp_box_label_split(items, _ERP_CASE_BAGS)
     conn.close()
+    numbered = [{"box": n + 1, "contents": contents,
+                 "total_bags": sum(c["qty"] for c in contents)}
+                for n, contents in enumerate(boxes)]
+    if flavor:
+        numbered = [b for b in numbered
+                    if any((c["flavor_name"] or "").strip().lower()
+                           == flavor.lower() for c in b["contents"])]
     return jsonify(
         order_number=w["order_number"],
         customer_name=acct["name"] if acct else "",
-        basis="picked" if any_picked else "ordered",
+        basis="picked",
+        flavor=flavor,
         per_box=_ERP_CASE_BAGS,
         total_boxes=len(boxes),
+        labels_count=len(numbered),
         total_bags=sum(i["qty"] for i in items),
         packed_display=_erp_fmt_us_date(
             datetime.now(timezone.utc).date().isoformat()),
-        boxes=[{"box": n + 1, "contents": contents,
-                "total_bags": sum(c["qty"] for c in contents)}
-               for n, contents in enumerate(boxes)])
+        boxes=numbered)
 
 
 @app.post("/api/erp/wholesale-orders/<int:order_id>/pick")
