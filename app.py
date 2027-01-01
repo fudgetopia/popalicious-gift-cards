@@ -111790,6 +111790,29 @@ def _erp_fmt_us_date(iso_date):
     return d.strftime("%m/%d/%Y")
 
 
+def _erp_expiry_six_months(iso_date):
+    """Expiration auto-fill (DJ, Jan 1, 2027): 6 months out from the
+    day the case/batch was done. 'YYYY-MM-DD...' -> 'YYYY-MM-DD' six
+    calendar months later (day clamped to the target month's last
+    day); blank/unparseable -> ''."""
+    if not iso_date:
+        return ""
+    try:
+        d = datetime.strptime(str(iso_date)[:10], "%Y-%m-%d").date()
+    except (TypeError, ValueError):
+        return ""
+    month = d.month + 6
+    year = d.year + (month - 1) // 12
+    month = (month - 1) % 12 + 1
+    # Last day of target month.
+    if month == 12:
+        nxt = datetime(year + 1, 1, 1).date()
+    else:
+        nxt = datetime(year, month + 1, 1).date()
+    last_day = (nxt - timedelta(days=1)).day
+    return datetime(year, month, min(d.day, last_day)).date().isoformat()
+
+
 def _erp_case_label_data(conn, batch):
     """Case-label payload for a completed batch, derived at print time.
 
@@ -111797,10 +111820,11 @@ def _erp_case_label_data(conn, batch):
     bag net weight come from the recipe's serving data (serving_grams x
     servings_per_bag / 28.3495, bag weight rounded to 0.1 oz first, then
     the case weight is 12 x that rounded bag weight — the same math as
-    the approved preview builder). The lot code and the best-by date come
-    from the batch as stored at completion: the stored expiry_date is the
-    source of truth and is NEVER recomputed here (not every flavor keeps
-    6 months). No per-flavor config: a new recipe prints immediately.
+    the approved preview builder). The lot code comes from the batch.
+    Best-by auto-fills to 6 months out from the day the batch/case was
+    done (completed_at; DJ, Jan 1, 2027), falling back to the stored
+    expiry_date only when there is no completion date. No per-flavor
+    config: a new recipe prints immediately.
     Missing serving data -> no net weight on the label (blank, never
     invented).
     """
@@ -111860,8 +111884,11 @@ def _erp_case_label_data(conn, batch):
         "lot_code": batch["lot_code"] or "",
         "packed": (batch["completed_at"] or "")[:10],
         "packed_display": _erp_fmt_us_date((batch["completed_at"] or "")[:10]),
-        "best_by": batch["expiry_date"] or "",
-        "best_by_display": _erp_fmt_us_date(batch["expiry_date"]),
+        "best_by": (_erp_expiry_six_months(batch["completed_at"])
+                    or batch["expiry_date"] or ""),
+        "best_by_display": _erp_fmt_us_date(
+            _erp_expiry_six_months(batch["completed_at"])
+            or batch["expiry_date"]),
         "case_qty_bags": _ERP_CASE_BAGS,
         "bag_net_oz": bag_net_oz,
         "case_net_oz": case_net_oz,
@@ -127053,8 +127080,10 @@ def erp_wholesale_order_box_labels(order_id):
     order (the case-label traceability data, merged in). No barcode --
     the bag UPC never goes on a case. Quantities come from picked bags
     when any picking has been saved, otherwise the ordered quantities
-    (print ahead). Lot/best-by print only when a linked batch matches
-    the flavor; never invented.
+    (print ahead). Lot prints only when a linked batch matches the
+    flavor. Best-by auto-fills 6 months out from the day the case/batch
+    was done (linked batch completed_at; packed/print day when no batch
+    is linked) -- DJ, Jan 1, 2027.
     """
     actor, err = _erp_check_perm("orders.read")
     if err:
@@ -127074,7 +127103,8 @@ def erp_wholesale_order_box_labels(order_id):
     # Lot/best-by by flavor from batches linked to this order.
     lot_by_flavor = {}
     for lk in conn.execute(
-            "SELECT b.lot_code, b.expiry_date, r.name AS recipe_name"
+            "SELECT b.lot_code, b.expiry_date, b.completed_at,"
+            " r.name AS recipe_name"
             " FROM erp_batch_orders bo"
             " JOIN erp_production_batches b ON b.id = bo.batch_id"
             " LEFT JOIN erp_recipes r ON r.id = b.recipe_id"
@@ -127086,20 +127116,27 @@ def erp_wholesale_order_box_labels(order_id):
         entry = lot_by_flavor.setdefault(key, {"lots": [], "best_bys": []})
         if lk["lot_code"] and lk["lot_code"] not in entry["lots"]:
             entry["lots"].append(lk["lot_code"])
-        if lk["expiry_date"] and lk["expiry_date"] not in entry["best_bys"]:
-            entry["best_bys"].append(lk["expiry_date"])
+        best_by = (_erp_expiry_six_months(lk["completed_at"])
+                   or lk["expiry_date"] or "")
+        if best_by and best_by not in entry["best_bys"]:
+            entry["best_bys"].append(best_by)
     items = []
     for l in lines:
         qty = float(l["qty_picked"] or 0) if any_picked else float(l["qty_bags"] or 0)
         if qty <= 0:
             continue
         info = lot_by_flavor.get((l["flavor_name"] or "").strip().lower(), {})
+        best_bys = info.get("best_bys") or []
+        if not best_bys:
+            # No linked batch: the case is done the day it is packed,
+            # so best-by auto-fills 6 months from today.
+            best_bys = [_erp_expiry_six_months(
+                datetime.now(timezone.utc).date().isoformat())]
         items.append({
             "flavor_name": l["flavor_name"],
             "qty": int(qty),
             "lot_code": ", ".join(info.get("lots") or []),
-            "best_by": ", ".join(
-                _erp_fmt_us_date(d) for d in (info.get("best_bys") or [])),
+            "best_by": ", ".join(_erp_fmt_us_date(d) for d in best_bys),
         })
     if not items:
         conn.close()
