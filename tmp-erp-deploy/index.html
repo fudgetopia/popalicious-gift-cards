@@ -30816,16 +30816,15 @@ function erpShowPrintBoxLabels(data) {
   var esc = erpEscapeHtml;
   var labels = "";
   (data.boxes || []).forEach(function (b) {
-    var rows = "";
+    var bands = "";
+    var lots = [];
+    var bestBys = [];
     (b.contents || []).forEach(function (c) {
-      rows += "<div class=\"bl-row\"><span>" + esc(c.flavor_name) + "</span><b>" +
-        erpQty(c.qty) + " bags</b></div>" +
-        ((c.lot_code || c.best_by)
-          ? "<div class=\"bl-lot\">" +
-            (c.lot_code ? "LOT " + esc(c.lot_code) : "") +
-            (c.lot_code && c.best_by ? " · " : "") +
-            (c.best_by ? "BEST BY " + esc(c.best_by) : "") + "</div>"
-          : "");
+      bands += "<div class=\"bl-band\"><div class=\"bl-flavor\">" +
+        esc(c.flavor_name) + "</div><div class=\"bl-qty\">QTY: " +
+        erpQty(c.qty) + " BAGS</div></div>";
+      if (c.lot_code && lots.indexOf(c.lot_code) === -1) lots.push(c.lot_code);
+      if (c.best_by && bestBys.indexOf(c.best_by) === -1) bestBys.push(c.best_by);
     });
     labels += "<div class=\"boxlabel\">" +
       "<div class=\"bl-brand\">POP-A-LICIOUS</div>" +
@@ -30834,10 +30833,16 @@ function erpShowPrintBoxLabels(data) {
       "<div class=\"bl-box\">BOX " + b.box + " OF " + data.total_boxes + "</div>" +
       (data.customer_name
         ? "<div class=\"bl-order\">" + esc(data.customer_name) + "</div>" : "") +
-      "<div class=\"bl-rule thin\"></div>" + rows +
-      "<div class=\"bl-foot\"><span>Total in box</span><b>" +
-        erpQty(b.total_bags) + " bags</b></div>" +
-      "<div class=\"bl-packed\">Packed " + esc(data.packed_display || "") + "</div>" +
+      bands +
+      "<div class=\"bl-grid\">" +
+      "<div><b>PACKED</b><br>" + esc(data.packed_display || "—") + "</div>" +
+      "<div><b>BEST BY</b><br>" + esc(bestBys.join(", ") || "—") + "</div>" +
+      "<div><b>LOT</b><br>" + esc(lots.join(", ") || "—") + "</div>" +
+      "<div><b>TOTAL IN BOX</b><br>" + erpQty(b.total_bags) + " bags</div>" +
+      "</div>" +
+      "<div class=\"bl-foot\">Pop-A-Licious · 6290 McLeod Dr, Suite 120, " +
+      "Las Vegas, NV 89120<br>pop-a-licious.com · (725) 200-7300<br>" +
+      "<b>Keep dry · Store in a cool, dry place</b></div>" +
       "</div>";
   });
   var view = document.getElementById("erpPrintView");
@@ -30853,19 +30858,21 @@ function erpShowPrintBoxLabels(data) {
     "@page{size:A6;margin:0}" +
     "#erpPrintView .boxlabel{box-sizing:border-box;width:105mm;height:148mm;" +
     "padding:5mm;color:#1B2A4A;font-family:Arial,sans-serif;display:flex;" +
-    "flex-direction:column;page-break-after:always;border:2px solid #1B2A4A}" +
+    "flex-direction:column;page-break-after:always;border:3px solid #1B2A4A}" +
     "#erpPrintView .boxlabel:last-child{page-break-after:auto}" +
-    ".bl-brand{text-align:center;font-weight:900;font-size:19pt;letter-spacing:.5px}" +
+    ".bl-brand{text-align:center;font-weight:900;font-size:20pt;letter-spacing:.5px}" +
     ".bl-tag{text-align:center;font-size:8pt;color:#CE1126;font-weight:700;letter-spacing:1px}" +
-    ".bl-rule{border-top:2px solid #1B2A4A;margin:10px 0}" +
-    ".bl-rule.thin{border-top:1px solid #ccc}" +
-    ".bl-box{text-align:center;font-weight:900;font-size:26pt}" +
-    ".bl-order{text-align:center;font-size:11pt;margin-top:2px}" +
-    ".bl-row{display:flex;justify-content:space-between;font-size:14pt;line-height:1.7}" +
-    ".bl-lot{font-size:9pt;color:#555}" +
+    ".bl-rule{border-top:3px solid #1B2A4A;margin:10px 0}" +
+    ".bl-box{text-align:center;font-weight:900;font-size:28pt}" +
+    ".bl-order{text-align:center;font-size:13pt;font-weight:700;margin-top:2px}" +
+    ".bl-band{background:#1B2A4A;color:#fff;text-align:center;" +
+    "padding:14px 6px;margin:12px 0 0}" +
+    ".bl-flavor{font-weight:900;font-size:22pt;line-height:1.15}" +
+    ".bl-qty{font-size:12pt;font-weight:700;letter-spacing:2px;margin-top:4px}" +
+    ".bl-grid{display:grid;grid-template-columns:1fr 1fr;gap:10px;" +
+    "font-size:10pt;margin-top:14px;line-height:1.5}" +
     ".bl-foot{margin-top:auto;border-top:1px solid #ccc;padding-top:8px;" +
-    "display:flex;justify-content:space-between;font-size:11pt}" +
-    ".bl-packed{font-size:9pt;color:#555;margin-top:4px}" +
+    "text-align:center;font-size:8.5pt;color:#444;line-height:1.6}" +
     "</style>" + labels;
   document.body.classList.add("erp-printing");
   window.scrollTo(0, 0);
