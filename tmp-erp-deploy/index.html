@@ -30856,7 +30856,10 @@ function erpShowPrintBoxLabels(data) {
     "<button type=\"button\" id=\"erpPrintBack\">Back to order</button></div>" +
     "<style>" +
     "@page{size:A6;margin:0}" +
-    "#erpPrintView .boxlabel{box-sizing:border-box;width:105mm;height:148mm;" +
+    "@media print{html,body{margin:0!important;padding:0!important}" +
+    "#erpPrintView{margin:0!important;padding:0!important}}" +
+    "#erpPrintView .boxlabel{box-sizing:border-box;width:104mm;height:147mm;" +
+    "margin:0 auto;overflow:hidden;page-break-inside:avoid;break-inside:avoid;" +
     "padding:5mm;color:#1B2A4A;font-family:Arial,sans-serif;display:flex;" +
     "flex-direction:column;page-break-after:always;border:3px solid #1B2A4A}" +
     "#erpPrintView .boxlabel:last-child{page-break-after:auto}" +
