@@ -30849,13 +30849,9 @@ function erpShowPrintBoxLabels(data) {
   view.innerHTML = "<div class=\"erp-print-bar\">" +
     "<button type=\"button\" id=\"erpPrintGo\">Print box labels</button>" +
     "<button type=\"button\" id=\"erpPrintBack\">Back to order</button></div>" +
-    "<p class=\"erp-print-help\">" + (data.labels_count || data.total_boxes) +
-    " box label(s) of " + data.total_boxes + " boxes, 4×6 in. " +
-    "In the print dialog pick the " +
-    "Zebra ZT420, 4×6 paper, margins Minimum (or None).</p>" +
     "<style>" +
-    "@page{size:4in 6in;margin:0}" +
-    "#erpPrintView .boxlabel{box-sizing:border-box;width:4in;height:6in;" +
+    "@page{size:A6;margin:0}" +
+    "#erpPrintView .boxlabel{box-sizing:border-box;width:105mm;height:148mm;" +
     "padding:5mm;color:#1B2A4A;font-family:Arial,sans-serif;display:flex;" +
     "flex-direction:column;page-break-after:always;border:2px solid #1B2A4A}" +
     "#erpPrintView .boxlabel:last-child{page-break-after:auto}" +
